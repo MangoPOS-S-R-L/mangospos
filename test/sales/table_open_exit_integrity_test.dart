@@ -151,6 +151,24 @@ class _Server extends SalesRepository {
         ({String orderId, String? businessId, String? deviceId, bool pending})
       >[];
   Object? releaseError;
+  final bundles = <String, OpenTableResult>{};
+
+  @override
+  Future<
+    ({
+      Order? order,
+      List<OrderItem> items,
+      List<OrderCheck> checks,
+      String? customerId,
+      String? customerName,
+      String? note,
+    })
+  >
+  getOrderBundle(String orderId, {String? businessId}) async {
+    final known = bundles[orderId];
+    if (known == null) throw StateError('orden desconocida $orderId');
+    return known.bundle;
+  }
 
   _Opening plan(String tableId) {
     final opening = _Opening(tableId);
@@ -700,5 +718,198 @@ void main() {
       isFalse,
     );
     expect(server.released, isEmpty);
+  });
+
+  test('lo que termina después de salir se guarda en el respaldo de la mesa '
+      'y no bajo la sesión', () async {
+    const businessId = 'table-exit-late-persist';
+    final (c, vm, server) = await salon(
+      businessId,
+      mode: TerminalMode.hubClient,
+    );
+    final pending = server.plan(_tableA);
+    final visit = Object();
+    final opening = vm.openTable(_tableA, visitId: visit);
+    await pending.started.future;
+    pending.response.complete(_result(_orderA, withItems: true));
+    await opening;
+    expect(c.read(currentOrderProvider).order?.id, _orderA);
+
+    // Sale con un cambio todavía en vuelo (igual que una comanda que imprime
+    // por la LAN): termina con la cuenta aún en memoria.
+    vm.abandonTableOpening(visit);
+    await vm.toggleTakeout(true);
+
+    final saved = await offline.loadSnapshot(
+      businessId: businessId,
+      slotId: _tableA,
+    );
+    expect(saved?.order?.id, _orderA);
+    expect(
+      saved?.takeout,
+      isTrue,
+      reason: 'al reabrir la mesa sin red se ve lo último que pasó',
+    );
+    expect(
+      await offline.loadSnapshot(
+        businessId: businessId,
+        slotId: 'session-$_orderA',
+      ),
+      isNull,
+      reason: 'antes caía en el respaldo de la sesión, que nadie lee',
+    );
+  });
+
+  test('una cuenta cobrada no revive bajo la mesa por un cambio que terminó '
+      'después de salir', () async {
+    const businessId = 'table-exit-late-persist-paid';
+    final (c, vm, server) = await salon(
+      businessId,
+      mode: TerminalMode.hubClient,
+    );
+    final pending = server.plan(_tableA);
+    final visit = Object();
+    final opening = vm.openTable(_tableA, visitId: visit);
+    await pending.started.future;
+    pending.response.complete(_result(_orderA, withItems: true));
+    await opening;
+
+    vm.abandonTableOpening(visit);
+    await offline.markOrderClosedLocally(
+      businessId: businessId,
+      orderId: _orderA,
+    );
+    await vm.toggleTakeout(true);
+
+    final saved = await offline.loadSnapshot(
+      businessId: businessId,
+      slotId: _tableA,
+    );
+    expect(saved?.takeout, isNot(isTrue));
+  });
+
+  test('sin red, una respuesta vacía abandonada no suelta una cuenta con '
+      'trabajo propio en la cola ni borra su respaldo', () async {
+    const businessId = 'table-exit-hub-pending-work';
+    final (c, vm, server) = await salon(
+      businessId,
+      mode: TerminalMode.hubClient,
+    );
+    final local = _result(_orderA, withItems: true).bundle;
+    await offline.saveSnapshot(
+      businessId: businessId,
+      slotId: _tableA,
+      origin: 'table',
+      tableId: _tableA,
+      state: CurrentOrderState(
+        order: local.order,
+        items: local.items,
+        origin: 'table',
+      ),
+      localOnly: true,
+    );
+    await offline.enqueueAction(
+      businessId: businessId,
+      action: {
+        'id': 'producto-por-subir',
+        'type': 'add_item',
+        'order_id': _orderA,
+        'origin': 'table',
+        'table_id': _tableA,
+        'item_id': 'tmp_cafe_hub',
+        'menu_item_id': 'cafe',
+        'qty': 1,
+      },
+    );
+    final pending = server.plan(_tableA);
+    final visit = Object();
+
+    final opening = vm.openTable(_tableA, visitId: visit);
+    await pending.started.future;
+    vm.abandonTableOpening(visit);
+    pending.response.complete(_result(_orderA));
+    await opening;
+    await Future<void>.delayed(const Duration(milliseconds: 550));
+
+    final actions = await offline.unsettledActions(businessId);
+    expect(
+      actions.where((action) => action['type'] == 'release_empty_order'),
+      isEmpty,
+    );
+    expect(actions, contains(containsPair('id', 'producto-por-subir')));
+    final saved = await offline.loadSnapshot(
+      businessId: businessId,
+      slotId: _tableA,
+    );
+    expect(
+      saved?.items.single.productName,
+      'Café',
+      reason: 'la cuenta no desaparece de este equipo',
+    );
+    expect(c.read(currentOrderProvider).order, isNull);
+  });
+
+  for (final mode in [TerminalMode.cloud, TerminalMode.hubClient]) {
+    test('la respuesta tardía de una visita anterior no libera la cuenta que '
+        'otra visita ya mostró con productos (${mode.name})', () async {
+      final businessId = 'table-exit-later-visit-${mode.name}';
+      final (c, vm, server) = await salon(businessId, mode: mode);
+      final first = server.plan(_tableA);
+      final second = server.plan(_tableA);
+      final firstVisit = Object();
+      final secondVisit = Object();
+
+      final firstOpen = vm.openTable(_tableA, visitId: firstVisit);
+      await first.started.future;
+      vm.abandonTableOpening(firstVisit);
+      final secondOpen = vm.openTable(_tableA, visitId: secondVisit);
+      await second.started.future;
+      second.response.complete(_result(_orderA, withItems: true));
+      await secondOpen;
+      expect(c.read(currentOrderProvider).items.single.productName, 'Café');
+      vm.abandonTableOpening(secondVisit);
+
+      // La primera visita recibe por fin su respuesta, vacía y vieja.
+      first.response.complete(_result(_orderA));
+      await firstOpen;
+      await Future<void>.delayed(const Duration(milliseconds: 550));
+
+      expect(server.released, isEmpty);
+      expect(
+        (await offline.unsettledActions(
+          businessId,
+        )).where((action) => action['type'] == 'release_empty_order'),
+        isEmpty,
+      );
+    });
+  }
+
+  test('la cuenta local recargada con su id real sigue siendo la misma '
+      'cuenta', () async {
+    const businessId = 'table-followed-order-id';
+    const localId = 'local-order-0e17-mesa-a';
+    final (c, vm, server) = await salon(businessId);
+    final local = _result(localId, withItems: true).bundle;
+    vm.showForTest(
+      CurrentOrderState(
+        order: local.order,
+        items: local.items,
+        origin: 'table',
+      ),
+    );
+    await offline.debugSaveOrderMapping(
+      businessId: businessId,
+      localOrderId: localId,
+      remoteOrderId: _orderA,
+    );
+    server.bundles[_orderA] = _result(_orderA, withItems: true);
+    expect(vm.isSameAccount(localId, _orderA), isFalse);
+
+    await vm.syncPendingOfflineActions(reloadActiveOrder: true);
+
+    expect(c.read(currentOrderProvider).order?.id, _orderA);
+    expect(vm.isSameAccount(localId, _orderA), isTrue);
+    expect(vm.isSameAccount(_orderA, _orderA), isTrue);
+    expect(vm.isSameAccount('local-order-otra', _orderA), isFalse);
   });
 }

@@ -71,19 +71,35 @@ enum CloudQueueJobDecision {
   waitForRetry,
 }
 
+/// Desde cuándo se mide la edad de [row]: su último cambio (`updated_at`,
+/// que mantiene el trigger trg_print_jobs_touch_updated_at) o, sin él, su
+/// creación. «Reintentar» en Salud de impresión vuelve a poner el job en la
+/// cola: es un pedido nuevo de alguien, no una comanda olvidada, y si se
+/// midiera desde `created_at` el worker la volvía a vencer sin imprimirla.
+/// Un job que nadie tocó desde que entró conserva `updated_at = created_at`.
+@visibleForTesting
+DateTime? cloudQueueAgeReference(Map<String, dynamic> row) {
+  final createdAt = _parseUtc(row['created_at']);
+  final updatedAt = _parseUtc(row['updated_at']);
+  if (createdAt == null) return updatedAt;
+  if (updatedAt == null || updatedAt.isBefore(createdAt)) return createdAt;
+  return updatedAt;
+}
+
 /// Decide qué hacer con [row] (fila de `print_jobs`) a la hora [nowUtc].
 ///
 /// La edad manda sobre el backoff: un job vencido se descarta aunque tenga un
-/// reintento programado. Sin `created_at` legible no se descarta (no hay con
-/// qué medir la edad).
+/// reintento programado. La edad cuenta desde su último cambio (ver
+/// [cloudQueueAgeReference]); sin fecha legible no se descarta (no hay con
+/// qué medirla).
 @visibleForTesting
 CloudQueueJobDecision decideCloudQueueJob(
   Map<String, dynamic> row,
   DateTime nowUtc,
 ) {
-  final createdAt = _parseUtc(row['created_at']);
-  if (createdAt != null &&
-      nowUtc.difference(createdAt) > cloudQueueMaxAge(row['kind'] as String?)) {
+  final since = cloudQueueAgeReference(row);
+  if (since != null &&
+      nowUtc.difference(since) > cloudQueueMaxAge(row['kind'] as String?)) {
     return CloudQueueJobDecision.expire;
   }
   // `next_attempt_at` lo fija fn_mark_print_job_failed (v2, la que usa este
@@ -289,12 +305,12 @@ class CloudPrintQueueWorker {
 
     final List<dynamic> rows;
     try {
+      // Todas las columnas: si a una base le faltara alguna de las que se
+      // leen (updated_at, next_attempt_at…), pedirla por nombre rompería la
+      // consulta y la cola no se drenaría nunca.
       rows = await supabase
           .from('print_jobs')
-          .select(
-            'id, data_hex, ip, port, kind, created_at, next_attempt_at, '
-            'next_retry_at',
-          )
+          .select('*')
           .eq('business_id', businessId)
           .inFilter('status', const ['pending', 'retry'])
           .order('created_at', ascending: true)
@@ -328,10 +344,10 @@ class CloudPrintQueueWorker {
           // También los USB/BT ('0.0.0.0'): si el equipo que los imprime
           // vuelve horas después, sacaría todo de golpe. Y vencidos al frente
           // de la cola tapaban a los nuevos (se listan 10 por tick).
-          final created = _parseUtc(m['created_at']);
-          final minutes = created == null
+          final since = cloudQueueAgeReference(m);
+          final minutes = since == null
               ? '?'
-              : nowUtc.difference(created).inMinutes.toString();
+              : nowUtc.difference(since).inMinutes.toString();
           await markPrintJobTerminal(
             supabase,
             jobId: jobId,

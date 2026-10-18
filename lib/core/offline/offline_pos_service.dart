@@ -995,8 +995,22 @@ class OfflinePosService {
   /// desaparezcan al recargar desde el server. La visibilidad ENTRE
   /// terminales es tarea del Hub Local (F3), no de esto. Best-effort: una
   /// entrada corrupta se ignora. Devuelve tableId + conteo de ítems + total
-  /// del borrador para pintar la tarjeta.
-  Future<List<({String tableId, int itemsCount, double total})>>
+  /// del borrador para pintar la tarjeta, y lo que el SERVIDOR todavía no
+  /// tiene ([pendingItems]/[pendingTotal]: las líneas cuya alta sigue en la
+  /// cola; en un borrador `local-order-…`, todo). Con la mesa ya en el
+  /// servidor, el salón suma eso a su total en vez de mostrar solo lo subido
+  /// (18-oct, CAJA4: la tarjeta decía 225 con 2 Miller por 450 en la cuenta).
+  Future<
+    List<
+      ({
+        String tableId,
+        int itemsCount,
+        double total,
+        int pendingItems,
+        double pendingTotal,
+      })
+    >
+  >
   listPendingTableDrafts(String businessId) async {
     final storage = await _storage;
     final prefix = 'offline_snapshot_${businessId}_';
@@ -1009,6 +1023,8 @@ class OfflinePosService {
     // puede estar remapeado mientras las acciones siguen con el id local.
     final pendingContentOrderIds = <String>{};
     final closedOrderIds = <String>{};
+    // Líneas cuya alta sigue sin subir: el servidor no las cuenta.
+    final pendingAddItemIds = <String>{};
     try {
       final queue = await _readQueue(businessId);
       final orderMap = await _readOrderMap(businessId);
@@ -1030,6 +1046,10 @@ class OfflinePosService {
         }
         if (_isSettled(action)) continue;
         if (type == 'process_payment') continue;
+        if (type == 'add_item') {
+          final itemId = action['item_id']?.toString();
+          if (itemId != null && itemId.isNotEmpty) pendingAddItemIds.add(itemId);
+        }
         pendingContentOrderIds.add(orderId);
         if (mapped != null && mapped.isNotEmpty) {
           pendingContentOrderIds.add(mapped);
@@ -1040,7 +1060,16 @@ class OfflinePosService {
       // best-effort: sin cola legible, caemos al criterio local-order- solo.
     }
 
-    final result = <({String tableId, int itemsCount, double total})>[];
+    final result =
+        <
+          ({
+            String tableId,
+            int itemsCount,
+            double total,
+            int pendingItems,
+            double pendingTotal,
+          })
+        >[];
     for (final key in keys) {
       try {
         final payload = await _readSnapshot(storage, key);
@@ -1060,7 +1089,27 @@ class OfflinePosService {
         if (!isLocalDraft && !hasPendingContent) continue;
         final items = (state['items'] as List?) ?? const [];
         final total = (order['total'] as num?)?.toDouble() ?? 0;
-        result.add((tableId: tableId, itemsCount: items.length, total: total));
+        var pendingItems = 0;
+        var pendingTotal = 0.0;
+        if (isLocalDraft) {
+          pendingItems = items.length;
+          pendingTotal = total;
+        } else {
+          for (final raw in items) {
+            if (raw is! Map) continue;
+            if (raw['status']?.toString() == 'void') continue;
+            if (!pendingAddItemIds.contains(raw['id']?.toString())) continue;
+            pendingItems++;
+            pendingTotal += (raw['total'] as num?)?.toDouble() ?? 0;
+          }
+        }
+        result.add((
+          tableId: tableId,
+          itemsCount: items.length,
+          total: total,
+          pendingItems: pendingItems,
+          pendingTotal: pendingTotal,
+        ));
       } catch (_) {
         // best-effort: ignorar snapshots corruptos.
       }

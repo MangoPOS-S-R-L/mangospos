@@ -15,12 +15,20 @@ class CatalogProductTapSelection {
   final String? tableId;
   final Object? visitId;
 
-  bool matches(CatalogProductTapSelection current) =>
+  /// [sameAccount]: la sincronización puede recargar la cuenta con su id real
+  /// mientras se eligen opciones; sigue siendo la misma y el producto se
+  /// agrega (antes se descartaba sin aviso).
+  bool matches(
+    CatalogProductTapSelection current, {
+    bool Function(String captured, String current)? sameAccount,
+  }) =>
       orderId != null &&
       orderId!.isNotEmpty &&
       businessId != null &&
       businessId!.isNotEmpty &&
-      orderId == current.orderId &&
+      current.orderId != null &&
+      (orderId == current.orderId ||
+          (sameAccount?.call(orderId!, current.orderId!) ?? false)) &&
       businessId == current.businessId &&
       origin == current.origin &&
       tableId == current.tableId &&
@@ -30,12 +38,22 @@ class CatalogProductTapSelection {
 /// Una selección todavía consultando opciones también pertenece a la cuenta.
 /// La precuenta espera a que termine, incluso antes de que exista la línea.
 class CatalogProductTapTracker {
+  CatalogProductTapTracker({this.sameAccount});
+
+  /// Ver [CatalogProductTapSelection.matches]: una selección iniciada con el
+  /// id local sigue pendiente para la cuenta ya recargada con su id real.
+  final bool Function(String captured, String current)? sameAccount;
   final _pending = <(String, String), int>{};
 
-  bool isPending({required String? businessId, required String? orderId}) =>
-      businessId != null &&
-      orderId != null &&
-      (_pending[(businessId, orderId)] ?? 0) > 0;
+  bool isPending({required String? businessId, required String? orderId}) {
+    if (businessId == null || orderId == null) return false;
+    if ((_pending[(businessId, orderId)] ?? 0) > 0) return true;
+    final same = sameAccount;
+    return same != null &&
+        _pending.keys.any(
+          (key) => key.$1 == businessId && same(key.$2, orderId),
+        );
+  }
 
   Future<T> track<T>({
     required String businessId,

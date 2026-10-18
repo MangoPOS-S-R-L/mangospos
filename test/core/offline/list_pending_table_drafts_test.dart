@@ -4,6 +4,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:mangopos/core/offline/offline_pos_service.dart';
 import 'package:mangopos/core/offline/storage/offline_queue_db.dart';
 import 'package:mangopos/core/storage/storage_service.dart';
+import 'package:mangopos/data/models/sales_models.dart';
+import 'package:mangopos/presentation/sales/state/sales_state.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 /// §11.1 (Hub híbrido / anti-pérdida): `listPendingTableDrafts` devuelve las
@@ -391,4 +393,74 @@ void main() {
       );
     },
   );
+
+  // 18-oct, CAJA4: el servidor tenía 1 Miller (225) y la tablet 2 (450) con
+  // el alta del segundo en cola. La tarjeta del salón mostraba 225.
+  test('mesa ya en el servidor: informa lo que su cola aún no subió', () async {
+    const biz = 'biz-pending-lines';
+    final at = DateTime.utc(2026, 10, 17, 23);
+    OrderItem line(String id) => OrderItem(
+      id: id,
+      orderId: 'real-order-caja4',
+      productName: 'Miller',
+      quantity: 1,
+      unitPrice: 225,
+      subtotal: 175.78,
+      discounts: 0,
+      tax: 49.22,
+      total: 225,
+      createdAt: at,
+      isTakeout: false,
+      status: 'pending',
+    );
+    await svc.saveSnapshot(
+      businessId: biz,
+      slotId: 'table-caja4',
+      origin: 'table',
+      tableId: 'table-caja4',
+      state: CurrentOrderState(
+        order: Order(
+          id: 'real-order-caja4',
+          sessionId: 'session-caja4',
+          status: 'open',
+          subtotal: 351.56,
+          discounts: 0,
+          serviceFee: 0,
+          tax: 98.44,
+          total: 450,
+          createdAt: at,
+        ),
+        items: [line('real-miller-1'), line('tmp_miller_2')],
+      ),
+    );
+    await svc.enqueueAction(
+      businessId: biz,
+      action: {
+        'type': 'add_item',
+        'origin': 'table',
+        'order_id': 'real-order-caja4',
+        'item_id': 'tmp_miller_2',
+        'qty': 1,
+      },
+    );
+
+    final drafts = await svc.listPendingTableDrafts(biz);
+    expect(drafts, hasLength(1));
+    expect(drafts.single.tableId, 'table-caja4');
+    // Solo el Miller en cola: el primero ya lo cuenta el servidor.
+    expect(drafts.single.pendingItems, 1);
+    expect(drafts.single.pendingTotal, 225);
+  });
+
+  test('borrador local puro: todo está pendiente', () async {
+    const biz = 'biz-pending-local';
+    await svc.createLocalDraft(
+      businessId: biz,
+      origin: 'table',
+      tableId: 'table-A',
+    );
+    final draft = (await svc.listPendingTableDrafts(biz)).single;
+    expect(draft.pendingItems, draft.itemsCount);
+    expect(draft.pendingTotal, draft.total);
+  });
 }

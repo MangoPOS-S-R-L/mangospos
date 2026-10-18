@@ -127,7 +127,11 @@ final _salesActionLocksProvider = StateProvider<Map<String, int>>(
 );
 
 final _catalogProductTapsProvider = Provider(
-  (ref) => CatalogProductTapTracker(),
+  (ref) => CatalogProductTapTracker(
+    sameAccount: (captured, current) => ref
+        .read(currentOrderProvider.notifier)
+        .isSameAccount(captured, current),
+  ),
 );
 
 /// Vida máxima de un lock antes de considerarse stale y permitir
@@ -1413,7 +1417,7 @@ class _OrderScreenState extends ConsumerState<OrderScreen> {
     bool stillSelected() =>
         context.mounted &&
         !_leavingScreen &&
-        selection.matches(currentSelection());
+        selection.matches(currentSelection(), sameAccount: vm.isSameAccount);
     if (!stillSelected()) return;
 
     await ref.read(_catalogProductTapsProvider).track(
@@ -1466,6 +1470,7 @@ class _OrderScreenState extends ConsumerState<OrderScreen> {
                 ref.read(currentOrderProvider).origin ?? 'table',
               ),
               productFullTaxRate: product.calculateFullTaxRate(),
+              productTaxes: product.associatedTaxes,
               selectedModifiers: selectedModifiers,
               takeout: orderTakeout,
             );

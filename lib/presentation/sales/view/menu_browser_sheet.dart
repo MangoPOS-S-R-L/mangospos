@@ -551,6 +551,7 @@ class _ProductCard extends ConsumerWidget {
               productTaxMode: item.taxMode,
               productTaxRate: item.calculateTaxRate(ref.read(currentOrderProvider).origin ?? 'table'),
               productFullTaxRate: item.calculateFullTaxRate(),
+              productTaxes: item.associatedTaxes,
               takeout: orderTakeout,
             );
 

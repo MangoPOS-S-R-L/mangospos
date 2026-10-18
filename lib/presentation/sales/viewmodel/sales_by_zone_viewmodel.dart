@@ -28,7 +28,16 @@ final byZoneVmProvider = NotifierProvider<ByZoneViewModel, ByZoneState>(
 );
 
 typedef _DraftsByTable =
-    Map<String, ({String tableId, int itemsCount, double total})>;
+    Map<
+      String,
+      ({
+        String tableId,
+        int itemsCount,
+        double total,
+        int pendingItems,
+        double pendingTotal,
+      })
+    >;
 typedef _HubTablesByTable = Map<String, Map<String, dynamic>>;
 
 /// Un snapshot fresco de Supabase sin sesión desmiente una orden con ID del
@@ -452,7 +461,34 @@ class ByZoneViewModel extends Notifier<ByZoneState> {
       // la tarjeta contaría como "disponible" pese a tener cuenta en vuelo.
       final serverShowsContent =
           r.sessionId != null && (r.itemsCount > 0 || r.ordersCount > 0);
-      if (serverShowsContent) return r;
+      if (serverShowsContent) {
+        // La mesa ya está en el servidor, pero ESTE equipo tiene líneas cuya
+        // alta sigue en la cola: el servidor no las cuenta y la tarjeta
+        // mostraba menos que la cuenta (18-oct, CAJA4: 225 con 2 Miller por
+        // 450). Se SUMAN al total del servidor —no se reemplaza: otro equipo
+        // pudo agregar lo suyo— y la tarjeta queda marcada pendiente.
+        if (d.pendingItems <= 0 || d.pendingTotal <= 0.004) return r;
+        return TableStatus(
+          tableId: r.tableId,
+          zoneId: r.zoneId,
+          code: r.code,
+          sessionId: r.sessionId,
+          ordersCount: r.ordersCount,
+          minutesOpen: r.minutesOpen,
+          openedAt: r.openedAt,
+          itemsCount: r.itemsCount + d.pendingItems,
+          total: r.total + d.pendingTotal,
+          peopleCount: r.peopleCount,
+          status: r.status,
+          tableState: r.tableState,
+          waiterName: r.waiterName,
+          customerName: r.customerName,
+          isOwn: r.isOwn,
+          isPendingSync: true,
+          reviewOrdersCount: r.reviewOrdersCount,
+          reviewTotal: r.reviewTotal,
+        );
+      }
       return TableStatus(
         tableId: r.tableId,
         zoneId: r.zoneId,

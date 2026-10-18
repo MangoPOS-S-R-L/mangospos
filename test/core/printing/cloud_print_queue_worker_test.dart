@@ -198,6 +198,44 @@ void main() {
         CloudQueueJobDecision.print,
       );
     });
+
+    // «Reintentar» en Salud de impresión pone el job en 'pending' sin tocar
+    // created_at; el trigger le actualiza updated_at. Medida desde created_at,
+    // la comanda vencida se volvía a vencer sin imprimirse nunca.
+    test('reintento a mano de una comanda vieja: se imprime', () {
+      final retried = row('kitchen_order', const Duration(hours: 2))
+        ..['updated_at'] = now
+            .subtract(const Duration(seconds: 20))
+            .toIso8601String();
+      expect(decideCloudQueueJob(retried, now), CloudQueueJobDecision.print);
+    });
+
+    test('comanda que nadie tocó desde que entró: vence igual', () {
+      final created = now.subtract(const Duration(minutes: 40));
+      final untouched = row('kitchen_order', const Duration(minutes: 40))
+        ..['updated_at'] = created.toIso8601String();
+      expect(decideCloudQueueJob(untouched, now), CloudQueueJobDecision.expire);
+    });
+
+    test('reintento a mano que tampoco salió en 10 min: vence otra vez', () {
+      final retriedLongAgo = row('kitchen_order', const Duration(hours: 2))
+        ..['updated_at'] = now
+            .subtract(const Duration(minutes: 11))
+            .toIso8601String();
+      expect(
+        decideCloudQueueJob(retriedLongAgo, now),
+        CloudQueueJobDecision.expire,
+      );
+    });
+
+    test('updated_at anterior a created_at (reloj raro): manda created_at', () {
+      final odd = row('kitchen_order', const Duration(minutes: 2))
+        ..['updated_at'] = now
+            .subtract(const Duration(hours: 3))
+            .toIso8601String();
+      expect(cloudQueueAgeReference(odd), DateTime.parse(odd['created_at']));
+      expect(decideCloudQueueJob(odd, now), CloudQueueJobDecision.print);
+    });
   });
 
   group('resolveCloudQueueBusinessId', () {

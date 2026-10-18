@@ -39,6 +39,7 @@ import 'retail_carts_provider.dart';
 import 'menu_browser_viewmodel.dart' show MenuProduct;
 import 'sales_by_zone_viewmodel.dart' show byZoneVmProvider, zonesRepoProvider;
 import '../state/sales_state.dart';
+import '../logic/optimistic_tax_lines.dart';
 import '../../../data/models/order_edit.dart';
 import '../../../data/models/sales_models.dart';
 import '../../../data/models/order_item_tax_line.dart';
@@ -295,6 +296,14 @@ class SalesViewModel extends Notifier<CurrentOrderState> {
   // reentrar a la mesa sin red la cuenta aparecía como al abrirla
   // (vacía si todo se agregó en esa sesión).
   String? _activeTableId;
+  // Mesa de la que se acaba de salir con su cuenta todavía en memoria. Lo que
+  // termina después (una comanda que imprimía por la LAN, un cambio en vuelo)
+  // sigue siendo de esa mesa: sin esto su respaldo se guardaba bajo la sesión,
+  // la mesa conservaba la ronda en «POR CONFIRMAR» y se reimprimía (17-oct).
+  ({String? businessId, String orderId, String tableId})? _exitedTable;
+  // `local-order-…` → id real de las cuentas que la sincronización recargó con
+  // su id definitivo mientras estaban en pantalla (ver isSameAccount).
+  final Map<String, String> _followedOrderIds = {};
   // Retail: slotId del carrito de venta rápida actualmente activo. null en
   // restaurante o cuando no hay carritos retail. Es la clave del snapshot
   // offline del carrito activo (persistencia por carrito). Ver
@@ -875,6 +884,7 @@ class SalesViewModel extends Notifier<CurrentOrderState> {
       // La mesa activa, el cliente elegido para la venta siguiente y la venta
       // en cierre también son del negocio anterior.
       _activeTableId = null;
+      _exitedTable = null;
       _nextOrderCustomer = null;
       _closingOrderId = null;
       // Retail: los carritos pertenecían al negocio anterior.
@@ -1678,7 +1688,8 @@ class SalesViewModel extends Notifier<CurrentOrderState> {
     // usamos la mesa activa del viewmodel.
     final effectiveTableId =
         tableId ??
-        (origin == 'table' || origin == 'delivery' ? _activeTableId : null);
+        (origin == 'table' || origin == 'delivery' ? _activeTableId : null) ??
+        _exitedTableIdFor(businessId, snapshot);
 
     await _offlinePos.saveSnapshot(
       businessId: businessId,
@@ -1703,6 +1714,26 @@ class SalesViewModel extends Notifier<CurrentOrderState> {
         _tableCache[effectiveTableId] = snapshot;
       }
     }
+  }
+
+  /// Mesa de [snapshot] cuando se guarda después de salir de ella. Una cuenta
+  /// vacía, cobrada o anulada no: la salida pudo liberarla y borrar su
+  /// respaldo, y guardarla bajo la mesa la revivía en el salón sin red (la
+  /// cerrada localmente ya la descarta saveSnapshot).
+  String? _exitedTableIdFor(String businessId, CurrentOrderState snapshot) {
+    final exited = _exitedTable;
+    final order = snapshot.order;
+    if (exited == null ||
+        exited.businessId != businessId ||
+        snapshot.origin != 'table' ||
+        snapshot.items.isEmpty ||
+        order == null ||
+        order.id != exited.orderId ||
+        order.status == 'paid' ||
+        order.status == 'void') {
+      return null;
+    }
+    return exited.tableId;
   }
 
   /// [businessId]: el del cobro, capturado al abrirlo; sin él, el activo.
@@ -1821,6 +1852,14 @@ class SalesViewModel extends Notifier<CurrentOrderState> {
         ++_loadGeneration;
         _accountCheckTimer?.cancel();
       }
+      final shownOrderId = state.order?.id;
+      _exitedTable = shownOrderId == null || state.origin != 'table'
+          ? null
+          : (
+              businessId: opening.businessId,
+              orderId: shownOrderId,
+              tableId: opening.tableId,
+            );
       _activeTableId = null;
     }
     for (final result in opening.remoteResults.values.toList()) {
@@ -1897,6 +1936,16 @@ class SalesViewModel extends Notifier<CurrentOrderState> {
     final businessId = opening.businessId;
     if (businessId == null || businessId.isEmpty) return false;
     final orderId = result.orderId;
+    // Una visita posterior a esta mesa ya mostró la cuenta: pudo agregarle
+    // productos, y su salida decide si se libera (igual que los borradores).
+    bool shownByLaterVisit() {
+      final latest = _latestOpeningByTable['$businessId|${opening.tableId}'];
+      return latest != null &&
+          !identical(latest, opening) &&
+          latest.publishedOrders.contains(orderId);
+    }
+
+    if (shownByLaterVisit()) return false;
     if (opening.terminalMode != TerminalMode.hubClient &&
         _connectivity.isConnected) {
       try {
@@ -1928,7 +1977,18 @@ class SalesViewModel extends Notifier<CurrentOrderState> {
         if (!OfflinePosService.isTransportError(error)) rethrow;
       }
     }
-    if (protectActiveVisit()) return false;
+    if (protectActiveVisit() || shownByLaterVisit()) return false;
+    // Sin red o por el Hub también se revisa la cola (es local): soltarla
+    // borraba el respaldo y la cuenta desaparecía de este equipo con
+    // productos todavía por subir.
+    final hasPending = await _offlinePos.hasPendingWorkForOrders(
+      businessId,
+      {orderId},
+      includeHubOpLog: opening.terminalMode == TerminalMode.hubHost,
+    );
+    if (hasPending || protectActiveVisit() || shownByLaterVisit()) {
+      return false;
+    }
     await _offlinePos.enqueueAction(
       businessId: businessId,
       action: {
@@ -2307,6 +2367,7 @@ class SalesViewModel extends Notifier<CurrentOrderState> {
     // limpiamos completo. La data autoritativa llega en _loadOrderDetail.
     final myOpenToken = ++_openTableToken;
     _activeTableId = tableId;
+    _exitedTable = null;
     final terminalMode = ref.read(hubModeProvider);
     final zones = ref.read(byZoneVmProvider.notifier);
     final opening = _TableOpening(
@@ -4465,6 +4526,9 @@ class SalesViewModel extends Notifier<CurrentOrderState> {
     String productTaxMode = 'exclusive',
     double? productTaxRate,
     double? productFullTaxRate,
+    // Impuestos del producto (`MenuProduct.associatedTaxes`): la estimación
+    // del ítem nuevo muestra solo esos. Sin ellos, los de todo el negocio.
+    List<Map<String, dynamic>>? productTaxes,
     List<SelectedModifierInput> selectedModifiers = const [],
   }) async {
     if (!operatorHasPermissionRef(ref, 'ventas.orden.agregar_item')) {
@@ -4550,6 +4614,9 @@ class SalesViewModel extends Notifier<CurrentOrderState> {
           productTaxMode = product.taxMode;
           productTaxRate ??= product.calculateTaxRate(mutation.origin ?? 'table');
           productFullTaxRate ??= product.calculateFullTaxRate();
+          if (row.containsKey('menu_item_taxes')) {
+            productTaxes ??= product.associatedTaxes;
+          }
           break;
         }
       }
@@ -4601,38 +4668,17 @@ class SalesViewModel extends Notifier<CurrentOrderState> {
       // y "10% De Ley" pop-in cuando llega la respuesta del backend (~1-2s
       // despues), causando un salto del total. Replicamos el filtrado del
       // RPC fn_resolve_order_item_tax_profile (origin + takeout).
-      final originForTaxes = parseSaleOrigin(mutation.origin);
-      final synthTimestamp = DateTime.now();
-      final taxBase = optimisticAmounts.subtotal;
-      final synthTaxLines = <OrderItemTaxLine>[];
-      for (var i = 0; i < _taxDefs.length; i++) {
-        final taxDef = _taxDefs[i];
-        if (!taxDef.isActive || taxDef.rate <= 0) continue;
-        final appliesToOrigin = switch (originForTaxes) {
-          SaleOrigin.zone => taxDef.applyOnZone,
-          SaleOrigin.manual => taxDef.applyOnManual,
-          SaleOrigin.quick => taxDef.applyOnQuick,
-          SaleOrigin.delivery => taxDef.applyOnDelivery,
-          SaleOrigin.unknown => true,
-        };
-        if (!appliesToOrigin) continue;
-        if (takeout && !taxDef.applyOnTakeout) continue;
-        final amount = double.parse(
-          (taxBase * taxDef.rate / 100.0).toStringAsFixed(2),
-        );
-        if (amount <= 0.004) continue;
-        synthTaxLines.add(
-          OrderItemTaxLine(
-            id: 'tmp_tl_${synthTimestamp.microsecondsSinceEpoch}_$i',
-            orderItemId: tempId,
-            taxId: 'tmp_tax_${taxDef.name}',
-            taxName: taxDef.name,
-            taxRate: taxDef.rate,
-            amount: amount,
-            createdAt: synthTimestamp,
-          ),
-        );
-      }
+      // Solo los impuestos del PRODUCTO (como el servidor): con todos los del
+      // negocio, un producto sin Ley la mostraba hasta la respuesta.
+      final synthTaxLines = synthesizeOptimisticTaxLines(
+        businessTaxes: _taxDefs,
+        productTaxNames: productTaxNameSet(productTaxes),
+        origin: parseSaleOrigin(mutation.origin),
+        takeout: takeout,
+        taxBase: optimisticAmounts.subtotal,
+        orderItemId: tempId,
+        timestamp: DateTime.now(),
+      );
 
       // Item optimista: mostramos de inmediato el mesero activo (PIN
       // multimesero) si lo hay. La resolución completa del employee_id para
@@ -7443,7 +7489,8 @@ class SalesViewModel extends Notifier<CurrentOrderState> {
           // draft): se descarta para que no pise la marca de enviados.
           ++_loadGeneration;
           state = markSent(state);
-          await _persistCurrentState(localOnly: true);
+          // Con la mesa del envío: el cajero pudo salir mientras imprimía.
+          await _persistCurrentState(tableId: sentTableId, localOnly: true);
         } else {
           await _offlinePos.updateSnapshot(
             businessId: businessId,
@@ -8675,6 +8722,12 @@ class SalesViewModel extends Notifier<CurrentOrderState> {
     await syncPendingOfflineActions(reloadActiveOrder: reloadActiveOrder);
   }
 
+  /// La cuenta [captured] (tomada antes de una espera, p. ej. al tocar un
+  /// producto) sigue siendo [current] aunque la sincronización la recargara
+  /// de `local-order-…` a su id real mientras tanto.
+  bool isSameAccount(String captured, String current) =>
+      captured == current || _followedOrderIds[captured] == current;
+
   Future<void> _refreshActiveOrderAfterSync(String businessId) async {
     final activeOrderId = state.order?.id;
     final origin = state.origin;
@@ -8887,6 +8940,9 @@ class SalesViewModel extends Notifier<CurrentOrderState> {
                   localOrderId: previousOrderId,
                 ) ==
                 orderId);
+    if (sameLogicalOrder && previousOrderId != orderId) {
+      _followedOrderIds[previousOrderId!] = orderId;
+    }
     // Cambios de ESTA cuenta aún en la cola (pendientes, fallidos o muertos):
     // lo de pantalla es la verdad local. Antes se cortaba aquí sin leer, y una
     // operación muerta dejaba la cuenta abierta para siempre aunque otro equipo

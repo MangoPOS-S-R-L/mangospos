@@ -15,7 +15,13 @@ class _CatalogTap {
   final calls = <String>[];
   final started = Completer<void>();
   final release = Completer<List<String>>();
-  final tracker = CatalogProductTapTracker();
+  // Cuentas que la sincronización recargó con su id real (como
+  // SalesViewModel.isSameAccount).
+  final followed = <String, String>{};
+  late final tracker = CatalogProductTapTracker(sameAccount: sameAccount);
+
+  bool sameAccount(String captured, String current) =>
+      captured == current || followed[captured] == current;
 
   CatalogProductTapSelection get selection => CatalogProductTapSelection(
     orderId: orderId,
@@ -40,7 +46,8 @@ class _CatalogTap {
     // diálogos controlados para reproducir la respuesta después de navegar.
     Future<void> prepare() => runCatalogProductTap<String, String>(
       isCombo: combo,
-      selectionStillCurrent: () => mounted && captured.matches(selection),
+      selectionStillCurrent: () =>
+          mounted && captured.matches(selection, sameAccount: sameAccount),
       loadComboGroups: () => step('load-combo', ['combo-group']),
       chooseCombo: (_) => step('choose-combo', ['a las rocas']),
       loadModifierGroups: () => step('load-modifiers', ['modifier-group']),
@@ -170,6 +177,51 @@ void main() {
       },
     );
   }
+
+  for (final wait in ['load-modifiers', 'choose-modifiers']) {
+    test('la cuenta local que sube durante $wait sigue siendo la misma: el '
+        'producto entra y la precuenta lo espera', () async {
+      final tap = _CatalogTap()..orderId = 'local-order-A';
+      final pending = tap.tap(defer: wait);
+      await tap.started.future;
+      // La sincronización recarga la cuenta con su id real en plena espera.
+      tap.followed['local-order-A'] = 'order-A-real';
+      tap.orderId = 'order-A-real';
+      expect(
+        tap.tracker.isPending(
+          businessId: 'business-A',
+          orderId: 'order-A-real',
+        ),
+        isTrue,
+        reason: 'la precuenta de la cuenta ya subida espera al producto',
+      );
+      tap.release.complete(['limón']);
+      await pending;
+
+      expect(tap.added, hasLength(1), reason: 'antes se descartaba sin aviso');
+      expect(tap.added.single.orderId, 'order-A-real');
+      expect(tap.consumedMultipliers, 1);
+      expect(
+        tap.tracker.isPending(
+          businessId: 'business-A',
+          orderId: 'order-A-real',
+        ),
+        isFalse,
+      );
+    });
+  }
+
+  test('una cuenta local que no es la recargada sigue descartándose', () async {
+    final tap = _CatalogTap()..orderId = 'local-order-A';
+    final pending = tap.tap(defer: 'load-modifiers');
+    await tap.started.future;
+    tap.followed['local-order-OTRA'] = 'order-B-real';
+    tap.orderId = 'order-B-real';
+    tap.release.complete([]);
+    await pending;
+    expect(tap.added, isEmpty);
+    expect(tap.consumedMultipliers, 0);
+  });
 
   test('A → B → A con la misma orden descarta la visita anterior', () async {
     final tap = _CatalogTap();
