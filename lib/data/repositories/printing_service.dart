@@ -1,4 +1,7 @@
 // lib/data/repositories/printing_service.dart
+import 'dart:convert' show utf8;
+
+import 'package:crypto/crypto.dart' show sha1;
 import 'package:flutter/foundation.dart'
     show
         debugPrint,
@@ -155,6 +158,14 @@ class ReadyPrintReport {
 /// sello propio las colas los descartaban contra el job de la comanda
 /// original —normalmente ya 'done'— sin imprimir nada y sin avisar.
 ///
+/// Cada RONDA también es papel aparte: el envío online pasa
+/// [kitchenRoundIdempotencySuffix]. Antes la comanda original iba sin sufijo
+/// («clave byte-idéntica a la legacy»), pero esa clave es la misma para TODAS
+/// las rondas de la orden: si la ronda 1 llegó alguna vez a `print_jobs`
+/// (unique mientras no esté 'cancelled', aunque ya esté impresa), la ronda 2
+/// chocaba con 23505, recibía el job viejo y nunca imprimía; la cola BT la
+/// descartaba igual. Sin sufijo queda solo para quien no conoce la ronda.
+///
 /// Null cuando no hay `orderId`: sin él no hay nada estable que deduplicar.
 @visibleForTesting
 String? kitchenTicketIdempotencyKey({
@@ -166,6 +177,20 @@ String? kitchenTicketIdempotencyKey({
   if (orderId == null || orderId.isEmpty) return null;
   final tail = (suffix == null || suffix.isEmpty) ? '' : '-$suffix';
   return 'kitchen-$orderId-$areaCode-$printerId$tail';
+}
+
+/// Sufijo de idempotencia de UNA ronda de comanda: hash corto (sha1, 12 hex)
+/// de los ids de las líneas que salen en ese papel, ordenados.
+///
+/// Determinista a propósito: reintentar la MISMA ronda (mismas líneas) da la
+/// misma clave y las colas la siguen deduplicando; otra ronda de la misma
+/// orden + área + impresora trae otras líneas y no choca. Corto para no
+/// inflar la clave con decenas de UUID.
+@visibleForTesting
+String kitchenRoundIdempotencySuffix(Iterable<String> itemIds) {
+  final sorted = itemIds.toList()..sort();
+  final digest = sha1.convert(utf8.encode(sorted.join(',')));
+  return 'round-${digest.toString().substring(0, 12)}';
 }
 
 /// El envío a cocina online falló por RED antes de imprimir un solo ticket.
@@ -265,7 +290,8 @@ class PrintingService {
   /// Confirma la ronda capturada de un envío en vivo. Sin la migración
   /// 20261010_0002 en el servidor NO confirma la orden entera (marcaría
   /// enviados productos que no salen en este papel): falla antes de imprimir
-  /// con un error visible y la ronda sigue por confirmar.
+  /// con un error visible y la ronda sigue por confirmar. Si otro equipo ya
+  /// confirmó la ronda, propaga [KitchenRoundAlreadySentException]: sin papel.
   @visibleForTesting
   Future<({bool merged, DateTime roundStamp})> confirmCapturedRound(
     String orderId,
@@ -530,6 +556,13 @@ class PrintingService {
             },
             businessId: businessId,
             orderId: orderId,
+            // Clave por RONDA: sin ella la ronda 2 reusaba la clave de la 1 y,
+            // si las dos caían a la cola, la 2 nunca imprimía. Un reintento de
+            // estas mismas líneas conserva la clave (ver
+            // [kitchenRoundIdempotencySuffix]).
+            idempotencySuffix: kitchenRoundIdempotencySuffix(
+              areaItems.map((item) => item.id),
+            ),
           );
         } on PrintDeliveryUncertainException catch (e) {
           debugPrint('[kitchen] $areaCode incierta tras confirmar: $e');
@@ -587,6 +620,9 @@ class PrintingService {
     } on KitchenRoundRpcMissingException {
       // Visible tal cual: no se imprimió ni se confirmó nada.
       rethrow;
+    } on KitchenRoundAlreadySentException {
+      // Otro equipo ya confirmó la ronda: «Ya estaba en cocina», sin papel.
+      rethrow;
     } catch (e) {
       if (!printingStarted && OfflinePosService.isTransportError(e)) {
         throw KitchenSendNetworkException(e);
@@ -613,7 +649,9 @@ class PrintingService {
     // dentro de las colas de reintento (cloud queue y cola BT), que
     // deduplican por clave. Sin él, una REIMPRESIÓN o un ticket de LISTO
     // reusan la clave de la comanda original y la cola los descarta en
-    // silencio. Null = comanda original (clave legacy, byte-idéntica).
+    // silencio. La comanda original también lo pasa: su ronda
+    // ([kitchenRoundIdempotencySuffix]) o la local. Null = clave legacy, que
+    // comparten todas las rondas de la orden.
     String? idempotencySuffix,
     bool localOnly = false,
   }) async {

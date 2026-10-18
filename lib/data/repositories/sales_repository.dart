@@ -56,6 +56,18 @@ class OrderOutOfScopeException implements Exception {
   String toString() => 'ORDER_OUT_OF_SCOPE';
 }
 
+/// «Enviar Pedido» llegó tarde: `fn_confirm_order_items_to_kitchen` no
+/// confirmó NINGUNA de las líneas capturadas, porque entre la lectura y el
+/// envío otro equipo ya las mandó a cocina (o las quitó). Imprimirlas sacaba
+/// un segundo papel de la misma ronda. No se imprime ni se toca la orden.
+class KitchenRoundAlreadySentException implements Exception {
+  const KitchenRoundAlreadySentException();
+  @override
+  String toString() =>
+      'Ya estaba en cocina: otro equipo envió estos productos. No se imprimió '
+      'otra vez.';
+}
+
 /// Traduce los errores del candado de órdenes cerradas (migración
 /// `20260819_0004_no_items_on_closed_order`) a algo que el mesero pueda
 /// accionar. El servidor los manda con SQLSTATE propio:
@@ -3005,14 +3017,36 @@ class SalesRepository {
   /// haber salido en el papel. No envuelve el error: sin la migración
   /// (PGRST202) quien llama falla con un aviso visible; nunca se confirma la
   /// orden entera en su lugar.
+  ///
+  /// La RPC devuelve cuántas líneas pasó de borrador a cocina. Si fueron 0
+  /// de una ronda con líneas, otro equipo ya la confirmó (y la imprimió):
+  /// lanza [KitchenRoundAlreadySentException] antes de sellar nada, para que
+  /// no salga un segundo papel. Si fueron MENOS de las pedidas, el servidor no
+  /// dice cuáles confirmó ESTA llamada (todas quedan 'pending', sean de quien
+  /// sean): se imprime la ronda completa como siempre —saltarse líneas que sí
+  /// confirmó esta llamada las dejaría sin papel— y solo se registra.
+  /// Respuesta no numérica (función vieja): comportamiento de siempre.
   Future<({bool merged, DateTime roundStamp})> confirmRoundToKitchen(
     String orderId,
     List<String> itemIds,
   ) async {
-    await _client.rpc(
+    final confirmed = await _client.rpc(
       SalesQueries.rpcConfirmOrderItemsToKitchen,
       params: {'p_order_id': orderId, 'p_item_ids': itemIds},
     );
+    final count = confirmed is num
+        ? confirmed.toInt()
+        : int.tryParse(confirmed?.toString() ?? '');
+    if (count != null && itemIds.isNotEmpty) {
+      if (count <= 0) throw const KitchenRoundAlreadySentException();
+      if (count < itemIds.length) {
+        debugPrint(
+          '[kitchen] ronda parcial en $orderId: el servidor confirmó $count '
+          'de ${itemIds.length} líneas; el resto ya no estaba en borrador (otro '
+          'equipo lo envió o lo quitó).',
+        );
+      }
+    }
     final round = await _resolveRoundStamp(orderId);
     try {
       await _client

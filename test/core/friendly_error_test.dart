@@ -80,6 +80,93 @@ void main() {
       expect(message.contains('subtype'), isFalse);
     });
 
+    test('desenvuelve Exception anidados y muestra la causa en español', () {
+      // Caso real 17-oct: el cajero veía «Intenta de nuevo» y volvía a tocar
+      // Enviar Pedido, cuando la causa era que ya no quedaba nada por enviar.
+      final message = FriendlyError.humanize(
+        'Error al enviar el pedido: Exception: Error al enviar orden a '
+        'cocina: Exception: No hay items nuevos pendientes de enviar a cocina',
+      );
+
+      expect(
+        message,
+        'Error al enviar el pedido. No hay items nuevos pendientes de enviar '
+        'a cocina.',
+      );
+      expect(message, isNot(contains('Exception')));
+      expect(message, isNot(contains('Intenta de nuevo')));
+    });
+
+    test('«Ya estaba en cocina…» se conserva aunque venga envuelto', () {
+      const sentence =
+          'Ya estaba en cocina: otro equipo ya envió esta ronda. No se '
+          'imprimió nada.';
+      // Sin nada técnico: intacto.
+      expect(
+        FriendlyError.humanize('Error al enviar el pedido: $sentence'),
+        'Error al enviar el pedido: $sentence',
+      );
+      // Envuelto en el tipo de la excepción y en otros `Exception:`.
+      expect(
+        FriendlyError.humanize(
+          'Error al enviar el pedido: Exception: Error al enviar orden a '
+          'cocina: KitchenRoundAlreadySentException: $sentence',
+        ),
+        'Error al enviar el pedido. $sentence',
+      );
+      expect(
+        FriendlyError.humanize('KitchenRoundAlreadySentException: $sentence'),
+        sentence,
+      );
+      expect(
+        FriendlyError.from(
+          Exception('KitchenRoundAlreadySentException: Ya estaba en cocina…'),
+        ),
+        'Ya estaba en cocina…',
+      );
+    });
+
+    test('un StateError con frase en español conserva la frase', () {
+      const cause = 'No se pudo identificar el negocio para guardar el cobro.';
+      expect(FriendlyError.humanize('Bad state: $cause'), cause);
+      expect(
+        FriendlyError.humanize('No se pudo cobrar: Bad state: $cause'),
+        'No se pudo cobrar. $cause',
+      );
+      expect(FriendlyError.from(StateError(cause)), cause);
+    });
+
+    test('la cadena de envoltorios sigue ocultando texto técnico', () {
+      expect(
+        FriendlyError.humanize(
+          'Error al enviar el pedido: Exception: Error al enviar orden a '
+          'cocina: SocketException: Connection refused (errno = 61)',
+        ),
+        'Error al enviar el pedido. ${FriendlyError.connection}',
+      );
+      // Mensajes internos de Dart (en inglés) no llegan a pantalla.
+      expect(
+        FriendlyError.humanize(
+          'No se pudo cobrar: Exception: Bad state: No element',
+        ),
+        'No se pudo cobrar. ${FriendlyError.retry}',
+      );
+      expect(
+        FriendlyError.humanize(
+          'No se pudo guardar: Exception: Falló la carga de '
+          'https://supabase.mangopos.do/rest/v1/orders',
+        ),
+        'No se pudo guardar. ${FriendlyError.retry}',
+      );
+      expect(
+        FriendlyError.humanize(
+          'No se pudo guardar: Exception: No hay caja abierta '
+          '#0 main (package:mangopos/main.dart:10)',
+        ),
+        'No se pudo guardar. ${FriendlyError.retry}',
+      );
+    });
+
     test('recorta mensajes larguisimos', () {
       final message = FriendlyError.humanize('x' * 500);
       expect(message.length, lessThanOrEqualTo(FriendlyError.maxLength));

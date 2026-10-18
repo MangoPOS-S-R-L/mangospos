@@ -13,6 +13,16 @@
 // TCP directo. Con 4 tablets corriendo el worker, el claim atómico garantiza que
 // solo UNA imprima cada job → sin doble impresión.
 //
+// Reglas que evitan las «impresiones repetidas solas» (17-oct):
+//   - Entrega INCIERTA (los bytes empezaron a salir y la conexión murió) es
+//     TERMINAL: nunca vuelve a la cola. Reintentarla sacaba la misma comanda
+//     otra vez, con el pie original.
+//   - Una vez impreso, jamás se marca como fallido: si `markPrinted` falla, el
+//     job se queda como está (en proceso), sin reintento.
+//   - Edad máxima: una comanda que lleva más de 10 min en la cola (5 min el
+//     resto) ya no se imprime. Se marca vencida y queda en Salud de impresión.
+//   - Respeta la hora de reintento que fija el servidor (backoff).
+//
 // Ciclo de vida: igual que el heartbeat scheduler — `start()` al entrar al shell
 // de ventas, `stop()` al disponer el provider. No-op en Web (no hay socket TCP).
 
@@ -22,10 +32,208 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import 'package:mangopos/core/network/network_time.dart';
 import 'package:mangopos/data/repositories/printing_repository.dart';
 import 'package:mangopos/data/repositories/printing_v2_repository.dart';
 import 'package:mangopos/presentation/settings/more settings/printing/printers/viewmodel/printers_viewmodel.dart';
+import 'package:mangopos/services/session/session_controller.dart';
 import 'device_identity.dart';
+
+/// Marca que el servidor y la app reconocen como «pudo haber salido»: con
+/// ella `fn_complete_print_job` y `fn_reclaim_stale_print_jobs` (20261009_0001)
+/// dejan el job terminal, sin reintento ni failover.
+const String kPrintDeliveryUncertainTag = '[DELIVERY_UNCERTAIN]';
+
+/// Motivo con el que se descarta un job que esperó demasiado en la cola.
+const String kPrintJobExpiredReason = 'vencida: no se imprime tarde';
+
+/// Edad máxima con la que el worker todavía imprime un job de la cola.
+///
+/// Una comanda que sale 40 min (o un día) después llega repetida o fuera de
+/// tiempo: la cocina ya la hizo, o la mesa ya se fue. Una precuenta o factura
+/// vieja confunde más de lo que ayuda. Mejor dejarla visible en Salud de
+/// impresión para que alguien decida si la reimprime.
+@visibleForTesting
+Duration cloudQueueMaxAge(String? kind) => kind == 'kitchen_order'
+    ? const Duration(minutes: 10)
+    : const Duration(minutes: 5);
+
+/// Qué hace el worker con un job pendiente que acaba de listar.
+@visibleForTesting
+enum CloudQueueJobDecision {
+  /// Elegible: se intenta el claim y se imprime.
+  print,
+
+  /// Pasó su edad máxima: se marca vencida (terminal) sin imprimir.
+  expire,
+
+  /// El servidor fijó un reintento a futuro (backoff): se deja para después.
+  waitForRetry,
+}
+
+/// Decide qué hacer con [row] (fila de `print_jobs`) a la hora [nowUtc].
+///
+/// La edad manda sobre el backoff: un job vencido se descarta aunque tenga un
+/// reintento programado. Sin `created_at` legible no se descarta (no hay con
+/// qué medir la edad).
+@visibleForTesting
+CloudQueueJobDecision decideCloudQueueJob(
+  Map<String, dynamic> row,
+  DateTime nowUtc,
+) {
+  final createdAt = _parseUtc(row['created_at']);
+  if (createdAt != null &&
+      nowUtc.difference(createdAt) > cloudQueueMaxAge(row['kind'] as String?)) {
+    return CloudQueueJobDecision.expire;
+  }
+  // `next_attempt_at` lo fija fn_mark_print_job_failed (v2, la que usa este
+  // worker); `next_retry_at`, fn_complete_print_job (agente). Se respetan las
+  // dos: antes se reintentaba cada 15 s sin importar el backoff.
+  for (final column in const ['next_attempt_at', 'next_retry_at']) {
+    final at = _parseUtc(row[column]);
+    if (at != null && at.isAfter(nowUtc)) {
+      return CloudQueueJobDecision.waitForRetry;
+    }
+  }
+  return CloudQueueJobDecision.print;
+}
+
+DateTime? _parseUtc(Object? raw) {
+  if (raw == null) return null;
+  return DateTime.tryParse(raw.toString())?.toUtc();
+}
+
+/// Cómo terminó un job que este equipo ya reclamó.
+@visibleForTesting
+enum CloudQueueJobResult {
+  /// Impreso y registrado como impreso.
+  printed,
+
+  /// Impreso, pero no se pudo registrar: queda en proceso, SIN reintento.
+  printedButNotMarked,
+
+  /// Pudo haber salido: terminal con [kPrintDeliveryUncertainTag].
+  uncertain,
+
+  /// Falló antes de enviar bytes: el servidor decide el reintento.
+  failed,
+}
+
+/// Imprime un job ya reclamado y lo reporta, sin que un fallo de REPORTE se
+/// convierta jamás en una segunda copia.
+///
+/// - [markUncertain] debe dejar el job terminal (sin reintento).
+/// - [markFailed] solo se llama si los bytes NO alcanzaron a salir.
+/// - Si [markPrinted] falla después de imprimir, se registra y se deja: antes
+///   el mismo `catch` lo mandaba a `markFailed` → 'retry' → otra copia.
+@visibleForTesting
+Future<CloudQueueJobResult> runClaimedCloudQueueJob({
+  required String jobId,
+  required Future<void> Function() printJob,
+  required Future<void> Function() markPrinted,
+  required Future<void> Function(String reason) markUncertain,
+  required Future<String> Function(String error) markFailed,
+}) async {
+  try {
+    await printJob();
+  } on PrintLikelyDeliveredException {
+    // Los bytes salieron (RST post-flush). Se trata como impreso para no
+    // re-imprimir el mismo ticket.
+    return _markPrintedOrLeave(jobId, markPrinted);
+  } on PrintDeliveryUncertainException catch (e) {
+    // Los bytes empezaron a salir y no se sabe si llegaron. Reintentar aquí
+    // sacaba la misma comanda dos veces: queda terminal y visible para que
+    // alguien revise en el área antes de reimprimir.
+    try {
+      await markUncertain('$kPrintDeliveryUncertainTag $e');
+    } catch (err) {
+      debugPrint('[QueueDrainer] job $jobId incierto sin registrar: $err');
+    }
+    return CloudQueueJobResult.uncertain;
+  } catch (e) {
+    // No alcanzó a salir nada: reintentar es seguro. markFailed decide del
+    // lado servidor si reintenta (con backoff) o lo manda a dead-letter.
+    try {
+      final status = await markFailed(e.toString());
+      debugPrint('[QueueDrainer] job $jobId falló ($status): $e');
+    } catch (err) {
+      debugPrint('[QueueDrainer] job $jobId falló sin registrar: $err ($e)');
+    }
+    return CloudQueueJobResult.failed;
+  }
+  return _markPrintedOrLeave(jobId, markPrinted);
+}
+
+/// Ya hay papel: desde aquí NUNCA se marca como fallido.
+Future<CloudQueueJobResult> _markPrintedOrLeave(
+  String jobId,
+  Future<void> Function() markPrinted,
+) async {
+  try {
+    await markPrinted();
+    return CloudQueueJobResult.printed;
+  } catch (e) {
+    // El job queda 'in_progress': ni este worker (lista pending/retry) ni el
+    // agente (pending/failed) lo vuelven a tomar. Mejor un estado viejo en
+    // la cola que una segunda comanda en la cocina.
+    debugPrint('[QueueDrainer] job $jobId impreso pero sin marcar: $e');
+    return CloudQueueJobResult.printedButNotMarked;
+  }
+}
+
+/// El negocio cuya cola drena este equipo: el ACTIVO de la sesión. Solo sin
+/// negocio activo cae a [firstBusinessFallback] (el primero del usuario).
+/// Antes siempre usaba el primero: un dueño con varias sucursales drenaba la
+/// cola de otro local y la del suyo quedaba atascada.
+@visibleForTesting
+Future<String?> resolveCloudQueueBusinessId({
+  required String? activeBusinessId,
+  required Future<String?> Function() firstBusinessFallback,
+}) async {
+  final active = activeBusinessId?.trim();
+  if (active != null && active.isNotEmpty) return active;
+  return firstBusinessFallback();
+}
+
+/// Deja el job TERMINAL con [reason], con la misma forma que usa el
+/// servidor para la entrega incierta (20261009_0001): 'failed' con
+/// `retry_count` 5 y sin hora de reintento. Así no lo toma este worker
+/// (lista pending/retry), ni el agente (`fn_claim_next_print_job` exige
+/// retry_count < 5), y Salud de impresión lo cuenta como fallido.
+///
+/// No usa `fn_mark_print_job_failed`: esa siempre programa 'retry' hasta
+/// agotar intentos. Ni `fn_complete_print_job`: sin la marca incierta
+/// reintenta (y un vencido NO es incierto: nunca salió). UPDATE directo
+/// bajo RLS del negocio, como `retryJob`/`cancelJob`.
+@visibleForTesting
+Future<void> markPrintJobTerminal(
+  SupabaseClient sb, {
+  required String jobId,
+  required String reason,
+  required List<String> fromStatuses,
+}) async {
+  try {
+    await sb
+        .from('print_jobs')
+        .update({
+          'status': 'failed',
+          'retry_count': 5,
+          'next_retry_at': null,
+          'next_attempt_at': null,
+          'claimed_by': null,
+          'claimed_at': null,
+          'error': reason,
+          'last_error': reason,
+        })
+        .eq('id', jobId)
+        .inFilter('status', fromStatuses);
+  } catch (e) {
+    // Sin registrar, el job queda donde estaba. Un vencido se reintenta
+    // marcar en el próximo tick; un incierto queda 'in_progress', que nadie
+    // vuelve a tomar.
+    debugPrint('[QueueDrainer] no se pudo cerrar el job $jobId: $e');
+  }
+}
 
 class CloudPrintQueueWorker {
   CloudPrintQueueWorker(this._ref);
@@ -73,14 +281,20 @@ class CloudPrintQueueWorker {
     final user = supabase.auth.currentUser;
     if (user == null) return; // sin auth, sin negocio que drenar
 
-    final businessId = await _resolveBusinessId(supabase, user.id);
+    final businessId = await resolveCloudQueueBusinessId(
+      activeBusinessId: _ref.read(sessionProvider).activeBusinessId,
+      firstBusinessFallback: () => _firstBusinessId(supabase, user.id),
+    );
     if (businessId == null) return;
 
     final List<dynamic> rows;
     try {
       rows = await supabase
           .from('print_jobs')
-          .select('id, data_hex, ip, port')
+          .select(
+            'id, data_hex, ip, port, kind, created_at, next_attempt_at, '
+            'next_retry_at',
+          )
           .eq('business_id', businessId)
           .inFilter('status', const ['pending', 'retry'])
           .order('created_at', ascending: true)
@@ -93,6 +307,11 @@ class CloudPrintQueueWorker {
     }
     if (rows.isEmpty) return;
 
+    // Hora de la red si ya se midió (main.dart la sondea al arrancar): un
+    // equipo con el reloj adelantado daría por vencidas comandas recién
+    // encoladas. `created_at` es hora del servidor.
+    final nowUtc = NetworkTime.instantOrNull() ?? DateTime.now().toUtc();
+
     final deviceId = await DeviceIdentity.getOrCreateId(businessId);
     final v2 = PrintJobV2Repository(supabase);
     final repo = _ref.read(printingPrintersRepositoryProvider);
@@ -100,11 +319,39 @@ class CloudPrintQueueWorker {
     for (final raw in rows) {
       final m = raw as Map<String, dynamic>;
       final jobId = (m['id'] as String?)?.trim();
+      if (jobId == null || jobId.isEmpty) continue;
+
+      switch (decideCloudQueueJob(m, nowUtc)) {
+        case CloudQueueJobDecision.waitForRetry:
+          continue;
+        case CloudQueueJobDecision.expire:
+          // También los USB/BT ('0.0.0.0'): si el equipo que los imprime
+          // vuelve horas después, sacaría todo de golpe. Y vencidos al frente
+          // de la cola tapaban a los nuevos (se listan 10 por tick).
+          final created = _parseUtc(m['created_at']);
+          final minutes = created == null
+              ? '?'
+              : nowUtc.difference(created).inMinutes.toString();
+          await markPrintJobTerminal(
+            supabase,
+            jobId: jobId,
+            reason:
+                '$kPrintJobExpiredReason ($minutes min en la cola; máximo '
+                '${cloudQueueMaxAge(m['kind'] as String?).inMinutes} min)',
+            // Condicional: si otra tablet o el agente lo tomó mientras tanto,
+            // no se toca.
+            fromStatuses: const ['pending', 'retry'],
+          );
+          debugPrint('[QueueDrainer] job $jobId vencido ($minutes min)');
+          continue;
+        case CloudQueueJobDecision.print:
+          break;
+      }
+
       final ip = (m['ip'] as String?)?.trim();
       final port = (m['port'] as num?)?.toInt() ?? 9100;
       final hex = (m['data_hex'] as String?)?.trim();
 
-      if (jobId == null || jobId.isEmpty) continue;
       // Sin destino de red real (USB/BT van por host; '0.0.0.0' es placeholder).
       if (ip == null || ip.isEmpty || ip == '0.0.0.0') continue;
       if (hex == null || hex.length < 2) continue;
@@ -124,33 +371,34 @@ class CloudPrintQueueWorker {
       }
       if (!won) continue; // otra tablet lo tomó
 
-      try {
-        await repo.printRawDirectTcp(
+      final result = await runClaimedCloudQueueJob(
+        jobId: jobId,
+        printJob: () => repo.printRawDirectTcp(
           ip: ip,
           port: port,
           data: bytes,
           attempts: 3,
-        );
-        await v2.markPrinted(jobId);
-        debugPrint('[QueueDrainer] job $jobId impreso desde la cola → $ip:$port');
-      } on PrintLikelyDeliveredException {
-        // Los bytes salieron (RST post-flush). Tratamos como impreso para no
-        // re-imprimir el mismo ticket.
-        await v2.markPrinted(jobId);
-      } catch (e) {
-        // markFailed decide del lado servidor si reintenta (con backoff) o lo
-        // manda a dead-letter tras max_attempts.
-        final status = await v2.markFailed(
+        ),
+        markPrinted: () => v2.markPrinted(jobId),
+        markUncertain: (reason) => markPrintJobTerminal(
+          supabase,
           jobId: jobId,
-          error: e.toString(),
-          transport: 'network',
+          reason: reason,
+          // Solo el claim de este worker (fn_claim_print_job → in_progress).
+          fromStatuses: const ['in_progress'],
+        ),
+        markFailed: (error) =>
+            v2.markFailed(jobId: jobId, error: error, transport: 'network'),
+      );
+      if (result == CloudQueueJobResult.printed) {
+        debugPrint(
+          '[QueueDrainer] job $jobId impreso desde la cola → $ip:$port',
         );
-        debugPrint('[QueueDrainer] job $jobId falló ($status): $e');
       }
     }
   }
 
-  Future<String?> _resolveBusinessId(SupabaseClient sb, String userId) async {
+  Future<String?> _firstBusinessId(SupabaseClient sb, String userId) async {
     try {
       final row = await sb
           .from('user_businesses')

@@ -85,7 +85,9 @@ class FriendlyError {
   /// tipico de `'No se pudo guardar: $e'`.
   ///
   /// Conserva la parte escrita a mano y reemplaza la cola tecnica por la causa
-  /// en español. Si el mensaje no tiene nada tecnico, lo devuelve igual.
+  /// en español. Si el mensaje no tiene nada tecnico, lo devuelve igual. Si la
+  /// cola es solo una cadena de `Exception: ` / `Bad state: ` alrededor de una
+  /// frase en español, esa frase es la causa que se muestra.
   static String humanize(String message) {
     final clean = _collapse(_stripExceptionPrefix(message));
     if (clean.isEmpty) return unknown;
@@ -331,6 +333,9 @@ class FriendlyError {
     final text = _collapse(_stripExceptionPrefix(raw));
     if (text.isEmpty) return fallback;
 
+    final kept = _keptSentence(text);
+    if (kept != null) return kept;
+
     final lower = text.toLowerCase();
 
     // TLS primero: el motivo exacto cambia por completo lo que el usuario debe
@@ -368,8 +373,80 @@ class FriendlyError {
     if (_firstTechnicalIndex(text) == null && text.contains(' ')) {
       return _cap(_capitalize(text));
     }
+
+    // Envoltorios anidados (`…: Exception: …: Exception: …`, `Bad state: …`)
+    // alrededor de una causa escrita en español: se muestra esa causa. Antes
+    // el primer `Exception` cortaba todo y «No hay items nuevos pendientes de
+    // enviar a cocina» salía como un «Intenta de nuevo» genérico (17-oct).
+    final rootCause = _humanRootCause(text);
+    if (rootCause != null) return _cap(rootCause);
     return fallback;
   }
+
+  /// Frases de la app que el cajero debe leer tal cual aunque lleguen
+  /// envueltas en tipos técnicos, p. ej. `KitchenRoundAlreadySentException:
+  /// Ya estaba en cocina…` (otro equipo ya mandó la ronda; no se imprimió).
+  static const List<String> _keptSentenceStarts = ['ya estaba en cocina'];
+
+  /// La frase desde su inicio conocido hasta el primer texto técnico que
+  /// venga detrás (si hay alguno).
+  static String? _keptSentence(String text) {
+    final lower = text.toLowerCase();
+    for (final start in _keptSentenceStarts) {
+      final index = lower.indexOf(start);
+      if (index < 0) continue;
+      var sentence = text.substring(index);
+      final technical = _firstTechnicalIndex(sentence);
+      if (technical != null) sentence = sentence.substring(0, technical);
+      sentence = _trimSeparators(sentence);
+      if (sentence.isEmpty) continue;
+      return _cap(_sentence(_capitalize(sentence)));
+    }
+    return null;
+  }
+
+  /// Envoltorios que Dart pega al `toString()` de una excepción escrita a
+  /// mano: `Exception: ` (de `Exception('…')`) y `Bad state: ` (de
+  /// `StateError('…')`). `SocketException:` no cuenta: no hay límite de
+  /// palabra antes de `Exception`.
+  static final RegExp _wrapperPattern = RegExp(
+    r'\b(?:Exception|Bad state)\s*:\s*',
+  );
+
+  /// Palabras que delatan una frase en español. Sin «no» ni «a»: también son
+  /// inglés y dejarían pasar `Bad state: No element`.
+  static final RegExp _spanishWordPattern = RegExp(
+    r'(?:^|[^a-záéíóúñ])(?:de|del|la|las|el|los|se|que|en|una|para|por|con|'
+    r'hay|ya|sin|su|al|es|lo|le|esta|este|pudo|puede)(?=$|[^a-záéíóúñ])',
+  );
+
+  /// Causa de fondo de una cadena de envoltorios, solo si TODOS los tramos
+  /// son texto humano y la causa está en español. Lo demás (sockets, URLs,
+  /// códigos SQL, trazas, mensajes internos de Dart en inglés) sigue oculto.
+  static String? _humanRootCause(String text) {
+    if (!_wrapperPattern.hasMatch(text)) return null;
+    final segments = text
+        .split(_wrapperPattern)
+        .map(_trimSeparators)
+        .where((segment) => segment.isNotEmpty)
+        .toList(growable: false);
+    if (segments.isEmpty) return null;
+    if (segments.any((segment) => _firstTechnicalIndex(segment) != null)) {
+      return null;
+    }
+    final cause = segments.last;
+    if (!cause.contains(' ') || !_looksSpanish(cause)) return null;
+    return _sentence(_capitalize(cause));
+  }
+
+  static bool _looksSpanish(String text) {
+    final lower = text.toLowerCase();
+    return RegExp(r'[áéíóúñ¿¡]').hasMatch(lower) ||
+        _spanishWordPattern.hasMatch(lower);
+  }
+
+  static String _sentence(String text) =>
+      RegExp(r'[A-Za-z0-9áéíóúñÁÉÍÓÚÑ]$').hasMatch(text) ? '$text.' : text;
 
   /// Quita envoltorios `Exception: ` / `Error: ` del inicio, repetidamente.
   static String _stripExceptionPrefix(String text) {

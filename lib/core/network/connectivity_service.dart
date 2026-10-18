@@ -30,7 +30,9 @@ class ConnectivityDiagnostics {
   final String? lastProbeError;
   final Duration? lastProbeDuration;
 
-  bool get isConnected => adapterUp && reachable;
+  /// Igual que [ConnectivityService.isConnected]: con el adaptador abajo,
+  /// `reachable` solo es true si un sondeo HTTP lo desmintió.
+  bool get isConnected => reachable;
 }
 
 /// Servicio de monitoreo de conectividad.
@@ -51,9 +53,14 @@ class ConnectivityService {
       StreamController<bool>.broadcast();
 
   bool _adapterUp = true;
+  // Invariante: con el adaptador abajo solo vuelve a true por un sondeo HTTP
+  // que respondió (el aviso de adaptador caído lo baja al instante).
   bool _reachable = true;
   bool _initialized = false;
   int _failedProbes = 0;
+
+  /// [simulateDisconnect] activo: los sondeos no deshacen la simulación.
+  bool _simulatedOffline = false;
 
   // Diagnostico del ultimo probe — expuesto via [diagnostics] para
   // que la UI muestre exactamente que rompio (path probado, status,
@@ -137,9 +144,13 @@ class ConnectivityService {
   /// Stream de cambios de conectividad efectiva (adapter + alcance real).
   Stream<bool> get connectionStream => _connectionController.stream;
 
-  /// Conectividad efectiva: adapter up Y Supabase alcanzable.
+  /// Conectividad efectiva: Supabase alcanzable. Con el adaptador arriba, por
+  /// el healthcheck; con el adaptador abajo, solo si un sondeo HTTP respondió
+  /// igual: connectivity_plus reporta «none» en falso en algunos equipos y
+  /// antes la caja quedaba sin conexión para siempre (comandas solo por la
+  /// LAN, la cola sin subir, «Sincronizar ahora» sin efecto).
   /// Esta es la propiedad que deben consultar las ramas offline del POS.
-  bool get isConnected => _adapterUp && _reachable;
+  bool get isConnected => _reachable;
 
   /// Estado del adaptador puro (sin healthcheck). Útil solo para diagnóstico
   /// o UI que distinga "sin wifi" vs "wifi pero servidor caído".
@@ -162,7 +173,7 @@ class ConnectivityService {
   /// Una petición real al servidor acaba de fallar por red. Sondea YA (y
   /// confirma enseguida) en vez de esperar al siguiente tick de 30s.
   void reportTransportFailure() {
-    if (!_initialized || !_adapterUp || !_reachable) return;
+    if (!_initialized || !_reachable) return;
     final now = DateTime.now();
     final last = _lastTransportReportAt;
     if (last != null && now.difference(last) < _transportReportThrottle) {
@@ -206,6 +217,9 @@ class ConnectivityService {
       await _probeReachability();
     } else {
       _reachable = false;
+      // El «none» puede ser falso: un sondeo HTTP en segundo plano lo
+      // confirma o lo desmiente sin demorar el arranque.
+      unawaited(_probeOnce().then((_) => _rearmPollingIfStateChanged()));
     }
 
     // Escuchar cambios del adapter.
@@ -245,12 +259,14 @@ class ConnectivityService {
     if (_adapterUp) {
       unawaited(_probeOnce().then((_) => _rearmPollingIfStateChanged()));
     } else {
-      // Adapter abajo → forzamos reachable=false al toque.
+      // Adapter abajo → forzamos reachable=false al toque. El sondeo rápido
+      // (cada 5 s) sigue: si el HTTP responde, el «none» era falso.
       _failedProbes = _failureThreshold;
       if (_reachable) {
         _reachable = false;
         _emitCombined();
       }
+      _rearmPollingIfStateChanged();
     }
   }
 
@@ -285,13 +301,17 @@ class ConnectivityService {
   /// status 2xx/3xx exactos contra /auth/v1/health — si ese path estaba
   /// bloqueado por el proxy o requeria auth, el cajero se quedaba
   /// "offline" indefinidamente aunque el resto del Supabase respondiera.
+  ///
+  /// Con el adaptador abajo también se sondea: si responde, el «none» era
+  /// falso y la caja queda conectada; si no, un solo fallo basta (ver
+  /// [_markProbeFailure]).
   Future<void> _probeReachability({bool emit = false}) async {
-    if (!_adapterUp) {
+    if (_simulatedOffline) {
       _reachable = false;
       _lastProbeAt = DateTime.now();
       _lastProbeUrl = null;
       _lastProbeStatus = null;
-      _lastProbeError = 'adapter down';
+      _lastProbeError = 'desconexión simulada';
       _lastProbeDuration = null;
       return;
     }
@@ -342,7 +362,11 @@ class ConnectivityService {
       _lastHttpProbeFailedAt = null;
       if (!_reachable) {
         _reachable = true;
-        debugPrint('Supabase reachable again');
+        debugPrint(
+          _adapterUp
+              ? 'Supabase reachable again'
+              : 'Supabase reachable aunque el adaptador dice none',
+        );
       }
     } else {
       _markProbeFailure(lastReason ?? 'unknown');
@@ -364,6 +388,11 @@ class ConnectivityService {
 
   void _markProbeFailure(String reason) {
     _failedProbes++;
+    // Adaptador abajo y el HTTP tampoco responde: dos señales, no hace falta
+    // esperar la confirmación.
+    if (!_adapterUp && _failedProbes < _failureThreshold) {
+      _failedProbes = _failureThreshold;
+    }
     _lastHttpProbeFailedAt = DateTime.now();
     if (_failedProbes >= _failureThreshold && _reachable) {
       _reachable = false;
@@ -376,6 +405,9 @@ class ConnectivityService {
       'Connectivity combined: $isConnected '
       '(adapter=$_adapterUp reachable=$_reachable)',
     );
+    // Un sondeo que termina después de [dispose] no debe lanzar (dejaba
+    // fallando a quien esperaba forceReachabilityCheck).
+    if (_connectionController.isClosed) return;
     _connectionController.add(isConnected);
   }
 
@@ -387,7 +419,8 @@ class ConnectivityService {
     final interval = _reachable ? _probeInterval : _probeIntervalFast;
     _pollingArmedReachable = _reachable;
     _reachabilityTimer = Timer.periodic(interval, (_) async {
-      if (!_adapterUp) return;
+      // También con el adaptador abajo: ver _probeReachability.
+      if (_simulatedOffline) return;
       await _probeOnce();
       // Primer fallo sin llegar al umbral: confirmar en segundos, no en 30s.
       if (_reachable && _failedProbes > 0) _scheduleConfirmProbe();
@@ -422,6 +455,7 @@ class ConnectivityService {
 
   /// Forzar un check ad-hoc. Útil cuando un viewmodel acaba de fallar una
   /// llamada y quiere re-validar el estado sin esperar al próximo poll.
+  /// Sondea por HTTP aunque el adaptador diga «none» («Sincronizar ahora»).
   Future<bool> forceReachabilityCheck() async {
     await _probeOnce();
     _rearmPollingIfStateChanged();
@@ -431,6 +465,7 @@ class ConnectivityService {
   /// Simular desconexión (para testing).
   void simulateDisconnect() {
     debugPrint('🔴 Simulating disconnect...');
+    _simulatedOffline = true;
     _adapterUp = false;
     _reachable = false;
     _failedProbes = _failureThreshold;
@@ -440,6 +475,7 @@ class ConnectivityService {
   /// Simular reconexión (para testing).
   void simulateReconnect() {
     debugPrint('🟢 Simulating reconnect...');
+    _simulatedOffline = false;
     _adapterUp = true;
     _reachable = true;
     _failedProbes = 0;

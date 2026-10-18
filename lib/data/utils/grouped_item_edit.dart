@@ -12,6 +12,21 @@ class GroupedItemEdit {
   final List<String> removedIds;
 }
 
+/// Una sola línea por id (gana la última, en la posición de esa última): un
+/// cambio de grupo que cae sobre una copia que ya traía la línea no la
+/// muestra dos veces.
+List<OrderItem> dedupeItemsById(List<OrderItem> items) {
+  final last = <String, int>{};
+  for (var i = 0; i < items.length; i++) {
+    last[items[i].id] = i;
+  }
+  if (last.length == items.length) return items;
+  return [
+    for (var i = 0; i < items.length; i++)
+      if (last[items[i].id] == i) items[i],
+  ];
+}
+
 List<OrderItem> repriceOfferGroups(List<OrderItem> items) {
   final result = [...items];
   final groups = <String, List<int>>{};

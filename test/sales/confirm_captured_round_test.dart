@@ -131,4 +131,90 @@ void main() {
     expect(query, contains('kitchen_sent_at=is.null'));
     expect(query, contains('order_id=eq.$_order'));
   });
+
+  // 17-oct: otro equipo confirmó la ronda entre la lectura y el envío. La RPC
+  // devuelve cuántas líneas confirmó; antes se ignoraba e imprimía todo igual
+  // (dos papeles de la misma ronda).
+  group('cuenta de la RPC', () {
+    ({SupabaseClient client, List<http.Request> requests}) mockWithRpc(
+      String rpcBody,
+    ) {
+      final requests = <http.Request>[];
+      final mock = SupabaseClient(
+        'http://localhost:54321',
+        'test-key',
+        httpClient: MockClient((request) async {
+          requests.add(request);
+          final isRpc = request.url.path.contains('/rpc/');
+          final body = request.method == 'GET'
+              ? '[]'
+              : (isRpc ? rpcBody : 'null');
+          return http.Response(
+            body,
+            200,
+            headers: {'content-type': 'application/json'},
+            request: request,
+          );
+        }),
+      );
+      addTearDown(mock.dispose);
+      return (client: mock, requests: requests);
+    }
+
+    test('0 de una ronda con líneas: «Ya estaba en cocina», sin sellar ni '
+        'reabrir la cocina', () async {
+      final m = mockWithRpc('0');
+      await expectLater(
+        SalesRepository(m.client).confirmRoundToKitchen(_order, [_a, _b]),
+        throwsA(
+          isA<KitchenRoundAlreadySentException>().having(
+            (e) => e.toString(),
+            'mensaje',
+            contains('Ya estaba en cocina'),
+          ),
+        ),
+      );
+      expect(
+        m.requests.where((r) => r.method == 'PATCH'),
+        isEmpty,
+        reason: 'la ronda la selló el equipo que la confirmó',
+      );
+    });
+
+    test('todas confirmadas: sella la ronda', () async {
+      final m = mockWithRpc('2');
+      await SalesRepository(m.client).confirmRoundToKitchen(_order, [_a, _b]);
+      expect(
+        m.requests.where(
+          (r) => r.method == 'PATCH' && r.url.path.endsWith('/order_items'),
+        ),
+        hasLength(1),
+      );
+    });
+
+    test('parcial (1 de 2): no se sabe cuáles confirmó esta llamada, la ronda '
+        'sigue y se imprime completa', () async {
+      final m = mockWithRpc('1');
+      final result = await SalesRepository(
+        m.client,
+      ).confirmRoundToKitchen(_order, [_a, _b]);
+      expect(result.merged, isFalse);
+    });
+
+    test(
+      'el servicio la propaga tal cual (sin envolver ni imprimir)',
+      () async {
+        final sales = _Sales(
+          client,
+          roundError: const KitchenRoundAlreadySentException(),
+        );
+        final printing = PrintingService(client, salesRepository: sales);
+        await expectLater(
+          printing.confirmCapturedRound(_order, [_a]),
+          throwsA(isA<KitchenRoundAlreadySentException>()),
+        );
+        expect(sales.wholeOrders, isEmpty);
+      },
+    );
+  });
 }

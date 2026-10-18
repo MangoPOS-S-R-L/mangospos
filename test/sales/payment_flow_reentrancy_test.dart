@@ -119,6 +119,86 @@ void main() {
     expect(container.read(paymentFlowProvider), isFalse);
   });
 
+  testWidgets(
+    'tras cerrar el modal, el bloqueo dura como máximo el tope aunque el '
+    'trabajo con el servidor siga',
+    (tester) async {
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      final controller = container.read(paymentFlowProvider.notifier);
+      final modal = Completer<void>();
+      final postPayment = Completer<void>();
+      var firstFinished = false;
+
+      final first = controller
+          .run(() async {
+            await modal.future; // El cajero con el modal abierto.
+            controller.modalClosed();
+            await postPayment.future; // Cierre en el servidor, red lenta.
+          })
+          .then((_) => firstFinished = true);
+
+      // Con el modal abierto no hay tope.
+      await tester.pump(const Duration(hours: 1));
+      expect(container.read(paymentFlowProvider), isTrue);
+
+      modal.complete();
+      await tester.pump();
+      await tester.pump(
+        PaymentFlowController.postPaymentCap - const Duration(seconds: 1),
+      );
+      expect(container.read(paymentFlowProvider), isTrue);
+      await tester.pump(const Duration(seconds: 1));
+      expect(container.read(paymentFlowProvider), isFalse);
+      expect(firstFinished, isFalse);
+
+      // Otra cuenta ya puede cobrar, y sigue siendo un solo cobro a la vez.
+      final second = Completer<void>();
+      var starts = 0;
+      unawaited(
+        controller.run(() async {
+          starts++;
+          await second.future;
+        }),
+      );
+      unawaited(controller.run(() async => starts++));
+      expect(starts, 1);
+      expect(container.read(paymentFlowProvider), isTrue);
+
+      // El primero termina tarde: no suelta el bloqueo del segundo.
+      postPayment.complete();
+      await tester.pump();
+      expect(firstFinished, isTrue);
+      expect(container.read(paymentFlowProvider), isTrue);
+
+      second.complete();
+      await tester.pump();
+      expect(container.read(paymentFlowProvider), isFalse);
+      await first;
+    },
+  );
+
+  testWidgets('un tope viejo no suelta el bloqueo del cobro siguiente', (
+    tester,
+  ) async {
+    final container = ProviderContainer();
+    addTearDown(container.dispose);
+    final controller = container.read(paymentFlowProvider.notifier);
+
+    // Trabajo posterior rápido: se suelta en el acto, sin esperar el tope.
+    await controller.run(() async => controller.modalClosed());
+    expect(container.read(paymentFlowProvider), isFalse);
+
+    final next = Completer<void>();
+    unawaited(controller.run(() => next.future));
+    await tester.pump(PaymentFlowController.postPaymentCap * 2);
+    expect(container.read(paymentFlowProvider), isTrue);
+
+    next.complete();
+    await tester.pump();
+    expect(container.read(paymentFlowProvider), isFalse);
+  });
+
   test('retorno temprano antes del modal permite un nuevo intento', () async {
     final container = ProviderContainer();
     addTearDown(container.dispose);

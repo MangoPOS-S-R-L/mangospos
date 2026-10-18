@@ -71,7 +71,12 @@ class PaymentViewModel extends StateNotifier<PaymentState> {
 
   @override
   void dispose() {
-    _connectivity.dispose();
+    // ConnectivityService es el singleton de toda la app: no es de este VM.
+    // Antes, al cerrar el modal de cobro (autoDispose) se cancelaba su
+    // sondeo y su escucha del adaptador y se cerraba su stream; como ya
+    // estaba inicializado, nadie lo volvía a arrancar: la caja quedaba en
+    // «sin conexión» sin recuperarse y la subida al reconectar no se
+    // disparaba más.
     super.dispose();
   }
 

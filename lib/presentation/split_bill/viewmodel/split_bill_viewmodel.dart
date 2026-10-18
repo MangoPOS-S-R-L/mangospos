@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/legacy.dart';
 
@@ -254,7 +255,9 @@ class SplitBillViewModel extends StateNotifier<SplitBillState> {
         reservedPositions: reservedPositions,
       );
       _snapshotItemAssignments(visibleItems);
-    } catch (e) {
+    } catch (e, st) {
+      // El mensaje en pantalla es genérico; aquí queda la causa real.
+      debugPrint('[SplitBillVM] preparar división falló (orden ${order.id}): $e\n$st');
       if (!mounted) return;
       _initialItems = {};
       _initialChecks = {};

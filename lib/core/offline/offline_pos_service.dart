@@ -31,6 +31,8 @@ import 'package:mangopos/data/repositories/sales_repository.dart';
 import 'package:mangopos/presentation/sales/state/sales_state.dart';
 import 'package:mangopos/core/utils/device_utils.dart';
 import 'package:mangopos/core/utils/friendly_error.dart';
+import 'package:mangopos/data/utils/grouped_item_edit.dart' show dedupeItemsById;
+import 'package:supabase_flutter/supabase_flutter.dart' show PostgrestException;
 
 class OfflineQueueSyncResult {
   const OfflineQueueSyncResult({
@@ -296,6 +298,70 @@ class OfflinePosService {
   /// constraint, validación) como transporte, así que esos siguen
   /// mostrándose al usuario en vez de encolarse a ciegas.
   static bool isTransportError(Object e) => _isConnectivityError(e);
+
+  /// Códigos con que el servidor dice «ahora no pude» sin que la acción
+  /// tenga la culpa: proxy sin backend (502/503/504), límite de peticiones
+  /// (429), PostgREST sin conexión a la base o recargando su caché de
+  /// esquema (PGRST000–PGRST003) y statement_timeout (57014).
+  static const Set<String> _transientServerCodes = {
+    '429',
+    '502',
+    '503',
+    '504',
+    'PGRST000',
+    'PGRST001',
+    'PGRST002',
+    'PGRST003',
+    '57014',
+  };
+
+  /// Lo mismo en el texto del error, por si un repositorio lo envolvió (los
+  /// códigos van entre límites de palabra: un uuid no los activa). Ojo: no
+  /// basta «schema cache» (PGRST204/205 = columna o tabla que no existe, un
+  /// error lógico).
+  static final RegExp _transientServerPattern = RegExp(
+    r'bad gateway|service unavailable|gateway time-?out|too many requests|'
+    r'rate limit exceeded|\bpgrst00[0-3]\b|\b57014\b|'
+    r'canceling statement due to statement timeout|'
+    r'could not query the database for the schema cache|'
+    r'could not connect with the database|'
+    r'timed out acquiring connection from connection pool|'
+    r'\b(?:status ?code|code)[:=]? ?(?:429|502|503|504)\b',
+    caseSensitive: false,
+  );
+
+  /// El servidor respondió, pero no pudo atender ahora (ver
+  /// [_transientServerCodes]). Para el replay cuenta como la falta de red:
+  /// no gasta intentos ni manda la acción a dead-letter (antes un 503 de
+  /// unos minutos la mataba y frenaba toda su orden). Los errores lógicos
+  /// (constraint, P0001 de negocio, 42501 de permisos) siguen igual.
+  static bool _isTransientServerError(Object e) {
+    if (e is PostgrestException) {
+      final code = e.code?.trim().toUpperCase();
+      if (code != null && _transientServerCodes.contains(code)) return true;
+    }
+    return _transientServerPattern.hasMatch(e.toString());
+  }
+
+  /// Fallo pasajero del replay: sin red o servidor que no pudo atender.
+  @visibleForTesting
+  static bool isTransientReplayError(Object e) =>
+      _isConnectivityError(e) || _isTransientServerError(e);
+
+  /// statement_timeout (57014) es de UNA consulta, no del servidor entero:
+  /// no mata la acción, pero tampoco corta la pasada. Si esa acción siempre
+  /// tarda de más, frenaría la subida de todas las demás cuentas.
+  static bool _isStatementTimeout(Object e) {
+    if (e is PostgrestException && e.code?.trim() == '57014') return true;
+    final text = e.toString().toLowerCase();
+    return text.contains('57014') ||
+        text.contains('canceling statement due to statement timeout');
+  }
+
+  /// Cortar la pasada: el resto fallaría igual (sin red, servidor caído o
+  /// saturado). Un statement_timeout no cuenta (ver [_isStatementTimeout]).
+  static bool _stopsQueuePass(Object e) =>
+      isTransientReplayError(e) && !_isStatementTimeout(e);
 
   /// PGRST202: el servidor todavía no tiene la función del RPC (la app se
   /// publicó antes que su migración, p. ej. `fn_open_offline_sale` de
@@ -755,26 +821,90 @@ class OfflinePosService {
   ) async {
     if (state.order == null) return state;
     var rows = state.items;
-    for (final action in await unsettledActions(businessId)) {
-      if (action['type'] != 'edit_item_group' ||
-          (action['order_id'] != state.order?.id &&
-              action['resolved_order_id'] != state.order?.id)) {
-        continue;
-      }
-      final result = ((action['result_items'] as List?) ?? [])
-          .whereType<Map>()
-          .map(
-            (r) => OrderItemSnapshot.decode(
-              Map<String, dynamic>.from(r),
-            ).copyWith(orderId: state.order!.id),
-          )
-          .toList();
-      final ids = {
-        ...((action['removed_ids'] as List?) ?? []).map((id) => id.toString()),
-        ...result.map((i) => i.id),
+    final pending = await unsettledActions(businessId);
+    final groups = [
+      for (final action in pending)
+        if (action['type'] == 'edit_item_group' &&
+            (action['order_id'] == state.order?.id ||
+                action['resolved_order_id'] == state.order?.id))
+          action,
+    ];
+    if (groups.isNotEmpty) {
+      final itemMap = await _readItemMap(businessId);
+      // Altas sin red que siguen en la cola: su id temporal es legítimo (su
+      // replay guarda el mapeo antes de que suba el cambio).
+      final queuedAdds = {
+        for (final action in pending)
+          if (action['type'] == 'add_item') action['item_id']?.toString(),
       };
-      rows = [...rows.where((i) => !ids.contains(i.id)), ...result];
+      String? resolve(String id) {
+        if (!id.startsWith('tmp_')) return id;
+        final mapped = itemMap[id]?.toString();
+        if (mapped != null && mapped.isNotEmpty) return mapped;
+        return queuedAdds.contains(id) ? id : null;
+      }
+
+      for (final action in groups) {
+        final captured = ((action['result_items'] as List?) ?? [])
+            .whereType<Map>()
+            .map(
+              (r) => OrderItemSnapshot.decode(
+                Map<String, dynamic>.from(r),
+              ).copyWith(orderId: state.order!.id),
+            )
+            .toList();
+        final removed = ((action['removed_ids'] as List?) ?? [])
+            .map((id) => id.toString())
+            .toList();
+        final unresolved = {
+          for (final id in [...captured.map((i) => i.id), ...removed])
+            if (resolve(id) == null) id,
+        };
+        if (unresolved.isNotEmpty) {
+          // Cambio capturado con el id temporal de un alta que ya subió en
+          // línea y cuyo mapeo nunca se guardó (versiones anteriores a este
+          // arreglo): no se puede ubicar su línea real. Superponerlo dejaba la línea DOBLE
+          // (la real + esta copia) en cada carga. Se retiran las copias que
+          // dejó en el respaldo —solo si la línea real del mismo producto
+          // está— y se muestra lo real.
+          final added = {
+            for (final child
+                in ((action['actions'] as List?) ?? const []).whereType<Map>())
+              if (child['kind'] == 'add') child['item_id']?.toString(),
+          };
+          bool hasReal(OrderItem copy) => rows.any(
+            (r) =>
+                r.id != copy.id &&
+                !r.id.startsWith('tmp_') &&
+                r.productId == copy.productId,
+          );
+          rows = [
+            for (final r in rows)
+              if (!added.contains(r.id) &&
+                  !(unresolved.contains(r.id) && hasReal(r)))
+                r,
+          ];
+          continue;
+        }
+        // Líneas temporales que ya tienen su id real: la copia del cambio
+        // reemplaza a la línea real (y a la temporal, si sigue), nunca se
+        // suman las dos.
+        final result = [
+          for (final item in captured)
+            item.id == resolve(item.id)
+                ? item
+                : item.copyWith(id: resolve(item.id)),
+        ];
+        final ids = {
+          ...removed,
+          for (final id in removed) resolve(id)!,
+          ...captured.map((i) => i.id),
+          ...result.map((i) => i.id),
+        };
+        rows = [...rows.where((i) => !ids.contains(i.id)), ...result];
+      }
     }
+    rows = dedupeItemsById(rows);
     final summary = summarizeOrderPricing(state.order, rows);
     return state.copyWith(
       items: rows,
@@ -1454,7 +1584,8 @@ class OfflinePosService {
           final reset = Map<String, dynamic>.from(action)
             ..['status'] = _statusPending
             ..['attempts'] = 0
-            ..['last_error'] = null;
+            ..['last_error'] = null
+            ..remove('transient_attempts');
           // Conflicto de edición: el cajero decide aplicar su cambio sobre lo
           // vigente (T04).
           if (action['edit_conflict'] == true) {
@@ -1626,8 +1757,12 @@ class OfflinePosService {
   /// Alta en línea terminada: guarda `tmp_` → id real si esa línea está en
   /// una comanda local, para que el replay de la comanda confirme exactamente
   /// esa línea. [force]: la comanda se está imprimiendo ahora (su acción aún
-  /// no está en la cola). Si no, solo cuando una comanda pendiente de la cola
-  /// la lleva: el mapa no se poda y no se llena con cada alta en línea.
+  /// no está en la cola). Si no, solo cuando una acción pendiente de la cola
+  /// la nombra (una comanda, o un cambio de la línea como `edit_item_group`
+  /// encolado mientras el alta seguía en vuelo): el mapa no se poda y no se
+  /// llena con cada alta en línea. Sin el mapeo, ese cambio no tenía con qué
+  /// ubicar la línea (OFFLINE_ITEM_MAPPING_REQUIRED), moría y frenaba toda
+  /// su orden.
   Future<void> rememberKitchenItemMapping({
     required String businessId,
     required String localItemId,
@@ -1639,8 +1774,9 @@ class OfflinePosService {
       final pending = await unsettledActions(businessId);
       final referenced = pending.any(
         (action) =>
-            _isKitchenRoundAction(action) &&
-            _kitchenRoundRawIds(action).contains(localItemId),
+            (_isKitchenRoundAction(action) &&
+                _kitchenRoundRawIds(action).contains(localItemId)) ||
+            _queuedChangeNamesItem(action, localItemId),
       );
       if (!referenced) return;
     }
@@ -1648,6 +1784,29 @@ class OfflinePosService {
       businessId: businessId,
       localItemId: localItemId,
       remoteItemId: remoteItemId,
+    );
+  }
+
+  /// La acción encolada cambia la línea [itemId]: por su `item_id` o, en un
+  /// cambio de grupo, por una de sus líneas (o la línea de la que sale una
+  /// nueva). El alta de la línea (`add_item`) no cuenta: su replay crea el
+  /// mapeo.
+  static bool _queuedChangeNamesItem(
+    Map<String, dynamic> action,
+    String itemId,
+  ) {
+    if (action['type'] == 'add_item') return false;
+    if (action['item_id']?.toString() == itemId) return true;
+    if (action['type'] != 'edit_item_group') return false;
+    for (final child in ((action['actions'] as List?) ?? const [])
+        .whereType<Map>()) {
+      if (child['item_id']?.toString() == itemId ||
+          child['source_id']?.toString() == itemId) {
+        return true;
+      }
+    }
+    return ((action['removed_ids'] as List?) ?? const []).any(
+      (id) => id.toString() == itemId,
     );
   }
 
@@ -2740,7 +2899,15 @@ class OfflinePosService {
       } catch (e) {
         final attempts = ((processing['attempts'] as num?)?.toInt() ?? 0) + 1;
         lastError = FriendlyError.from(e);
-        final isConnectivity = _isConnectivityError(e);
+        // Sin red, o el servidor respondió que ahora no podía (502/503/504,
+        // 429, PGRST000–003, 57014): pasajero, no es culpa de la acción.
+        final isTransient = isTransientReplayError(e);
+        // Los intentos pasajeros se llevan aparte: `attempts` sigue subiendo
+        // (backoff y «la nube ya la recibió»), pero solo los fallos lógicos
+        // cuentan para el tope del dead-letter.
+        final transientAttempts =
+            ((processing['transient_attempts'] as num?)?.toInt() ?? 0) +
+            (isTransient ? 1 : 0);
         final isMissingRpc = _isMissingRpcError(e);
         if (isMissingRpc) {
           debugPrint(
@@ -2757,13 +2924,19 @@ class OfflinePosService {
         // recurso borrado en server) no reintenta para siempre ni deja
         // el badge de pendientes pegado. Una función que aún no existe en
         // el servidor (PGRST202) tampoco la mata: se arregla aplicando la
-        // migración, no tocando la acción.
+        // migración, no tocando la acción. Un 502/503/504, 429, PGRST000–003
+        // o 57014 tampoco: el servidor estaba caído o saturado.
         final shouldDie =
-            !isConnectivity && !isMissingRpc && attempts >= maxAttempts;
+            !isTransient &&
+            !isMissingRpc &&
+            attempts - transientAttempts >= maxAttempts;
         final updated = Map<String, dynamic>.from(processing)
           ..['attempts'] = attempts
           ..['last_error'] = lastError
           ..['failed_at'] = DateTime.now().toIso8601String();
+        if (transientAttempts > 0) {
+          updated['transient_attempts'] = transientAttempts;
+        }
         if (shouldDie) {
           updated['status'] = _statusDead;
           updated['dead_at'] = DateTime.now().toIso8601String();
@@ -2777,12 +2950,12 @@ class OfflinePosService {
         queue[i] = updated;
         failed++;
         if (orderId != null) blockedOrders.add(orderId);
-        // Solo cortar si fue por conectividad — todas las siguientes
-        // van a fallar por lo mismo. Errores logicos (constraint, RPC
-        // reject, item ya borrado por otro terminal) los saltamos para
-        // no bloquear la cola; la accion fallida ya tiene su backoff
-        // individual y reintenta sola en el siguiente trigger.
-        breakLoop = isConnectivity;
+        // Solo cortar si fue pasajero (red o servidor caído/saturado) —
+        // todas las siguientes van a fallar por lo mismo. Errores logicos
+        // (constraint, RPC reject, item ya borrado por otro terminal) los
+        // saltamos para no bloquear la cola; la accion fallida ya tiene su
+        // backoff individual y reintenta sola en el siguiente trigger.
+        breakLoop = _stopsQueuePass(e);
       }
 
       // UPSERT puntual del action final (completed o failed). Idem
@@ -3084,9 +3257,10 @@ class OfflinePosService {
         failed++;
         if (orderId != null) blockedOrders.add(orderId);
         lastError = FriendlyError.from(e);
-        // Si volvió a caer la red, cortamos: el resto fallaría igual y se
-        // reintenta en el próximo uplink (los completados se saltan).
-        if (_isConnectivityError(e)) break;
+        // Si volvió a caer la red (o el servidor no puede atender), cortamos:
+        // el resto fallaría igual y se reintenta en el próximo uplink (los
+        // completados se saltan).
+        if (_stopsQueuePass(e)) break;
       }
     }
 

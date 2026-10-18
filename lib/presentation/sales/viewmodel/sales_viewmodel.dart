@@ -345,6 +345,11 @@ class SalesViewModel extends Notifier<CurrentOrderState> {
   static const _kitchenRoundAlreadySentMessage =
       'Este producto ya salió a cocina. Ábrelo de nuevo para cambiar la '
       'cantidad.';
+  static const _addStillSavingMessage =
+      'El producto todavía se está guardando. Espera un segundo y vuelve a '
+      'intentarlo.';
+  static const _groupEditStaleMessage =
+      'La cuenta cambió. Recárgala antes de editar.';
   // Guarda anti-parpadeo al AGREGAR: ids temporales (`tmp_`) de items agregados
   // optimistamente cuyo INSERT aún no confirma el server. Mientras estén aquí,
   // una recarga stale (que corre ANTES de que el INSERT haga commit — típico
@@ -358,9 +363,11 @@ class SalesViewModel extends Notifier<CurrentOrderState> {
   // resultado. Se completa al quedar guardado el contenido de cocina (con
   // extras), antes de la autoría y la recarga; se retira al terminar el alta.
   final Map<String, Completer<_RoundAdd>> _roundAdds = {};
-  // Mapeo `tmp_` → id real (lo devuelve `addItemFromMenu`). Permite SOLTAR el
-  // optimista solo cuando el server YA trae su contraparte real, evitando un
-  // duplicado (tmp + real) en la recarga post-commit.
+  // Mapeo `tmp_` → id real (lo devuelve `addItemFromMenu` o la oferta). Permite
+  // SOLTAR el optimista solo cuando el server YA trae su contraparte real,
+  // evitando un duplicado (tmp + real) en la recarga post-commit. Se conserva
+  // tras un alta guardada (hasta cambiar de cuenta): un modal abierto sobre la
+  // línea temporal la edita por su id real (ver saveItemGroup).
   final Map<String, String> _tmpToRealItemId = {};
   // Generación monótona de cargas de orden. Cada `_loadOrderDetail` toma un
   // número al entrar y, justo antes de escribir el state, verifica que siga
@@ -4955,7 +4962,9 @@ class SalesViewModel extends Notifier<CurrentOrderState> {
       // que lo amenace.
       if (optimisticItem != null) {
         _inFlightAddTmpIds.remove(optimisticItem.id);
-        _tmpToRealItemId.remove(optimisticItem.id);
+        // Guardada en el servidor: el mapeo queda para un cambio de la línea
+        // capturado con su id temporal (ver saveItemGroup).
+        if (!itemSavedOnServer) _tmpToRealItemId.remove(optimisticItem.id);
         _releaseRoundAdd(optimisticItem.id);
       }
     }
@@ -5314,12 +5323,15 @@ class SalesViewModel extends Notifier<CurrentOrderState> {
   /// busca esta por su id temporal: el mapeo se guarda si la comanda se está
   /// imprimiendo o si ya salió y su confirmación sigue en la cola (aunque la
   /// impresión haya terminado antes que el alta). Se espera: sin él, la
-  /// comanda queda retenida.
+  /// comanda queda retenida. También se guarda si un cambio de la línea
+  /// encolado con su id temporal la espera (rememberKitchenItemMapping), y
+  /// queda en [_tmpToRealItemId] para los cambios que lleguen después.
   Future<void> _rememberKitchenItemIdentity({
     required String? businessId,
     required String tmpId,
     required String realId,
   }) async {
+    _tmpToRealItemId[tmpId] = realId;
     if (businessId == null || businessId.isEmpty) return;
     final inLocalPrint = _localKitchenPrints.any(
       (printing) =>
@@ -7884,6 +7896,66 @@ class SalesViewModel extends Notifier<CurrentOrderState> {
     await reloadOrderNow();
   }
 
+  /// Líneas que el modal capturó con su id temporal (`tmp_`) porque se abrió
+  /// mientras su alta seguía en vuelo. Si el alta ya terminó en línea, la
+  /// línea se edita por su id real: un cambio encolado con el temporal no
+  /// tenía mapeo con qué subir (moría y frenaba la orden) y en pantalla
+  /// dejaba la línea DOBLE (la real + la copia temporal editada). Un alta
+  /// todavía en vuelo se espera ([kitchenSendAddWaitBudget], la misma espera
+  /// de «Enviar Pedido»). Una línea temporal sin alta en curso vive en la
+  /// cola local (se agregó sin red): su replay guarda el mapeo antes de que
+  /// suba el cambio, así que conserva su id.
+  ///
+  /// Devuelve `tmp_` → id real de las líneas traducidas. Lanza [StateError]
+  /// con el aviso para el operador si alguna sigue guardándose (o no informó
+  /// su id) o si ya no está en la cuenta: ese cambio no se encola.
+  Future<Map<String, String>> _realIdsOfJustAddedRows(
+    List<OrderItem> rows,
+    String? businessId,
+  ) async {
+    final tmpIds = [
+      for (final row in rows)
+        if (row.id.startsWith('tmp_')) row.id,
+    ];
+    if (tmpIds.isEmpty) return const {};
+    final inFlight = [
+      for (final id in tmpIds)
+        if (_tmpToRealItemId[id] == null && _roundAdds.containsKey(id)) id,
+    ];
+    final outcomes = inFlight.isEmpty
+        ? const <String, _RoundAdd>{}
+        : await _awaitRoundAdds(inFlight);
+    final renamed = <String, String>{};
+    for (final tmpId in tmpIds) {
+      var realId = _tmpToRealItemId[tmpId];
+      final outcome = outcomes[tmpId];
+      if (realId == null && outcome != null) {
+        switch (outcome.state) {
+          case _RoundAddState.saved:
+            realId = outcome.itemId;
+            if (realId == null || realId.isEmpty) {
+              throw StateError(_addStillSavingMessage);
+            }
+          case _RoundAddState.queued:
+            break;
+          case _RoundAddState.failed:
+            throw StateError(_groupEditStaleMessage);
+          case _RoundAddState.savedUnknownId:
+          case _RoundAddState.pending:
+            throw StateError(_addStillSavingMessage);
+        }
+      }
+      if (realId == null && businessId != null && businessId.isNotEmpty) {
+        realId = await _offlinePos.mappedRemoteItemId(
+          businessId: businessId,
+          localItemId: tmpId,
+        );
+      }
+      if (realId != null && realId.isNotEmpty) renamed[tmpId] = realId;
+    }
+    return renamed;
+  }
+
   /// El lote se acepta solo después de guardarse en disco. La cola lo
   /// publica inmediatamente y el servidor aplica todas las líneas o ninguna.
   Future<bool> saveItemGroup(
@@ -7912,14 +7984,36 @@ class SalesViewModel extends Notifier<CurrentOrderState> {
       (r) => r.orderId != orderId || r.status == 'paid' || r.status == 'void',
     )) {
       state = state.copyWith(
-        error: 'La cuenta cambió. Recárgala antes de editar.',
+        error: _groupEditStaleMessage,
       );
       return false;
     }
-    final mutation = _captureOrderMutation(orderId);
-    for (final row in rows) {
+    var mutation = _captureOrderMutation(orderId);
+    // Líneas que el modal capturó con su id temporal: pasan a su id real.
+    // Sin líneas temporales no hay espera: la cuenta se captura al tocar.
+    var renamed = const <String, String>{};
+    if (rows.any((r) => r.id.startsWith('tmp_'))) {
+      try {
+        renamed = await _realIdsOfJustAddedRows(rows, mutation.businessId);
+      } on StateError catch (e) {
+        _applyOrderMutation(mutation, (s) => s, error: e.message);
+        return false;
+      }
+      // La espera del alta pudo durar: con la cuenta todavía en pantalla, se
+      // parte de lo que muestra ahora (ya con el id real de la línea).
+      if (_isMutationOrderActive(mutation)) {
+        mutation = _captureOrderMutation(orderId);
+      }
+    }
+    final lines = renamed.isEmpty
+        ? rows
+        : [
+            for (final r in rows)
+              renamed[r.id] == null ? r : r.copyWith(id: renamed[r.id]),
+          ];
+    for (final id in {...rows.map((r) => r.id), ...renamed.values}) {
       if (_localKitchenPrints.isNotEmpty &&
-          await _inLocalKitchenPrint(row.id, capturedBusinessId:mutation.businessId)) {
+          await _inLocalKitchenPrint(id, capturedBusinessId:mutation.businessId)) {
         _applyOrderMutation(mutation,(s)=>s,error:_localKitchenPrintBusyMessage);
         return false;
       }
@@ -7931,7 +8025,7 @@ class SalesViewModel extends Notifier<CurrentOrderState> {
     final GroupedItemEdit plan;
     try {
       plan = planGroupedItemEdit(
-        rows: rows,
+        rows: lines,
         edited: edited,
         newId: () => const Uuid().v4(),
         reductionReason: reductionReason,
@@ -7949,7 +8043,8 @@ class SalesViewModel extends Notifier<CurrentOrderState> {
         action['employee_id'] = mutation.actorEmployeeId;
       }
     }
-    final originalIds = rows.map((r) => r.id).toSet();
+    // La copia temporal de una línea traducida tampoco es «otra» línea.
+    final originalIds = {...lines.map((r) => r.id), ...renamed.keys};
     final all = repriceOfferGroups([
       ...mutation.snapshot.items.where((r) => !originalIds.contains(r.id)),
       ...plan.items,
@@ -7989,10 +8084,17 @@ class SalesViewModel extends Notifier<CurrentOrderState> {
       );
       return false;
     }
-    final ids = resultItems.map((i) => i.id).toSet()..addAll(plan.removedIds);
+    // Sale también la línea temporal que siga en pantalla con el id viejo:
+    // antes quedaban la real y la copia editada (la línea se veía DOBLE).
+    final ids = resultItems.map((i) => i.id).toSet()
+      ..addAll(plan.removedIds)
+      ..addAll(renamed.keys);
     CurrentOrderState apply(CurrentOrderState source) => _mutationItemsState(
       source,
-      [...source.items.where((i) => !ids.contains(i.id)), ...resultItems],
+      dedupeItemsById([
+        ...source.items.where((i) => !ids.contains(i.id)),
+        ...resultItems,
+      ]),
     );
     _applyOrderMutation(mutation, apply);
     try {

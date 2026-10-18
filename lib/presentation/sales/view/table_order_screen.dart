@@ -77,6 +77,10 @@ import 'package:mangopos/services/session/session_controller.dart';
 import 'package:mangopos/presentation/sales/viewmodel/sales_by_zone_viewmodel.dart';
 import 'package:mangopos/core/business/business_resolver.dart';
 import 'package:mangopos/presentation/sales/widgets/payment_success_dialog.dart';
+import 'package:mangopos/presentation/sales/logic/cashier_print_idempotency.dart';
+import 'package:mangopos/presentation/sales/logic/kitchen_send_errors.dart';
+import 'package:mangopos/presentation/sales/logic/paid_sale_server_close.dart';
+import 'package:mangopos/presentation/sales/widgets/precheck/unsent_items_precheck_dialog.dart';
 import 'package:mangopos/presentation/sales/logic/payment_completion_gate.dart';
 import 'package:mangopos/presentation/sales/logic/payment_fresh_total.dart';
 import 'package:mangopos/presentation/sales/logic/precheck_snapshot.dart';
@@ -2856,58 +2860,6 @@ class _CartView extends ConsumerWidget {
     );
   }
 
-  /// Pre-Cuenta con productos sin enviar a cocina: se muestran y se decide.
-  /// Null = se cerró sin elegir.
-  Future<_UnsentChoice?> _askUnsentBeforePrecheck(
-    BuildContext context,
-    List<OrderItem> unsent, {
-    required bool canSend,
-  }) {
-    final qty = NumberFormat('#,##0.##');
-    return showDialog<_UnsentChoice>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Hay productos sin enviar a cocina'),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              for (final item in unsent)
-                Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 2),
-                  child: Text(
-                    '${qty.format(item.quantity)} × ${item.productName}',
-                  ),
-                ),
-              const SizedBox(height: 12),
-              const Text(
-                'Si ya salieron de la barra o la cocina, puedes imprimir la '
-                'precuenta igual.',
-                style: TextStyle(color: _salesTextSecondary),
-              ),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(_UnsentChoice.cancel),
-            child: const Text('Cancelar'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(_UnsentChoice.printAnyway),
-            child: const Text('Imprimir igual'),
-          ),
-          if (canSend)
-            FilledButton(
-              onPressed: () => Navigator.of(ctx).pop(_UnsentChoice.send),
-              child: const Text('Enviar a cocina'),
-            ),
-        ],
-      ),
-    );
-  }
-
   /// Tras imprimir la precuenta: comandas de la cuenta que aún no terminan.
   void _showPendingKitchenRounds(
     BuildContext context,
@@ -3134,6 +3086,9 @@ class _CartView extends ConsumerWidget {
     // cambie de sucursal mientras responde el servidor.
     final paymentBusinessId = ref.read(sessionProvider).activeBusinessId ?? '';
     final paymentIsRetail = ref.read(currentBusinessModelProvider).isRetail;
+    // Leído antes de cualquier espera: al cerrarse el modal la pantalla puede
+    // desmontarse (volver al salón) y el bloqueo de «Pagar» igual debe soltarse.
+    final paymentFlow = ref.read(paymentFlowProvider.notifier);
     final pendingProducts = ref.read(_catalogProductTapsProvider);
     if (pendingProducts.isPending(
       businessId: paymentBusinessId,
@@ -3643,6 +3598,9 @@ class _CartView extends ConsumerWidget {
     }
 
     Future<void>? finishWork;
+    // Si el servidor confirmó el cobro en este flujo (ver onServerConfirmed
+    // de los dos modales, más abajo). Un cobro encolado offline no cuenta.
+    final serverClose = PaidSaleServerClose();
     void onFinish() {
       if (checkId == null) {
         // PRD 4: en Quick/Manual cerramos la orden de forma MANDATORIA,
@@ -3662,8 +3620,22 @@ class _CartView extends ConsumerWidget {
             // Sin red (o venta local) no hay nada que cerrar en el servidor:
             // el replay del cobro la cierra al sincronizar. Esperar a que
             // esta llamada muriera retrasaba abrir la siguiente venta.
-            if (ConnectivityService().isConnected &&
-                !order.id.startsWith('local-order-')) {
+            // Tampoco si el cobro quedó en la cola offline aunque la red ya
+            // volvió: cerrarla 'paid' sin su pago impedía aplicar el replay
+            // y el cierre de caja salía corto (17-oct).
+            final hasQueuedWork = serverClose.serverConfirmed
+                ? false
+                : await OfflinePosService()
+                      .hasUnsettledOrderActions(
+                        businessId: paymentBusinessId,
+                        orderId: order.id,
+                      )
+                      .catchError((Object _) => true);
+            if (serverClose.shouldCloseOnServer(
+              isConnected: ConnectivityService().isConnected,
+              orderId: order.id,
+              hasQueuedWork: hasQueuedWork,
+            )) {
               try {
                 await ref
                     .read(salesRepositoryProvider)
@@ -4094,10 +4066,15 @@ class _CartView extends ConsumerWidget {
           creditOnly: true,
           initialCustomerId: finalCustomerId,
           initialCustomerName: finalCustomerName,
-          onServerConfirmed: (payment) => markPaidLocally([payment]),
+          onServerConfirmed: (payment) =>
+              serverClose.track(markPaidLocally)([payment]),
           onComprobante: (payment, fiscalDoc, modalCustomerName, salesNote) =>
               creditCompletion = () async {
                 await handleConfirmed([payment]);
+                // Comprobante resuelto (este modal cierra antes de imprimir):
+                // el cierre en el servidor ya no deja «Pagar» apagado en
+                // todas las cuentas más allá del tope.
+                paymentFlow.modalClosed();
                 onFinish();
                 await finishWork;
               }(),
@@ -4122,7 +4099,7 @@ class _CartView extends ConsumerWidget {
         customerName: finalCustomerName,
         customerRnc: finalCustomerTaxId,
         fiscalType: finalFiscalType,
-        onServerConfirmed: markPaidLocally,
+        onServerConfirmed: serverClose.track(markPaidLocally),
         // Cuando el Future de onConfirmed resuelve, el modal de pago hace
         // pop y el cierre de abajo dispara onFinish.
         onConfirmed: (payments, {offlineNcf}) async {
@@ -4134,6 +4111,10 @@ class _CartView extends ConsumerWidget {
         },
       ),
     );
+    // Modal cerrado: cerrar en el servidor, recargar y abrir la siguiente
+    // venta ya no deja «Pagar» apagado en todas las cuentas más allá del tope
+    // (con internet lento esto tardaba minutos).
+    paymentFlow.modalClosed();
     completionGate.close(hasPaymentResult: result is List<Payment>);
     await finishWork;
   }
@@ -5852,6 +5833,20 @@ class _CartView extends ConsumerWidget {
                               );
                             } catch (e) {
                               if (!context.mounted) return;
+                              if (isNothingPendingForKitchen(e)) {
+                                // Otro equipo ya los envió y esta pantalla
+                                // los seguía viendo «por enviar»: no es un
+                                // error que se arregle reintentando.
+                                ScaffoldMessenger.of(context).showAppSnackBar(
+                                  const SnackBar(
+                                    content: Text(kAlreadyInKitchenMessage),
+                                  ),
+                                );
+                                await ref
+                                    .read(currentOrderProvider.notifier)
+                                    .reloadOrderNow();
+                                return;
+                              }
                               ScaffoldMessenger.of(context).showAppSnackBar(
                                 SnackBar(
                                   content: Text(
@@ -6171,17 +6166,18 @@ class _CartView extends ConsumerWidget {
                                           .value
                                           ?.kitchenEnabled !=
                                       false;
-                                  final choice = await _askUnsentBeforePrecheck(
-                                    context,
-                                    unsent,
-                                    canSend: canSend,
-                                  );
+                                  final choice =
+                                      await showUnsentItemsPrecheckDialog(
+                                        context,
+                                        unsent,
+                                        canSend: canSend,
+                                      );
                                   if (!context.mounted ||
                                       choice == null ||
-                                      choice == _UnsentChoice.cancel) {
+                                      choice == UnsentPrecheckChoice.cancel) {
                                     return;
                                   }
-                                  if (choice == _UnsentChoice.send) {
+                                  if (choice == UnsentPrecheckChoice.send) {
                                     try {
                                       final waiter = await _loadWaiterName(
                                         ref,
@@ -6211,17 +6207,31 @@ class _CartView extends ConsumerWidget {
                                       _showKitchenSendResult(context, sent);
                                     } catch (e) {
                                       if (!context.mounted) return;
+                                      if (!isNothingPendingForKitchen(e)) {
+                                        ScaffoldMessenger.of(
+                                          context,
+                                        ).showAppSnackBar(
+                                          SnackBar(
+                                            content: Text(
+                                              'No se pudo enviar a cocina: $e',
+                                            ),
+                                            backgroundColor: Colors.red,
+                                          ),
+                                        );
+                                        return;
+                                      }
+                                      // Otro equipo ya los había enviado:
+                                      // nada salió dos veces. Se recarga y
+                                      // la precuenta sale igual.
                                       ScaffoldMessenger.of(
                                         context,
                                       ).showAppSnackBar(
-                                        SnackBar(
+                                        const SnackBar(
                                           content: Text(
-                                            'No se pudo enviar a cocina: $e',
+                                            kAlreadyInKitchenMessage,
                                           ),
-                                          backgroundColor: Colors.red,
                                         ),
                                       );
-                                      return;
                                     }
                                     await notifier.reloadOrderNow();
                                     if (!context.mounted) return;
@@ -7370,20 +7380,18 @@ class _CartView extends ConsumerWidget {
       // escalar al cloud queue si todos los intentos directos fallan.
       // Sin esto, el comportamiento es legacy (error inmediato al
       // cajero). Con esto, el agent retoma el job en background.
-      final orderIdForKey = orderObj?.id;
       // Subcuenta: llave propia. La "orden" de una subcuenta lleva el id de
       // la orden real (ver `OrderCheck.toOrder`), así que sin esto dos
       // subcuentas de la misma mesa compartirían llave y, si las dos caen a
       // la cola del servidor, la segunda se descartaría como "ya encolada".
-      // El id de la subcuenta va EN MEDIO a propósito: los diagnósticos
-      // (scripts/DIAGNOSTICO_cola_atascada_mesa.sql) leen la primera uuid
-      // como la orden y la última como la impresora.
-      final checkIdForKey = _singleCheckIdOf(orderItems);
-      final idempotencyKey = orderIdForKey != null && orderIdForKey.isNotEmpty
-          ? 'print-$type-$orderIdForKey'
-                '${checkIdForKey == null ? '' : '-$checkIdForKey'}'
-                '-${printer.id}'
-          : null;
+      // La precuenta además es una por toque (ver cashierPrintIdempotencyKey).
+      final idempotencyKey = cashierPrintIdempotencyKey(
+        type: type,
+        orderId: orderObj?.id,
+        checkId: _singleCheckIdOf(orderItems),
+        printerId: printer.id,
+        tapId: DateTime.now().microsecondsSinceEpoch,
+      );
 
       // UX: snackbar INSTANTÁNEO al click, antes del await. El cajero
       // ve "Imprimiendo..." con spinner — sensación de respuesta
@@ -12858,6 +12866,3 @@ class _CourtesyDialogState extends ConsumerState<_CourtesyDialog> {
     );
   }
 }
-
-/// Respuesta al aviso de productos sin enviar antes de la Pre-Cuenta.
-enum _UnsentChoice { send, printAnyway, cancel }
