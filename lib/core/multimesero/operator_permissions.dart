@@ -54,6 +54,20 @@ bool operatorHasPermissionRef(Ref ref, String permission) {
   return ref.read(sessionProvider.notifier).hasPermission(permission);
 }
 
+/// Para lo delicado (descuentos y cortesías): como [operatorHasPermission],
+/// pero si quien opera es un mesero identificado por PIN cuyos permisos no se
+/// conocen (sin cuenta de login, el caso típico), NO hereda los de la sesión
+/// del equipo —a menudo la del cajero o la del dueño, que además pasaba como
+/// «dueño»—: cuenta como sin permiso y hace falta el PIN de un supervisor.
+/// Antes una camarera en el equipo de la caja aplicaba descuentos sin que
+/// nadie lo autorizara (20-oct).
+bool operatorHasStrictPermission(WidgetRef ref, String permission) {
+  final waiter = ref.read(activeWaiterProvider);
+  if (waiter != null) return waiter.hasPermission(permission) ?? false;
+  return ref.read(sessionProvider).isOwner ||
+      ref.read(sessionProvider.notifier).hasPermission(permission);
+}
+
 /// `true` si quien opera es el dueño del negocio.
 ///
 /// Cuando hay un mesero identificado por PIN, el dueño de la sesión NO

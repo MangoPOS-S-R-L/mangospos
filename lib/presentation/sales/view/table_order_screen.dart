@@ -1203,10 +1203,16 @@ class _OrderScreenState extends ConsumerState<OrderScreen> {
     required String permission,
     required String pinTitle,
     required String pinSubtitle,
+
+    /// Descuentos y cortesías: un mesero por PIN sin permisos conocidos no
+    /// hereda los del equipo (ver [operatorHasStrictPermission]).
+    bool strict = false,
   }) async {
-    if (operatorIsOwner(ref)) return true;
-    if (operatorHasPermission(ref, permission)) {
-      return true;
+    if (strict) {
+      if (operatorHasStrictPermission(ref, permission)) return true;
+    } else {
+      if (operatorIsOwner(ref)) return true;
+      if (operatorHasPermission(ref, permission)) return true;
     }
     return showPinVerificationModal(
       context,
@@ -1588,6 +1594,7 @@ class _OrderScreenState extends ConsumerState<OrderScreen> {
       pinTitle: 'Autorización para descuento',
       pinSubtitle:
           'Se requiere PIN de Supervisor o Administrador para aplicar descuentos.',
+      strict: true,
     );
     if (!authorized || !context.mounted) return;
 
@@ -1660,6 +1667,7 @@ class _OrderScreenState extends ConsumerState<OrderScreen> {
       pinTitle: 'Autorización para cortesía',
       pinSubtitle:
           'Se requiere PIN de Supervisor o Administrador para aplicar cortesías.',
+      strict: true,
     );
     if (!authorized || !context.mounted) return;
 
@@ -4449,8 +4457,12 @@ class _CartView extends ConsumerWidget {
         // (sin el permiso) no puede descontar sin autorización. El descuento
         // automático de ofertas no pasa por aquí.
         onAuthorizeDiscount: () async {
-          if (operatorIsOwner(ref)) return true;
-          if (operatorHasPermission(ref, 'ventas.orden.descuento_aplicar')) {
+          // Un mesero por PIN sin permisos conocidos no hereda los del
+          // equipo (cajero/dueño): pide el PIN de supervisor.
+          if (operatorHasStrictPermission(
+            ref,
+            'ventas.orden.descuento_aplicar',
+          )) {
             return true;
           }
           return showPinVerificationModal(
