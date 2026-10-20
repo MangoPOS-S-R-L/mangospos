@@ -220,3 +220,7 @@ begin
 end $$;
 
 commit;
+
+-- Sin esto la app no ve la función nueva (PGRST202) hasta que se reinicie el
+-- servidor de la API, y el retiro sigue sin aprobación.
+notify pgrst, 'reload schema';
