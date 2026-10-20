@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mangopos/core/offline/hub/hub_order_projector.dart';
 import 'package:mangopos/core/offline/hub/hub_kitchen_projector.dart';
@@ -294,4 +296,67 @@ void main() {
       ]);
     },
   );
+
+  // 20-oct (MESA6, Heineken pequeña): el alta del «+» viajaba como 1.0 y el
+  // servidor hace (args->>'qty')::integer → «invalid input syntax for type
+  // integer: "1.0"». Todo «+» sobre algo ya enviado fallaba desde el 15-oct.
+  test('«+» sobre una línea enviada: la cantidad viaja entera, sin decimal', () {
+    final sent = OrderItem.fromMap({
+      'id': 'heineken',
+      'order_id': 'order',
+      'product_id': 'heineken-pequena',
+      'product_name': 'HEINEKEN PEQUEÑA',
+      'qty': 2,
+      'unit_price': 165.25,
+      'subtotal': 330.5,
+      'tax': 0,
+      'discounts': 0,
+      'total': 330.5,
+      'status': 'pending',
+      'version': 1,
+      'created_at': '2026-10-20T11:00:00Z',
+    });
+
+    final plan = planGroupedItemEdit(
+      rows: [sent],
+      edited: sent.copyWith(quantity: 3),
+      newId: () => 'nueva',
+    );
+
+    final add = plan.actions.singleWhere((a) => a['kind'] == 'add');
+    final details = plan.actions.singleWhere((a) => a['kind'] == 'details');
+    expect(jsonEncode(add['args']), contains('"qty":1,'));
+    expect((add['args'] as Map)['qty'], isA<int>());
+    expect((details['args'] as Map)['qty'], 2);
+  });
+
+  test('una cantidad fraccionaria (por peso) sigue como decimal', () {
+    final sent = OrderItem.fromMap({
+      'id': 'queso',
+      'order_id': 'order',
+      'product_id': 'queso',
+      'product_name': 'Queso por libra',
+      'qty': 1.5,
+      'unit_price': 100,
+      'subtotal': 150,
+      'tax': 0,
+      'discounts': 0,
+      'total': 150,
+      'status': 'draft',
+      'version': 1,
+      'created_at': '2026-10-20T11:00:00Z',
+    });
+
+    final plan = planGroupedItemEdit(
+      rows: [sent],
+      edited: sent.copyWith(quantity: 2.5),
+      newId: () => 'nueva',
+    );
+
+    expect(
+      (plan.actions.single['args'] as Map)['qty'],
+      2.5,
+    );
+  });
 }
+

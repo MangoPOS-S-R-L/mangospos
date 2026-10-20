@@ -280,7 +280,7 @@ void main() {
     final actions = server.groups.single;
     expect(
       actions.map((a) => '${a['kind']}:${(a['args'] as Map)['qty']}'),
-      unorderedEquals(['details:1.0', 'add:1.0']),
+      unorderedEquals(['details:1', 'add:1']),
     );
   });
 
@@ -302,7 +302,7 @@ void main() {
       server.groups.single.map(
         (a) => '${a['kind']}:${(a['args'] as Map)['qty']}',
       ),
-      ['details:2.0'],
+      ['details:2'],
     );
   });
 

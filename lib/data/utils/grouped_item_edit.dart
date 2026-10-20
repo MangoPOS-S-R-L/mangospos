@@ -83,6 +83,14 @@ List<OrderItem> repriceOfferGroups(List<OrderItem> items) {
       .toList();
 }
 
+/// Cantidad como viaja al servidor: entera sin decimal. El alta de una línea
+/// nueva del grupo hace `(args->>'qty')::integer` y Postgres rechaza «1.0»
+/// («invalid input syntax for type integer»): todo «+» sobre algo ya enviado
+/// fallaba desde el 15-oct (encolado, en silencio; con red, «error
+/// inesperado»). Las fraccionarias (peso) siguen como decimal.
+num _wireQty(double qty) =>
+    qty == qty.roundToDouble() ? qty.round() : qty;
+
 GroupedItemEdit planGroupedItemEdit({
   required List<OrderItem> rows,
   required OrderItem edited,
@@ -169,7 +177,7 @@ GroupedItemEdit planGroupedItemEdit({
         'item_id': row.id,
         ...OrderEditBase.ofItem(originalRow).toAction(),
         'args': {
-          'qty': keepQty,
+          'qty': _wireQty(keepQty),
           'discounts': discount,
           'product_name': edited.productName,
           'is_takeout': edited.isTakeout,
@@ -209,7 +217,7 @@ GroupedItemEdit planGroupedItemEdit({
           'item_id': added.id,
           'source_id': row.id,
           'args': {
-            'qty': extra,
+            'qty': _wireQty(extra),
             'notes': added.notes,
             'is_takeout': added.isTakeout,
           },
