@@ -10,6 +10,7 @@ import 'package:intl/intl.dart';
 import 'package:mangopos/app/router/routes.dart';
 import 'package:mangopos/app/theme/breakpoints.dart';
 import 'package:mangopos/app/widgets/mouse_drag_scroll.dart';
+import 'package:mangopos/presentation/sales/logic/removal_authorization.dart';
 import 'package:mangopos/app/theme/sizes.dart';
 import 'package:mangopos/core/network/connectivity_service.dart';
 import 'package:mangopos/core/offline/hub/hub_client.dart';
@@ -273,13 +274,22 @@ Future<({bool allowed, String? approverPin})> _requestRemovalAuthorization(
   // El chequeo de permiso faltaba acá aunque el mismo gate en cuentas
   // divididas (split_bill_modal.dart) sí lo hacía: borrar un item desde la
   // mesa pedía PIN y borrarlo desde la subcuenta no.
-  if (operatorIsOwner(ref)) return noPin;
-  if (operatorHasPermission(ref, 'ventas.orden.eliminar_item')) {
+  final session = ref.read(sessionProvider);
+  if (!removalNeedsSupervisorPin(
+    operatorIsOwner: operatorIsOwner(ref),
+    operatorCan: operatorHasPermission(ref, 'ventas.orden.eliminar_item'),
+    accountCan:
+        session.isOwner ||
+        ref
+            .read(sessionProvider.notifier)
+            .hasPermission('ventas.orden.eliminar_item'),
+  )) {
     return noPin;
   }
 
   // Valida igual que antes (Supervisor/Administrador) y además devuelve el
-  // PIN para que el servidor selle quién autorizó.
+  // PIN: el servidor lo vuelve a validar y autoriza el borrado aunque la
+  // cuenta conectada (p. ej. la de un mesero) no tenga el permiso.
   final pin = await showSupervisorPinCaptureModal(
     context,
     ref,
