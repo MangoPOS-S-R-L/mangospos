@@ -3545,6 +3545,31 @@ class _CartView extends ConsumerWidget {
     final prePaymentItems = checkId == null
         ? List<OrderItem>.from(currentOrderState.items)
         : currentOrderState.items.where((i) => i.checkId == checkId).toList();
+    // VENTA RÁPIDA: la comanda sale sola al cobrar y nunca preguntaba en qué
+    // impresora imprime este equipo un área con 2+: salía en TODAS (revisión
+    // 20-oct). Se pregunta aquí UNA vez por área sin elección, como «Enviar
+    // Pedido» en las mesas; el tope del cobro no corre mientras se elige.
+    final quickKitchenBusinessId = ref.read(sessionProvider).activeBusinessId;
+    if (fireKitchenForQuick &&
+        quickKitchenBusinessId != null &&
+        quickKitchenBusinessId.isNotEmpty) {
+      await flow.waitForCashier(
+        () => ref
+            .read(printingServiceProvider)
+            .ensureKitchenPrintersChosen(
+              businessId: quickKitchenBusinessId,
+              items: prePaymentItems,
+              chooser: (areaName, printers, current) => _chooseKitchenPrinter(
+                context,
+                ref,
+                areaName,
+                printers,
+                current,
+              ),
+            ),
+      );
+      if (!context.mounted || !flow.isActive) return;
+    }
     // Cinturón y tirantes del guard de identidad de arriba: la orden que
     // imprime el comprobante sale del MISMO estado fresco del que salen los
     // ítems (`currentOrderState`), nunca del parámetro capturado. Así las dos

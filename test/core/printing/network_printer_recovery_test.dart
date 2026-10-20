@@ -334,4 +334,39 @@ void main() {
       expect(h.state.knownIp(printer()), isNull);
     },
   );
+
+  // Revisión 20-oct: en Android la MAC casi nunca se puede leer (`ip neigh`
+  // descarta STALE/DELAY). Exigirla dejaba la impresora «desconectada» y cada
+  // comanda iba a la cola en la nube aunque la impresora respondiera.
+  test('la IP que ya tenía responde y su MAC no se puede leer: se acepta sin '
+      'barrer la red', () async {
+    final h = Harness()..identities[oldIp] = null;
+
+    expect(await h.resolve(), oldIp);
+    expect(h.scans, 0);
+  });
+
+  test('la IP que ya tenía responde con OTRA MAC: se descarta (otra '
+      'impresora tomó esa IP)', () async {
+    final h = Harness()
+      ..identities[oldIp] = otherMac
+      ..scanResult = null;
+
+    await expectLater(
+      h.resolve(),
+      throwsA(isA<NetworkPrinterIdentityException>()),
+    );
+  });
+
+  test('una IP salida del barrido sin MAC legible no se acepta', () async {
+    final h = Harness()
+      ..identities[newIp] = null
+      ..scanResult = newIp;
+
+    await expectLater(
+      h.resolve(),
+      throwsA(isA<NetworkPrinterIdentityException>()),
+    );
+  });
 }
+

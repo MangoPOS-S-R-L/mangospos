@@ -89,6 +89,11 @@ Future<PrinterStatus> probeNetworkPrinterStatus(
     final resolved = await repo.resolveReachableNetworkIp(
       printer: printer,
       cachedIp: ip ?? '',
+      // El monitor nunca barre la red: cada tablet tocaba el puerto 9100 de
+      // toda la subred cada 30 s y le quitaba la única conexión de la
+      // impresora a las comandas de las demás (revisión 20-oct). Recuperar
+      // una impresora que cambió de IP queda para la impresión real.
+      includeMacRecovery: false,
     );
     if (resolved.trim().isNotEmpty) {
       ip = resolved.trim();
@@ -108,6 +113,39 @@ Future<PrinterStatus> probeNetworkPrinterStatus(
     online: online,
     checkedAt: DateTime.now(),
   );
+}
+
+/// Sondeos fallidos seguidos antes de marcar «desconectada» una impresora que
+/// estaba bien. Uno suelto (Wi-Fi de Android en ahorro, la impresora ocupada
+/// imprimiendo para otra tablet) no la apaga en el indicador.
+const int heartbeatOfflineAfterMisses = 3;
+
+/// [probed] con histéresis: se reporta caída solo tras
+/// [heartbeatOfflineAfterMisses] fallos seguidos; mientras, sigue el último
+/// estado bueno. [misses] guarda la cuenta por impresora.
+PrinterStatus applyHeartbeatHysteresis(
+  PrinterStatus probed,
+  PrinterStatus? previous,
+  Map<String, int> misses,
+) {
+  if (probed.online) {
+    misses.remove(probed.printerId);
+    return probed;
+  }
+  final count = (misses[probed.printerId] ?? 0) + 1;
+  misses[probed.printerId] = count;
+  if (count < heartbeatOfflineAfterMisses &&
+      previous != null &&
+      previous.online) {
+    return PrinterStatus(
+      printerId: probed.printerId,
+      name: probed.name,
+      ipAddress: previous.ipAddress ?? probed.ipAddress,
+      online: true,
+      checkedAt: probed.checkedAt,
+    );
+  }
+  return probed;
 }
 
 /// Un error individual no oculta el estado de las otras impresoras activas.
@@ -142,6 +180,8 @@ final printerHeartbeatProvider = StreamProvider.autoDispose
       var tickInFlight = false;
       var tickAgain = false;
       var disposed = false;
+      final misses = <String, int>{};
+      var previous = const <String, PrinterStatus>{};
       StreamSubscription<PrinterAddressChange>? addressChanges;
 
       Future<void> tick() async {
@@ -154,7 +194,16 @@ final printerHeartbeatProvider = StreamProvider.autoDispose
         try {
           final printers = await repo.getActivePrinters(businessId);
           if (disposed || controller.isClosed) return;
-          final statuses = await probeNetworkPrinters(repo, printers);
+          final probed = await probeNetworkPrinters(repo, printers);
+          final statuses = {
+            for (final entry in probed.entries)
+              entry.key: applyHeartbeatHysteresis(
+                entry.value,
+                previous[entry.key],
+                misses,
+              ),
+          };
+          previous = statuses;
           if (!disposed && !controller.isClosed) {
             controller.add(
               PrinterHeartbeatSnapshot(

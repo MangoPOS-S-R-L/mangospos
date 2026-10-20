@@ -2239,6 +2239,45 @@ class PrintingService {
     }
   }
 
+  /// Venta rápida: no tiene «Enviar Pedido» (la comanda sale sola al
+  /// cobrar), así que nunca preguntaba en qué impresora imprime este equipo
+  /// un área con 2+ y la comanda salía en TODAS (revisión 20-oct). Antes de
+  /// cobrar se pregunta UNA vez por área sin elección fijada, igual que
+  /// «Enviar Pedido» en las mesas; la comanda del cobro usa esa elección.
+  /// Nunca lanza: si algo falla, la comanda sale como antes.
+  Future<void> ensureKitchenPrintersChosen({
+    required String businessId,
+    required List<OrderItem> items,
+    required KitchenAreaPrinterChooser chooser,
+  }) async {
+    try {
+      final toPrint = items
+          .where((i) => i.status != 'void' && i.status != 'paid')
+          .toList(growable: false);
+      if (toPrint.isEmpty) return;
+      final byArea = await _groupItemsByPrintArea(
+        toPrint,
+        businessId: businessId,
+        localOnly: true,
+      );
+      for (final areaCode in byArea.keys) {
+        final printers = await _readCachedOrderPrinters(
+          businessId: businessId,
+          areaCode: areaCode,
+        );
+        if (printers.length < 2) continue;
+        await _printersForThisDevice(
+          businessId: businessId,
+          areaCode: areaCode,
+          printers: printers,
+          chooser: chooser,
+        );
+      }
+    } catch (e) {
+      debugPrint('[kitchen] elección de impresora antes de cobrar: $e');
+    }
+  }
+
   Future<List<PrinterConfig>> _getOrderPrintersWithOfflineFallback({
     required String businessId,
     required String areaId,

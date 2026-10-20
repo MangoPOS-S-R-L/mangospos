@@ -43,7 +43,15 @@ Revisión del 20-oct de todo lo cambiado desde la 2.0.24 (commits bf720ef8 → 5
 
 | # | Problema | Estado |
 |---|---|---|
-| D1 | El PIN del supervisor no autoriza en el servidor borrar algo ya enviado (nunca lo hizo; 20261005_0003 solo anota quién autorizó) | ◐ migración 20261020_0002 (+ROLLBACK, probada en local) y app listas; falta correr la migración y publicar la app |
+| D1 | El PIN del supervisor no autoriza en el servidor borrar algo ya enviado (nunca lo hizo; 20261005_0003 solo anota quién autorizó) | ✅ APLICADA: migración 20261020_0002 corrida por el dueño; app en la 2.0.29 |
 | D2 | Borrados hechos desde el producto (grupo) no salen en el reporte de Eliminaciones (`is_user_action=false`); la 0027 nunca se aplicó | ✅ APLICADA 20-oct: 20261020_0001 (0027 + grupo, con su ROLLBACK) |
 | D3 | 20261016_0001: el trigger de pagos LANZA `FISCAL_DOCUMENT_ITEMS_MISSING` y dejó de prorratear — verificar si está aplicada | ✅ verificado 20-oct: NO está activa (el cobro no puede fallar por esto) |
 | D4 | Índice de `order_items.promotion_id` (columna creada a mano el 17-oct) | ✅ APLICADO 20-oct (válido) |
+
+## E. Impresión (20-oct noche, en la 2.0.29)
+
+| # | Problema | Origen | Estado |
+|---|---|---|---|
+| E1 | Venta rápida imprime la comanda en TODAS las impresoras de un área con 2+ (nunca preguntaba, el equipo no tenía elección fijada) | 2026-10-03 | ✅ al cobrar pregunta una vez por área y la deja fijada (como «Enviar Pedido») |
+| E2 | Android marca impresoras «desconectadas» y manda las comandas a la cola en la nube: exige leer la MAC y Android casi nunca puede; el monitor barría la red cada 30 s ocupando el puerto 9100 | 6fc437ac (2.0.13) | ✅ IP configurada que responde se acepta (solo una MAC distinta la descarta); el monitor no barre la red y marca caída tras 3 fallos seguidos |
+

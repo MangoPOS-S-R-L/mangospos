@@ -242,7 +242,9 @@ class NetworkPrinterRecovery {
     };
     final identityConflicts = <String>{};
 
-    Future<String?> validate(String ip) async {
+    // [configured]: la IP que ya tenía esta impresora (guardada, en caché o
+    // en su fila). Una IP salida de un barrido de la red no lo es.
+    Future<String?> validate(String ip, {bool configured = false}) async {
       if (!await probe(ip, port)) return null;
       final actual = normalizeNetworkPrinterMac(
         await (captureExpectedMac == null
@@ -250,8 +252,17 @@ class NetworkPrinterRecovery {
             : captureExpectedMac!(ip, port, expectedMac)),
       );
       if (expectedMac != null && actual != expectedMac) {
-        if (actual != null) identityConflicts.add(ip);
-        return null;
+        if (actual != null) {
+          identityConflicts.add(ip);
+          return null;
+        }
+        // La MAC no se pudo leer (Android casi nunca puede: `ip neigh`
+        // descarta las entradas STALE/DELAY o está bloqueado). La IP que ya
+        // tenía responde y nada dice que sea otra impresora: se acepta, como
+        // antes de 2.0.13. Exigirla dejaba las impresoras «desconectadas» en
+        // Android y mandaba cada comanda a la cola en la nube (revisión
+        // 20-oct). Solo una MAC DISTINTA la descarta.
+        if (!configured) return null;
       }
       final address = _Address(ip, expectedMac ?? actual, port);
       ensureCurrent();
@@ -264,7 +275,7 @@ class NetworkPrinterRecovery {
 
     if (!forceScan) {
       for (final ip in candidates) {
-        final valid = await validate(ip);
+        final valid = await validate(ip, configured: true);
         if (valid != null) return valid;
       }
       // WAN lookup is bounded by the repository. A DB address also needs MAC
@@ -274,7 +285,7 @@ class NetworkPrinterRecovery {
       if (fresh != null &&
           fresh.trim().isNotEmpty &&
           candidates.add(fresh.trim())) {
-        final valid = await validate(fresh.trim());
+        final valid = await validate(fresh.trim(), configured: true);
         if (valid != null) return valid;
       }
     }
