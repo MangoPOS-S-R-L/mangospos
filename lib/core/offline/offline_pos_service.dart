@@ -253,6 +253,10 @@ class OfflinePosService {
   /// transitorias sin quedar atascado en un error permanente.
   static const int maxAttempts = 8;
 
+  /// statement_timeout (57014) seguidos de una misma acción antes de pasarla
+  /// a «Sin resolver» (~10 min con el backoff de 30 s).
+  static const int maxStatementTimeouts = 20;
+
   factory OfflinePosService() => _instance;
 
   /// Heuristica para detectar "item ya no existe" durante el sync. Se
@@ -381,6 +385,10 @@ class OfflinePosService {
   static bool isTransientReplayError(Object e) =>
       _isConnectivityError(e) || _isTransientServerError(e);
 
+  /// Lo mismo, para quien decide si un cambio hecho con red se guarda en la
+  /// cola (falló de paso) o se avisa (el servidor lo rechazó).
+  static bool isTransientFailure(Object e) => isTransientReplayError(e);
+
   /// statement_timeout (57014) es de UNA consulta, no del servidor entero:
   /// no mata la acción, pero tampoco corta la pasada. Si esa acción siempre
   /// tarda de más, frenaría la subida de todas las demás cuentas.
@@ -408,7 +416,20 @@ class OfflinePosService {
   static bool _stopsQueuePass(Object e) =>
       isTransientReplayError(e) &&
       !_isStatementTimeout(e) &&
-      !_isTransactionRetry(e);
+      !_isTransactionRetry(e) &&
+      !_isProxyNotFoundOrSession(e);
+
+  /// 404 del proxy o sesión vencida: pasajeros (no matan la acción), pero no
+  /// cortan la pasada. Si uno se queda pegado (una ruta mal publicada, una
+  /// sesión que no renueva) frenaba la subida de todo lo demás.
+  static bool _isProxyNotFoundOrSession(Object e) {
+    if (e is PostgrestException && e.code?.trim() == '404') return true;
+    return RegExp(
+      r'404 page not found|no route matched with those values|'
+      r'\bjwt expired\b|\b(?:status ?code|code)[:=]? ?404\b',
+      caseSensitive: false,
+    ).hasMatch(e.toString());
+  }
 
   /// PGRST202: el servidor todavía no tiene la función del RPC (la app se
   /// publicó antes que su migración, p. ej. `fn_open_offline_sale` de
@@ -869,9 +890,14 @@ class OfflinePosService {
     if (state.order == null) return state;
     var rows = state.items;
     final pending = await unsettledActions(businessId);
+    // Un cambio en «Sin resolver» no se va a aplicar solo: pintarlo mostraba
+    // una cuenta que el servidor no tiene (20-oct, MESA78: el producto
+    // quitado «se quedaba» y cada cambio nuevo se armaba sobre esa copia).
+    // Su intención sigue en el visor para «Reintentar».
     final groups = [
       for (final action in pending)
         if (action['type'] == 'edit_item_group' &&
+            action['status'] != _statusDead &&
             (action['order_id'] == state.order?.id ||
                 action['resolved_order_id'] == state.order?.id))
           action,
@@ -1110,7 +1136,9 @@ class OfflinePosService {
         }
         if (_isSettled(action)) continue;
         if (type == 'process_payment') continue;
-        if (type == 'add_item') {
+        // Un alta en proceso pudo llegar ya al servidor: sumarla otra vez
+        // contaba doble en el salón (revisión 20-oct).
+        if (type == 'add_item' && action['status'] != _statusProcessing) {
           final itemId = action['item_id']?.toString();
           if (itemId != null && itemId.isNotEmpty) pendingAddItemIds.add(itemId);
         }
@@ -1482,11 +1510,12 @@ class OfflinePosService {
   }
 
   Future<int> pendingActionsCount(String businessId) async {
-    final queue = await _readQueue(businessId);
     // Excluye dead-letter: esas no reintentan solas, no son "pendientes
     // de sincronizar" sino "pendientes de revisión manual". Se cuentan
     // aparte con [deadActionsCount] para no dejar el badge pegado.
-    return queue.where((item) => !_isSettled(item)).length;
+    // Por metadatos, sin descifrar la cola: el monitor de cada pasada lo
+    // pedía 3 veces y la lectura completa corre en el hilo de la pantalla.
+    return (await queueStatusCounts(businessId)).pending;
   }
 
   /// Lightweight badge counts. Native SQLite reads only indexed metadata;
@@ -1698,7 +1727,8 @@ class OfflinePosService {
             ..['status'] = _statusPending
             ..['attempts'] = 0
             ..['last_error'] = null
-            ..remove('transient_attempts');
+            ..remove('transient_attempts')
+            ..remove('statement_timeouts');
           // Conflicto de edición: el cajero decide aplicar su cambio sobre lo
           // vigente (T04).
           if (action['edit_conflict'] == true) {
@@ -1805,6 +1835,14 @@ class OfflinePosService {
     var unsettled = false;
     for (final action in await _readQueue(businessId)) {
       if (_isCompleted(action)) continue;
+      // Un cambio que el servidor rechazó (choque con otro equipo) no se
+      // aplica solo: conservar la copia local por él dejaba la mesa
+      // congelada en algo que el servidor no tiene (20-oct, MESA78).
+      if (_isDead(action) &&
+          (action['edit_conflict'] == true ||
+              action['type'] == 'edit_item_group')) {
+        continue;
+      }
       final actionOrderId = action['order_id']?.toString();
       final ofThisOrder =
           actionOrderId == orderId ||
@@ -1817,6 +1855,30 @@ class OfflinePosService {
       }
     }
     return (unsettled: unsettled, revivingAdds: false);
+  }
+
+  /// ¿[orderId] tiene operaciones que todavía van a subir solas (pendientes,
+  /// en proceso o fallidas)? Un cambio nuevo hecho con red puede ir directo
+  /// al servidor solo si no hay ninguna: si no, se salta el orden de la cola.
+  Future<bool> hasLiveOrderActions({
+    required String businessId,
+    required String orderId,
+  }) async {
+    if (!kIsWeb && (await queueStatusCounts(businessId)).pending == 0) {
+      return false;
+    }
+    final mappings = await _readOrderMap(businessId);
+    final resolved = mappings[orderId]?.toString() ?? orderId;
+    for (final action in await _readQueue(businessId)) {
+      if (_isSettled(action)) continue;
+      final actionOrderId = action['order_id']?.toString();
+      if (actionOrderId == orderId ||
+          actionOrderId == resolved ||
+          (actionOrderId != null && mappings[actionOrderId] == resolved)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /// T02: ¿este equipo tiene algo sin subir de [orderIds] (ids del servidor)?
@@ -1940,10 +2002,12 @@ class OfflinePosService {
   static Duration localPrintClaimTtl = const Duration(minutes: 3);
 
   /// Una comanda que no salió y lleva más que esto en la cola ya no se
-  /// imprime sola al subir: queda como incierta para decidir en el área (la
-  /// cola en la nube usa 10 min para lo mismo).
+  /// imprime sola al subir: queda como incierta para decidir en el área.
+  /// 2 h: tras un corte de internet de una hora la cocina sí necesita lo que
+  /// no salió, y el reloj de una caja del Hub puede ir desfasado; lo de días
+  /// (la venta rápida del 17/10) no sale solo (revisión 20-oct).
   @visibleForTesting
-  static Duration staleKitchenRoundAge = const Duration(minutes: 30);
+  static Duration staleKitchenRoundAge = const Duration(hours: 2);
 
   static bool _isStaleKitchenRound(Map<String, dynamic> round) {
     final queuedAt = DateTime.tryParse(round['queued_at']?.toString() ?? '');
@@ -2616,11 +2680,34 @@ class OfflinePosService {
   }) async {
     if (businessId.isEmpty) return 0;
     final split = await _splitClearable(businessId);
-    return _discardActions(
+    final discarded = await _discardActions(
       businessId,
       split.discard,
       discardedBy: discardedBy,
     );
+    // Cuentas sin red que se quedaron sin nada por subir: su respaldo de mesa
+    // seguía pintándose en el salón como un borrador fantasma (revisión
+    // 20-oct).
+    final queue = await _readQueue(businessId);
+    final stillQueued = {
+      for (final action in queue)
+        if (!_isCompleted(action)) action['order_id']?.toString(),
+    };
+    for (final orderId in {
+      for (final action in split.discard) action['order_id']?.toString(),
+    }) {
+      if (orderId == null ||
+          !orderId.startsWith('local-order-') ||
+          stillQueued.contains(orderId)) {
+        continue;
+      }
+      try {
+        await removeOrderSnapshots(businessId: businessId, orderId: orderId);
+      } catch (e) {
+        debugPrint('[OfflinePos] respaldo de $orderId tras limpiar: $e');
+      }
+    }
+    return discarded;
   }
 
   /// Cuenta trabada para siempre: una operación suya agotó sus reintentos
@@ -2650,6 +2737,47 @@ class OfflinePosService {
     String? discardedBy,
   }) async {
     if (businessId.isEmpty || orderId.isEmpty) return 0;
+    // Bajo el candado de la cola: una pasada no reescribe lo que se descarta.
+    final discarded = await _withQueueMutation(businessId, () async {
+      final selection = await _stuckAccountSelection(businessId, orderId);
+      if (selection == null) return 0;
+      return _discardActions(
+        businessId,
+        selection,
+        discardedBy: discardedBy,
+      );
+    });
+    if (discarded > 0) {
+      // Sin su respaldo de mesa: si no, el salón seguía sumando esa cuenta
+      // como un borrador sin subir.
+      try {
+        await removeOrderSnapshots(businessId: businessId, orderId: orderId);
+      } catch (e) {
+        debugPrint('[OfflinePos] respaldo de la cuenta descartada: $e');
+      }
+    }
+    return discarded;
+  }
+
+  /// Lo que «Descartar cuenta» sacaría de [orderId] (por id local o del
+  /// servidor), para mostrarlo antes de confirmar. Vacío si la cuenta ya no
+  /// está trabada.
+  Future<List<Map<String, dynamic>>> stuckAccountPreview({
+    required String businessId,
+    required String orderId,
+  }) async =>
+      [
+        for (final action
+            in await _stuckAccountSelection(businessId, orderId) ?? const [])
+          Map<String, dynamic>.unmodifiable(action),
+      ];
+
+  /// Las operaciones sin completar de una cuenta trabada, sin lo de caja ni
+  /// lo que una pasada procesa. null si la cuenta no está trabada.
+  Future<List<Map<String, dynamic>>?> _stuckAccountSelection(
+    String businessId,
+    String orderId,
+  ) async {
     final queue = await _readQueue(businessId);
     final orderMap = await _readOrderMap(businessId);
     Set<String> idsOf(String raw) {
@@ -2666,18 +2794,18 @@ class OfflinePosService {
             ).any(accountIds.contains))
           action,
     ];
-    if (!account.any(isStuckAccountAction)) return 0;
+    if (!account.any(isStuckAccountAction)) return null;
     const cashTypes = {
       'cash_transaction',
       'open_cash_session',
       'close_cash_session',
     };
-    return _discardActions(businessId, [
+    return [
       for (final action in account)
         if (action['status'] != _statusProcessing &&
             !cashTypes.contains(action['type']))
           action,
-    ], discardedBy: discardedBy);
+    ];
   }
 
   /// Respalda [discard] y lo saca de la cola. Si el respaldo falla no
@@ -2921,6 +3049,9 @@ class OfflinePosService {
     final completedOps = await _readCompletedOps(businessId);
     final completedFingerprints = await _readCompletedFingerprints(businessId);
     final blockedOrders = <String>{};
+    // 404 del proxy / sesión vencida seguidos: uno no corta la pasada (puede
+    // ser de una sola ruta); tres seguidos sí (el servidor entero no está).
+    var proxyOrSessionStreak = 0;
 
     for (var i = 0; i < queue.length; i++) {
       final action = queue[i];
@@ -2991,6 +3122,7 @@ class OfflinePosService {
           conflicts: conflicts,
         );
         lastMappedOrderId = mappedOrderId ?? lastMappedOrderId;
+        proxyOrSessionStreak = 0;
         final done = Map<String, dynamic>.from(processing)
           ..['status'] = _statusCompleted
           ..['completed_at'] = DateTime.now().toIso8601String()
@@ -3038,7 +3170,11 @@ class OfflinePosService {
           ..remove('force_apply');
         queue[i] = updated;
         failed++;
-        if (orderId != null) blockedOrders.add(orderId);
+        // Un cambio de grupo rechazado no frena lo demás de su cuenta (ver
+        // _isNonBlockingDead).
+        if (orderId != null && !_isNonBlockingDead(updated)) {
+          blockedOrders.add(orderId);
+        }
       } on _KitchenRoundHold catch (hold) {
         // Comanda sin confirmar todavía: se conserva sin bloquear su orden.
         final attempts =
@@ -3103,9 +3239,17 @@ class OfflinePosService {
       } catch (e) {
         final attempts = ((processing['attempts'] as num?)?.toInt() ?? 0) + 1;
         lastError = FriendlyError.from(e);
+        // statement_timeout seguidos de ESTA acción: si siempre tarda de más
+        // no es el servidor, es ella. Antes se reintentaba para siempre y
+        // nunca llegaba a «Sin resolver» (revisión 20-oct).
+        final statementTimeouts = _isStatementTimeout(e)
+            ? ((processing['statement_timeouts'] as num?)?.toInt() ?? 0) + 1
+            : 0;
         // Sin red, o el servidor respondió que ahora no podía (502/503/504,
         // 429, PGRST000–003, 57014): pasajero, no es culpa de la acción.
-        final isTransient = isTransientReplayError(e);
+        final isTransient =
+            isTransientReplayError(e) &&
+            statementTimeouts < maxStatementTimeouts;
         // Los intentos pasajeros se llevan aparte: `attempts` sigue subiendo
         // (backoff y «la nube ya la recibió»), pero solo los fallos lógicos
         // cuentan para el tope del dead-letter.
@@ -3131,13 +3275,15 @@ class OfflinePosService {
         // migración, no tocando la acción. Un 502/503/504, 429, PGRST000–003
         // o 57014 tampoco: el servidor estaba caído o saturado.
         final shouldDie =
-            !isTransient &&
-            !isMissingRpc &&
-            attempts - transientAttempts >= maxAttempts;
+            (!isTransient &&
+                !isMissingRpc &&
+                attempts - transientAttempts >= maxAttempts) ||
+            statementTimeouts >= maxStatementTimeouts;
         final updated = Map<String, dynamic>.from(processing)
           ..['attempts'] = attempts
           ..['last_error'] = lastError
-          ..['failed_at'] = DateTime.now().toIso8601String();
+          ..['failed_at'] = DateTime.now().toIso8601String()
+          ..['statement_timeouts'] = statementTimeouts;
         if (transientAttempts > 0) {
           updated['transient_attempts'] = transientAttempts;
         }
@@ -3159,7 +3305,10 @@ class OfflinePosService {
         // (constraint, RPC reject, item ya borrado por otro terminal) los
         // saltamos para no bloquear la cola; la accion fallida ya tiene su
         // backoff individual y reintenta sola en el siguiente trigger.
-        breakLoop = _stopsQueuePass(e);
+        proxyOrSessionStreak = _isProxyNotFoundOrSession(e)
+            ? proxyOrSessionStreak + 1
+            : 0;
+        breakLoop = _stopsQueuePass(e) || proxyOrSessionStreak >= 3;
       }
 
       // UPSERT puntual del action final (completed o failed). Idem
@@ -4481,6 +4630,17 @@ class OfflinePosService {
     return !parsed.isAfter(DateTime.now());
   }
 
+  /// Cambio de productos (grupo: quitar, cantidad, nota, «+») que quedó en
+  /// «Sin resolver». No frena lo que sigue de su cuenta: lo que se ve es lo
+  /// que tiene el servidor (no se pinta, ver overlayQueuedItemGroups) y lo
+  /// siguiente se armó sobre eso. Antes uno solo trababa la cuenta entera
+  /// (20-oct, MESA78: 12 cambios detrás de uno). Un cobro posterior no queda
+  /// expuesto: si el total ya no le cuadra, el servidor lo deja por decidir
+  /// (T07).
+  static bool _isNonBlockingDead(Map<String, dynamic> action) =>
+      action['type'] == 'edit_item_group' &&
+      action['status']?.toString() == _statusDead;
+
   /// Decide qué hace la pasada a la nube con [action]. Única fuente de las
   /// reglas de elegibilidad: la usan [_syncPendingActionsOnce] y
   /// [hasActionsReadyToSync], así el uplink no despierta por algo que la
@@ -4514,7 +4674,9 @@ class OfflinePosService {
       return _ReplayGate.dead;
     }
     if (!force && _isDead(action)) {
-      if (orderId != null && !kitchenHold) blockedOrders.add(orderId);
+      if (orderId != null && !kitchenHold && !_isNonBlockingDead(action)) {
+        blockedOrders.add(orderId);
+      }
       return _ReplayGate.dead;
     }
     final actionId = action['id']?.toString();

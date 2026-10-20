@@ -246,7 +246,208 @@ void main() {
       expect(container.read(paymentFlowProvider), isFalse);
     },
   );
+
+  testWidgets(
+    'la preparación vence: «Pagar» vuelve y el cobro vencido no abre modal',
+    (tester) async {
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      final probe = _PaymentFlowProbe();
+      await tester.pumpWidget(
+        _PaymentFlowHarness(container, probe, preparationCap: _cap),
+      );
+
+      for (final source in ['table', 'quick', 'table', 'quick', 'table']) {
+        await tester.tap(find.byKey(Key('pay-$source')));
+      }
+      expect(probe.startedSources, ['table']);
+      final stale = probe.attempt;
+
+      // Red lenta: la recarga no responde. Antes «Pagar» quedaba apagado en
+      // todas las cuentas sin límite.
+      await tester.pump(_cap - const Duration(seconds: 1));
+      expect(container.read(paymentFlowProvider), isTrue);
+      expect(probe.expired, 0);
+      await tester.pump(const Duration(seconds: 1));
+      expect(container.read(paymentFlowProvider), isFalse);
+      expect(probe.expired, 1);
+      await tester.pump();
+      _expectPaymentEntriesEnabled(tester, true);
+
+      // Otro toque empieza un cobro nuevo y sigue siendo uno a la vez.
+      probe.attempt = _PaymentAttempt();
+      for (final source in ['quick', 'table', 'quick']) {
+        await tester.tap(find.byKey(Key('pay-$source')));
+      }
+      expect(probe.startedSources, ['table', 'quick']);
+
+      // La recarga vencida por fin responde: no abre un segundo modal.
+      stale.preparation.complete();
+      await tester.pumpAndSettle();
+      expect(probe.dialogsOpened, 0);
+      expect(probe.staleModalsRefused, 1);
+      expect(container.read(paymentFlowProvider), isTrue);
+
+      probe.attempt.preparation.complete();
+      await tester.pumpAndSettle();
+      expect(probe.dialogsOpened, 1);
+      expect(_paymentDialogs, findsOneWidget);
+
+      // Con el modal abierto no hay tope de preparación.
+      await tester.pump(const Duration(hours: 1));
+      expect(container.read(paymentFlowProvider), isTrue);
+      expect(probe.expired, 1);
+
+      await tester.tap(find.text('Cancelar'));
+      await tester.pumpAndSettle();
+      expect(_paymentDialogs, findsNothing);
+      expect(container.read(paymentFlowProvider), isFalse);
+      _expectPaymentEntriesEnabled(tester, true);
+    },
+  );
+
+  testWidgets(
+    'con tope de preparación, cinco taps siguen compartiendo un solo cobro',
+    (tester) async {
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      final probe = _PaymentFlowProbe();
+      await tester.pumpWidget(
+        _PaymentFlowHarness(container, probe, preparationCap: _cap),
+      );
+      final otherEntry = tester
+          .widget<TextButton>(find.byKey(const Key('pay-quick')))
+          .onPressed!;
+
+      for (final source in ['table', 'quick', 'table', 'quick', 'table']) {
+        await tester.tap(find.byKey(Key('pay-$source')));
+      }
+      probe.attempt.preparation.complete();
+      await tester.pumpAndSettle();
+      expect(probe.dialogsOpened, 1);
+
+      await tester.pump(const Duration(hours: 1));
+      otherEntry();
+      await tester.pump();
+      expect(probe.startedSources, ['table']);
+      expect(_paymentDialogs, findsOneWidget);
+
+      await tester.tap(find.text('Confirmar pago'));
+      probe.attempt.payment.complete();
+      await tester.pumpAndSettle();
+      expect(probe.postPayments, 1);
+      expect(container.read(paymentFlowProvider), isTrue);
+
+      // Postpago sin respuesta: el bloqueo dura como máximo su tope.
+      await tester.pump(PaymentFlowController.postPaymentCap);
+      expect(container.read(paymentFlowProvider), isFalse);
+      expect(probe.expired, 0);
+      probe.attempt.postPayment.complete();
+      await tester.pumpAndSettle();
+      expect(probe.completedPayments, 1);
+      expect(probe.dialogsOpened, 1);
+    },
+  );
+
+  testWidgets('el tope de preparación no corre mientras el cajero decide', (
+    tester,
+  ) async {
+    final container = ProviderContainer();
+    addTearDown(container.dispose);
+    final controller = container.read(paymentFlowProvider.notifier);
+    final decision = Completer<bool>();
+    final network = Completer<void>();
+    var expired = 0;
+    bool? decided;
+    bool? opened;
+
+    unawaited(
+      controller.runFlow(
+        (flow) async {
+          // Ej.: buscar o crear el cliente con RNC, o elegir el envío.
+          decided = await flow.waitForCashier(() => decision.future);
+          await network.future; // Fijar el envío o recargar.
+          opened = flow.modalOpened();
+        },
+        preparationCap: _cap,
+        onPreparationExpired: () => expired++,
+      ),
+    );
+
+    await tester.pump(const Duration(minutes: 5));
+    expect(container.read(paymentFlowProvider), isTrue);
+
+    // Tras decidir, el tope vuelve a contar entero.
+    decision.complete(true);
+    await tester.pump();
+    expect(decided, isTrue);
+    await tester.pump(_cap - const Duration(seconds: 1));
+    expect(container.read(paymentFlowProvider), isTrue);
+    await tester.pump(const Duration(seconds: 1));
+    expect(container.read(paymentFlowProvider), isFalse);
+    expect(expired, 1);
+
+    network.complete();
+    await tester.pump();
+    expect(opened, isFalse);
+  });
+
+  testWidgets('un cobro vencido no toca el bloqueo del siguiente', (
+    tester,
+  ) async {
+    final container = ProviderContainer();
+    addTearDown(container.dispose);
+    final controller = container.read(paymentFlowProvider.notifier);
+    late PaymentFlowTicket staleFlow;
+    final stalePreparation = Completer<void>();
+
+    unawaited(
+      controller.runFlow((flow) async {
+        staleFlow = flow;
+        await stalePreparation.future;
+      }, preparationCap: _cap),
+    );
+    await tester.pump(_cap);
+    expect(staleFlow.isActive, isFalse);
+
+    final modal = Completer<void>();
+    final printing = Completer<void>();
+    late PaymentFlowTicket currentFlow;
+    var currentOpened = false;
+    unawaited(
+      controller.runFlow((flow) async {
+        currentFlow = flow;
+        currentOpened = flow.modalOpened();
+        await modal.future;
+        // Venta rápida: el modal cierra antes de imprimir.
+        flow.modalClosed();
+        await printing.future;
+      }, preparationCap: _cap),
+    );
+    expect(currentOpened, isTrue);
+    expect(currentFlow.isActive, isTrue);
+
+    // El vencido despierta: no abre modal ni arma topes sobre el actual.
+    expect(staleFlow.modalOpened(), isFalse);
+    staleFlow.modalClosed(cap: Duration.zero);
+    await tester.pump(const Duration(hours: 1));
+    expect(container.read(paymentFlowProvider), isTrue);
+    expect(currentFlow.isActive, isTrue);
+
+    // Impresora lenta: «Pagar» vuelve tras el tope aunque siga imprimiendo.
+    modal.complete();
+    await tester.pump();
+    await tester.pump(PaymentFlowController.postPaymentCap);
+    expect(container.read(paymentFlowProvider), isFalse);
+
+    stalePreparation.complete();
+    printing.complete();
+    await tester.pump();
+    expect(container.read(paymentFlowProvider), isFalse);
+  });
 }
+
+const _cap = PaymentFlowController.preparationCap;
 
 Finder get _paymentDialogs =>
     find.byKey(const Key('payment-dialog'), skipOffstage: false);
@@ -271,13 +472,19 @@ class _PaymentFlowProbe {
   int paymentStarts = 0;
   int postPayments = 0;
   int completedPayments = 0;
+  int expired = 0;
+  int staleModalsRefused = 0;
 }
 
 class _PaymentFlowHarness extends StatelessWidget {
-  const _PaymentFlowHarness(this.container, this.probe);
+  const _PaymentFlowHarness(this.container, this.probe, {this.preparationCap});
 
   final ProviderContainer container;
   final _PaymentFlowProbe probe;
+
+  /// Con tope: las entradas cobran como la pantalla de mesa (tope de
+  /// preparación, `modalOpened` antes del modal y `modalClosed` después).
+  final Duration? preparationCap;
 
   @override
   Widget build(BuildContext context) => UncontrolledProviderScope(
@@ -286,8 +493,15 @@ class _PaymentFlowHarness extends StatelessWidget {
       home: Scaffold(
         body: Row(
           children: [
-            _PaymentEntry(source: 'table', probe: probe),
-            _PaymentEntry(source: 'quick', probe: probe),
+            for (final source in ['table', 'quick'])
+              if (preparationCap == null)
+                _PaymentEntry(source: source, probe: probe)
+              else
+                _CappedPaymentEntry(
+                  source: source,
+                  probe: probe,
+                  preparationCap: preparationCap!,
+                ),
           ],
         ),
       ),
@@ -343,6 +557,79 @@ class _PaymentEntry extends ConsumerWidget {
                 await attempt.postPayment.future;
                 probe.completedPayments++;
               }),
+            ),
+      child: Text('Pagar $source'),
+    );
+  }
+}
+
+/// Entrada que cobra como `_CartView._openPaymentModal`: tope de preparación,
+/// el modal solo abre si el cobro sigue vigente y el postpago tiene su tope.
+class _CappedPaymentEntry extends ConsumerWidget {
+  const _CappedPaymentEntry({
+    required this.source,
+    required this.probe,
+    required this.preparationCap,
+  });
+
+  final String source;
+  final _PaymentFlowProbe probe;
+  final Duration preparationCap;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final busy = ref.watch(paymentFlowProvider);
+    return TextButton(
+      key: Key('pay-$source'),
+      onPressed: busy
+          ? null
+          : () => unawaited(
+              ref
+                  .read(paymentFlowProvider.notifier)
+                  .runFlow(
+                    (flow) async {
+                      final attempt = probe.attempt;
+                      probe.startedSources.add(source);
+                      await attempt.preparation.future;
+                      if (!context.mounted) return;
+                      if (!flow.modalOpened()) {
+                        probe.staleModalsRefused++;
+                        return;
+                      }
+                      probe.dialogsOpened++;
+                      final paid = await showDialog<bool>(
+                        context: context,
+                        builder: (dialogContext) => AlertDialog(
+                          key: const Key('payment-dialog'),
+                          title: const Text('Pago'),
+                          actions: [
+                            TextButton(
+                              onPressed: () =>
+                                  Navigator.of(dialogContext).pop(false),
+                              child: const Text('Cancelar'),
+                            ),
+                            TextButton(
+                              onPressed: () async {
+                                probe.paymentStarts++;
+                                await attempt.payment.future;
+                                if (dialogContext.mounted) {
+                                  Navigator.of(dialogContext).pop(true);
+                                }
+                              },
+                              child: const Text('Confirmar pago'),
+                            ),
+                          ],
+                        ),
+                      );
+                      flow.modalClosed();
+                      if (paid != true) return;
+                      probe.postPayments++;
+                      await attempt.postPayment.future;
+                      probe.completedPayments++;
+                    },
+                    preparationCap: preparationCap,
+                    onPreparationExpired: () => probe.expired++,
+                  ),
             ),
       child: Text('Pagar $source'),
     );

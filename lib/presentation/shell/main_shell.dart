@@ -21,12 +21,15 @@ import 'package:mangopos/core/offline/offline_refreshers.dart';
 import 'package:mangopos/core/utils/app_toast.dart';
 import 'package:mangopos/presentation/shell/offline_logout_guard.dart';
 import 'package:mangopos/core/printing/printer_heartbeat_provider.dart';
+import 'package:mangopos/core/printing/expired_print_jobs_provider.dart';
+import 'package:mangopos/presentation/printing/widgets/expired_print_jobs_section.dart';
 import 'package:mangopos/core/printing/ble_printer_connection_provider.dart';
 import 'package:mangopos/core/services/fullscreen/fullscreen_service.dart';
 import 'package:mangopos/core/theme/app_breakpoints.dart';
 import 'package:mangopos/data/repositories/pos_settings_repository.dart';
 import 'package:mangopos/utils/responsive_utils.dart';
 import 'package:mangopos/services/session/session_controller.dart';
+import 'package:mangopos/presentation/sales/widgets/pin_verification_modal.dart';
 import 'package:mangopos/presentation/cashier/services/cash_drawer_service.dart';
 
 import '../../app/theme/mango_colors.dart';
@@ -615,7 +618,7 @@ class _OfflineQueueBadge extends ConsumerWidget {
                   'caja o cuentas con cobros: «Limpiar cola» no las borra. '
                   'Ábrelas en «Ver operaciones»: un cobro «Por decidir» se '
                   'resuelve con «Resolver», y una cuenta trabada se descarta '
-                  'con «Descartar cuenta» (dueño, administrador o gerente).',
+                  'con «Descartar cuenta» (pide PIN de supervisor).',
       );
       return;
     }
@@ -823,25 +826,19 @@ Future<void> showOfflineQueueDetailDialog(
     actions,
     ref.read(offlineQueueStatusProvider),
   );
-  final canDiscardAccounts = const {
-    'owner',
-    'admin',
-    'manager',
-  }.contains(ref.read(sessionProvider).activeBusinessRole);
   // Una fila de botón por cuenta trabada (la primera operación que murió).
+  // Cualquiera la ve; descartar pide el PIN de un supervisor (ver abajo).
   final discardRowIds = <String>{};
-  if (canDiscardAccounts) {
-    final seenOrders = <String>{};
-    for (final action in actions) {
-      final orderId = action['order_id']?.toString();
-      if (!OfflinePosService.isStuckAccountAction(action) ||
-          orderId == null ||
-          !seenOrders.add(orderId)) {
-        continue;
-      }
-      final id = action['id']?.toString();
-      if (id != null) discardRowIds.add(id);
+  final seenOrders = <String>{};
+  for (final action in actions) {
+    final orderId = action['order_id']?.toString();
+    if (!OfflinePosService.isStuckAccountAction(action) ||
+        orderId == null ||
+        !seenOrders.add(orderId)) {
+      continue;
     }
+    final id = action['id']?.toString();
+    if (id != null) discardRowIds.add(id);
   }
 
   // Confirma y descarta una cuenta trabada. Muestra lo cobrado que no va a
@@ -852,9 +849,16 @@ Future<void> showOfflineQueueDetailDialog(
   ) async {
     final orderId = action['order_id']?.toString();
     if (orderId == null) return;
-    final ofAccount = actions
-        .where((a) => a['order_id']?.toString() == orderId)
-        .toList(growable: false);
+    // Lo mismo que se va a descartar (también por el id del servidor).
+    final ofAccount = await OfflinePosService().stuckAccountPreview(
+      businessId: businessId,
+      orderId: orderId,
+    );
+    if (!dialogContext.mounted) return;
+    if (ofAccount.isEmpty) {
+      AppToast.info(dialogContext, 'Esa cuenta ya no estaba trabada.');
+      return;
+    }
     final table = ofAccount
         .map((a) => a['table_name']?.toString().trim() ?? '')
         .firstWhere((name) => name.isNotEmpty, orElse: () => '');
@@ -896,7 +900,17 @@ Future<void> showOfflineQueueDetailDialog(
         ],
       ),
     );
-    if (ok != true) return;
+    if (ok != true || !dialogContext.mounted) return;
+    // PIN de supervisor: en tablets con la sesión del dueño abierta, el rol de
+    // la sesión no dice quién está tocando.
+    final authorized = await showPinVerificationModal(
+      dialogContext,
+      ref,
+      level: PinAccessLevel.supervisor,
+      title: 'Autorización requerida',
+      subtitle: 'PIN de supervisor para descartar esta cuenta',
+    );
+    if (!authorized) return;
     final int discarded;
     try {
       discarded = await OfflinePosService().discardStuckAccount(
@@ -1139,7 +1153,7 @@ class _OfflineQueueActionRow extends StatelessWidget {
   final VoidCallback? onKitchenPrinted;
   final VoidCallback? onKitchenReprint;
 
-  /// Cuenta que nunca va a subir (dueño, administrador o gerente).
+  /// Cuenta que nunca va a subir (pide PIN de supervisor).
   final VoidCallback? onDiscardAccount;
 
   static String _label(String? type) {
@@ -2465,10 +2479,15 @@ class _PrinterHeartbeatBadge extends ConsumerWidget {
 
     final heartbeatAsync = ref.watch(printerHeartbeatProvider(businessId));
     final snapshot = heartbeatAsync.value;
+    // Comandas/tickets que la cola dio por vencidos sin imprimir. Antes solo
+    // se veían en Salud de impresión; aquí el cajero los ve sin snackbars.
+    final expired =
+        ref.watch(expiredPrintJobsProvider(businessId)).value ??
+        const <ExpiredPrintJob>[];
 
-    final Color bg;
-    final Color fg;
-    final IconData icon;
+    Color bg;
+    Color fg;
+    IconData icon;
     String tooltip;
     int offlineCount = 0;
 
@@ -2500,12 +2519,28 @@ class _PrinterHeartbeatBadge extends ConsumerWidget {
           '${names.isEmpty ? '' : ': $names'}';
     }
 
+    // Lo que NO salió manda sobre el estado de conexión: es papel que la
+    // cocina o el cliente esperaban.
+    var badgeCount = offlineCount;
+    if (expired.isNotEmpty) {
+      badgeCount = expired.length;
+      bg = const Color(0xFFFEE2E2);
+      fg = const Color(0xFFB91C1C);
+      icon = Icons.print_disabled_outlined;
+      tooltip =
+          '${expired.length} ticket(s) vencido(s) en la cola sin imprimir. '
+          '$tooltip';
+    }
+
+    final canOpen =
+        (snapshot != null && snapshot.hasPrinters) || expired.isNotEmpty;
+
     return Tooltip(
       message: tooltip,
       waitDuration: const Duration(milliseconds: 400),
       child: InkWell(
-        onTap: snapshot != null && snapshot.hasPrinters
-            ? () => _showDetail(context, snapshot)
+        onTap: canOpen
+            ? () => _showDetail(context, snapshot, businessId)
             : null,
         borderRadius: BorderRadius.circular(8),
         child: Container(
@@ -2518,10 +2553,10 @@ class _PrinterHeartbeatBadge extends ConsumerWidget {
             mainAxisSize: MainAxisSize.min,
             children: [
               Icon(icon, size: 18, color: fg),
-              if (offlineCount > 0) ...[
+              if (badgeCount > 0) ...[
                 const SizedBox(width: 6),
                 Text(
-                  '$offlineCount',
+                  '$badgeCount',
                   style: TextStyle(
                     color: fg,
                     fontSize: 12,
@@ -2536,11 +2571,15 @@ class _PrinterHeartbeatBadge extends ConsumerWidget {
     );
   }
 
-  void _showDetail(BuildContext context, PrinterHeartbeatSnapshot snap) {
+  void _showDetail(
+    BuildContext context,
+    PrinterHeartbeatSnapshot? snap,
+    String businessId,
+  ) {
     showDialog<void>(
       context: context,
       builder: (ctx) {
-        final ordered = snap.statuses.values.toList()
+        final ordered = (snap?.statuses.values.toList() ?? <PrinterStatus>[])
           ..sort((a, b) {
             if (a.online == b.online) return a.name.compareTo(b.name);
             return a.online ? 1 : -1; // offline arriba
@@ -2549,43 +2588,49 @@ class _PrinterHeartbeatBadge extends ConsumerWidget {
           title: const Text('Estado de impresoras'),
           content: SizedBox(
             width: 360,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                for (final s in ordered) ...[
-                  ListTile(
-                    contentPadding: EdgeInsets.zero,
-                    leading: Icon(
-                      s.online ? Icons.check_circle : Icons.error_outline,
-                      color: s.online
-                          ? const Color(0xFF10B981)
-                          : const Color(0xFFEF4444),
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  // Lo que no salió va primero: es lo que hay que atender.
+                  ExpiredPrintJobsSection(businessId: businessId),
+                  for (final s in ordered) ...[
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      leading: Icon(
+                        s.online ? Icons.check_circle : Icons.error_outline,
+                        color: s.online
+                            ? const Color(0xFF10B981)
+                            : const Color(0xFFEF4444),
+                      ),
+                      title: Text(
+                        s.name,
+                        style: const TextStyle(fontWeight: FontWeight.w600),
+                      ),
+                      subtitle: Text(
+                        s.online
+                            ? 'Conectada · ${s.ipAddress ?? '-'}'
+                            : 'Sin respuesta · ${s.ipAddress ?? '-'}',
+                        style: const TextStyle(fontSize: 12),
+                      ),
                     ),
-                    title: Text(
-                      s.name,
-                      style: const TextStyle(fontWeight: FontWeight.w600),
+                  ],
+                  if (snap != null && snap.hasPrinters) ...[
+                    const SizedBox(height: 8),
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: Text(
+                        'Última revisión: '
+                        '${snap.lastUpdated.toLocal().toString().substring(11, 19)}',
+                        style: const TextStyle(
+                          fontSize: 11,
+                          color: Color(0xFF6B7280),
+                        ),
+                      ),
                     ),
-                    subtitle: Text(
-                      s.online
-                          ? 'Conectada · ${s.ipAddress ?? '-'}'
-                          : 'Sin respuesta · ${s.ipAddress ?? '-'}',
-                      style: const TextStyle(fontSize: 12),
-                    ),
-                  ),
+                  ],
                 ],
-                const SizedBox(height: 8),
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: Text(
-                    'Última revisión: '
-                    '${snap.lastUpdated.toLocal().toString().substring(11, 19)}',
-                    style: const TextStyle(
-                      fontSize: 11,
-                      color: Color(0xFF6B7280),
-                    ),
-                  ),
-                ),
-              ],
+              ),
             ),
           ),
           actions: [

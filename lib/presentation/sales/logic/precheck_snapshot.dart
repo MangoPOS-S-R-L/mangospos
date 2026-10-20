@@ -36,7 +36,8 @@ class PrecheckSnapshot extends Equatable {
   });
 
   /// Null indica que se navegó a otra cuenta, el alcance ya se cerró o no
-  /// quedan productos abiertos. El envío se cobra sólo en la orden completa.
+  /// quedan productos abiertos. El envío va como en el cobro: con la cuenta
+  /// completa o con la subcuenta que la termina ([orderForPaymentScope]).
   static PrecheckSnapshot? capture(
     CurrentOrderState state, {
     required String expectedOrderId,
@@ -53,10 +54,12 @@ class PrecheckSnapshot extends Equatable {
     );
     if (total == null) return null;
 
-    final sourceOrder = state.order!;
-    final order = checkId == null
-        ? sourceOrder
-        : sourceOrder.copyWith(deliveryFee: 0);
+    final order = orderForPaymentScope(
+      order: state.order!,
+      items: state.items,
+      checks: state.checks,
+      checkId: checkId,
+    );
     final closedCheckIds = state.checks
         .where((check) => check.orderId == expectedOrderId && check.isClosed)
         .map((check) => check.id)

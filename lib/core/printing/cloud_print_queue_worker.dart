@@ -20,7 +20,10 @@
 //   - Una vez impreso, jamás se marca como fallido: si `markPrinted` falla, el
 //     job se queda como está (en proceso), sin reintento.
 //   - Edad máxima: una comanda que lleva más de 10 min en la cola (5 min el
-//     resto) ya no se imprime. Se marca vencida y queda en Salud de impresión.
+//     resto) ya no se imprime. Se marca vencida y queda en Salud de impresión
+//     y en el badge de impresoras del encabezado (`expiredPrintJobsProvider`).
+//     La edad cuenta desde que entró a la cola; solo un «Reintentar» manual
+//     reinicia el reloj (ver [cloudQueueAgeReference]).
 //   - Respeta la hora de reintento que fija el servidor (backoff).
 //
 // Ciclo de vida: igual que el heartbeat scheduler — `start()` al entrar al shell
@@ -52,8 +55,8 @@ const String kPrintJobExpiredReason = 'vencida: no se imprime tarde';
 /// Una comanda que sale 40 min (o un día) después llega repetida o fuera de
 /// tiempo: la cocina ya la hizo, o la mesa ya se fue. Una precuenta o factura
 /// vieja confunde más de lo que ayuda. Mejor dejarla visible en Salud de
-/// impresión para que alguien decida si la reimprime.
-@visibleForTesting
+/// impresión para que alguien decida si la reimprime. El aviso de vencidas
+/// del encabezado (`ExpiredPrintJobsSection`) cita estos mismos límites.
 Duration cloudQueueMaxAge(String? kind) => kind == 'kitchen_order'
     ? const Duration(minutes: 10)
     : const Duration(minutes: 5);
@@ -71,27 +74,53 @@ enum CloudQueueJobDecision {
   waitForRetry,
 }
 
-/// Desde cuándo se mide la edad de [row]: su último cambio (`updated_at`,
-/// que mantiene el trigger trg_print_jobs_touch_updated_at) o, sin él, su
-/// creación. «Reintentar» en Salud de impresión vuelve a poner el job en la
-/// cola: es un pedido nuevo de alguien, no una comanda olvidada, y si se
-/// midiera desde `created_at` el worker la volvía a vencer sin imprimirla.
-/// Un job que nadie tocó desde que entró conserva `updated_at = created_at`.
+/// `true` si [row] es un job que alguien volvió a poner en la cola con
+/// «Reintentar» (Salud de impresión → `PrintingRepository.retryJob`).
+///
+/// `retryJob` deja una firma que ningún camino automático produce: 'pending',
+/// `retry_count` 0 y sin `error` ni `last_error`. Los requeue automáticos sí
+/// dejan rastro: el failover y el reclaim viejo escriben `last_error`, y
+/// `fn_mark_print_job_failed` deja 'retry' con `error`. Un job recién
+/// encolado también tiene esa forma, pero su `updated_at` es su `created_at`
+/// (ver [cloudQueueAgeReference]).
+@visibleForTesting
+bool isManualCloudQueueRetry(Map<String, dynamic> row) {
+  if (row['status']?.toString() != 'pending') return false;
+  final retryCount = row['retry_count'];
+  if (retryCount is num && retryCount != 0) return false;
+  bool blank(Object? value) => value == null || value.toString().trim().isEmpty;
+  return blank(row['error']) && blank(row['last_error']);
+}
+
+/// Desde cuándo se mide la edad de [row]: su creación, salvo que alguien lo
+/// haya reencolado a mano con «Reintentar» (entonces, desde ese momento).
+///
+/// NO desde cualquier `updated_at`: el trigger trg_print_jobs_touch_updated_at
+/// lo mueve en CADA claim, fallo y reclaim, así que medir desde ahí reiniciaba
+/// el reloj de 10 min a cada intento y una comanda trabada salía 20+ min
+/// tarde. «Reintentar» sí es un pedido nuevo de alguien: medirlo desde
+/// `created_at` la volvía a vencer sin imprimirla. Ese reinicio vale mientras
+/// el job siga esperando; si el intento vuelve a fallar, la edad cuenta otra
+/// vez desde su creación y se vence (queda en Salud para otro «Reintentar»).
 @visibleForTesting
 DateTime? cloudQueueAgeReference(Map<String, dynamic> row) {
   final createdAt = _parseUtc(row['created_at']);
-  final updatedAt = _parseUtc(row['updated_at']);
-  if (createdAt == null) return updatedAt;
-  if (updatedAt == null || updatedAt.isBefore(createdAt)) return createdAt;
-  return updatedAt;
+  if (isManualCloudQueueRetry(row)) {
+    final updatedAt = _parseUtc(row['updated_at']);
+    if (updatedAt != null &&
+        (createdAt == null || updatedAt.isAfter(createdAt))) {
+      return updatedAt;
+    }
+  }
+  return createdAt;
 }
 
 /// Decide qué hacer con [row] (fila de `print_jobs`) a la hora [nowUtc].
 ///
 /// La edad manda sobre el backoff: un job vencido se descarta aunque tenga un
-/// reintento programado. La edad cuenta desde su último cambio (ver
-/// [cloudQueueAgeReference]); sin fecha legible no se descarta (no hay con
-/// qué medirla).
+/// reintento programado. La edad cuenta desde su creación o desde un
+/// «Reintentar» manual (ver [cloudQueueAgeReference]); sin fecha legible no
+/// se descarta (no hay con qué medirla).
 @visibleForTesting
 CloudQueueJobDecision decideCloudQueueJob(
   Map<String, dynamic> row,
@@ -112,6 +141,28 @@ CloudQueueJobDecision decideCloudQueueJob(
     }
   }
   return CloudQueueJobDecision.print;
+}
+
+/// Motivo con el que queda un job vencido. Empieza SIEMPRE con
+/// [kPrintJobExpiredReason]: así lo reconocen los avisos de comandas vencidas
+/// (`expiredPrintJobsProvider`). Conserva el último error del job, si lo
+/// tenía: tras un «Reintentar» que vuelve a fallar, «vencida» sola escondía
+/// que la impresora seguía sin responder.
+@visibleForTesting
+String cloudQueueExpiredReason(Map<String, dynamic> row, DateTime nowUtc) {
+  final since = cloudQueueAgeReference(row);
+  final minutes = since == null
+      ? '?'
+      : nowUtc.difference(since).inMinutes.toString();
+  final maxAge = cloudQueueMaxAge(row['kind'] as String?).inMinutes;
+  final reason =
+      '$kPrintJobExpiredReason ($minutes min en la cola; máximo $maxAge min)';
+  final lastError = (row['error'] ?? row['last_error'])?.toString().trim();
+  if (lastError == null || lastError.isEmpty) return reason;
+  final short = lastError.length > 160
+      ? '${lastError.substring(0, 160)}…'
+      : lastError;
+  return '$reason · último error: $short';
 }
 
 DateTime? _parseUtc(Object? raw) {
@@ -344,21 +395,16 @@ class CloudPrintQueueWorker {
           // También los USB/BT ('0.0.0.0'): si el equipo que los imprime
           // vuelve horas después, sacaría todo de golpe. Y vencidos al frente
           // de la cola tapaban a los nuevos (se listan 10 por tick).
-          final since = cloudQueueAgeReference(m);
-          final minutes = since == null
-              ? '?'
-              : nowUtc.difference(since).inMinutes.toString();
+          final reason = cloudQueueExpiredReason(m, nowUtc);
           await markPrintJobTerminal(
             supabase,
             jobId: jobId,
-            reason:
-                '$kPrintJobExpiredReason ($minutes min en la cola; máximo '
-                '${cloudQueueMaxAge(m['kind'] as String?).inMinutes} min)',
+            reason: reason,
             // Condicional: si otra tablet o el agente lo tomó mientras tanto,
             // no se toca.
             fromStatuses: const ['pending', 'retry'],
           );
-          debugPrint('[QueueDrainer] job $jobId vencido ($minutes min)');
+          debugPrint('[QueueDrainer] job $jobId $reason');
           continue;
         case CloudQueueJobDecision.print:
           break;

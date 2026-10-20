@@ -12,6 +12,7 @@
 import 'dart:convert';
 
 import 'package:drift/drift.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 
 import '../../security/secure_blob_cipher.dart';
 import 'offline_queue_db.dart';
@@ -33,6 +34,36 @@ class OfflineQueueDao {
   /// cipher guarda en claro antes que dejar la operación ilegible para
   /// siempre — ver [SecureBlobCipher.sealDurable].
   final SecureBlobCipher _cipher;
+
+  /// Texto descifrado de cada `payload_json`, con el texto CIFRADO como
+  /// llave. Descifrar con AES-GCM en Dart puro cuesta y la cola se lee entera
+  /// muchas veces (cada pasada, el salón, el visor): la misma fila se
+  /// descifraba una y otra vez en el hilo de la pantalla (lentitud, revisión
+  /// 20-oct). Si la fila cambia, cambia su cifrado y se vuelve a descifrar:
+  /// una copia vieja no puede salir. Cada lectura arma mapas nuevos desde el
+  /// JSON (nada se comparte entre lecturas). Solo se guarda el descifrado: al
+  /// escribir se cifra siempre de nuevo (si la clave del equipo cambiara, un
+  /// cifrado guardado de antes dejaría la fila ilegible).
+  final Map<String, String> _plainByStored = <String, String>{};
+  static const int _plainCacheCap = 4000;
+
+  /// Cuántas veces se descifró de verdad (para pruebas).
+  @visibleForTesting
+  int decryptCount = 0;
+
+  Future<String?> _openCached(String stored) async {
+    final hit = _plainByStored[stored];
+    if (hit != null) return hit;
+    decryptCount++;
+    final plain = await _cipher.open(stored);
+    // Fila legacy en claro (open la devuelve igual) o descifrado fallido: no
+    // se guarda; la clave pudo no estar disponible todavía.
+    if (plain != null && plain != stored) {
+      if (_plainByStored.length >= _plainCacheCap) _plainByStored.clear();
+      _plainByStored[stored] = plain;
+    }
+    return plain;
+  }
 
   /// Lee toda la cola de un business en orden cronológico (FIFO).
   /// Reemplaza `storage.readList(offline_queue_{businessId})`.
@@ -255,7 +286,7 @@ class OfflineQueueDao {
     // Descifra el payload (tolera filas legacy en texto plano vía
     // SecureBlobCipher.open). Si el descifrado falla, tratamos los extras
     // como vacíos — las columnas estructuradas igual reconstruyen la op.
-    final plain = await _cipher.open(row.payloadJson) ?? '{}';
+    final plain = await _openCached(row.payloadJson) ?? '{}';
     final extras = (jsonDecode(plain) as Map?) ?? const {};
     final merged = <String, dynamic>{
       ...Map<String, dynamic>.from(extras),

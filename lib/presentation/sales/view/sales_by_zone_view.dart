@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:mangopos/app/widgets/mouse_drag_scroll.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:mangopos/app/router/routes.dart';
@@ -666,9 +667,14 @@ class _SalesByZoneViewState extends ConsumerState<SalesByZoneView>
                 // solo lo que mide su etiqueta.
                 if (useZoneTabs) ...[
                   Expanded(
-                    child: SingleChildScrollView(
-                      scrollDirection: Axis.horizontal,
-                      child: buildZoneTabs(),
+                    // Con mouse también: muchas zonas en una PC sin pantalla
+                    // táctil no se alcanzaban.
+                    child: MouseDragScroll(
+                      builder: (_, controller) => SingleChildScrollView(
+                        controller: controller,
+                        scrollDirection: Axis.horizontal,
+                        child: buildZoneTabs(),
+                      ),
                     ),
                   ),
                   const SizedBox(width: 12),

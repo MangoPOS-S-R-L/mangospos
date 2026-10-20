@@ -14,6 +14,7 @@ import 'package:mangopos/core/network/connectivity_service.dart';
 import 'package:mangopos/core/offline/offline_pos_service.dart';
 import 'package:mangopos/core/offline/order_item_snapshot.dart';
 import 'package:mangopos/core/offline/pending_kitchen_prints.dart';
+import 'package:mangopos/core/printing/expired_print_jobs_provider.dart';
 import 'package:mangopos/core/offline/offline_catalog_service.dart';
 import 'package:mangopos/core/offline/pos_lookup_offline_cache.dart';
 import 'package:mangopos/core/offline/offline_queue_status_provider.dart';
@@ -5445,6 +5446,19 @@ class SalesViewModel extends Notifier<CurrentOrderState> {
         if (!await isThisOrder(pending.orderId)) continue;
         (pending.uncertain ? uncertain : unprinted).add(pending.areaCode);
       }
+      // Comandas que la cola de impresión dio por VENCIDAS sin imprimir (las
+      // ve cualquier equipo, no solo el que la venció). Se usa lo último que
+      // trajo el aviso del encabezado: sin consulta de red aquí, para no
+      // demorar la Pre-Cuenta.
+      final expired =
+          ref.read(expiredPrintJobsProvider(businessId)).value ??
+          const <ExpiredPrintJob>[];
+      for (final job in expired) {
+        final area = job.areaCode?.trim();
+        if (!job.isKitchenOrder || job.orderId != orderId) continue;
+        if (area == null || area.isEmpty) continue;
+        unprinted.add(area);
+      }
     } catch (e) {
       debugPrint('[SalesVM] comandas pendientes de la cuenta: $e');
     }
@@ -7847,8 +7861,10 @@ class SalesViewModel extends Notifier<CurrentOrderState> {
       // Una carga en vuelo pudo leer la cuenta ANTES de este cambio: al
       // aterrizar lo deshacía en pantalla (para llevar → la Ley de un plato,
       // RD$45 en la precuenta). Sale sin escribir, como con un alta (ver
-      // _loadGeneration); la recarga que sigue trae lo confirmado.
-      ++_loadGeneration;
+      // _loadGeneration); la recarga que sigue trae lo confirmado. Solo si la
+      // pantalla sigue en ESTA cuenta y no la está abriendo: descartar la
+      // carga de otra mesa la dejaba en «Cargando orden» (revisión 20-oct).
+      if (state.order?.id == orderId && !state.loading) ++_loadGeneration;
       _rememberOwnEdit(key, effective, result);
       _adoptEditVersion(
         itemId: itemId,
@@ -8122,6 +8138,54 @@ class SalesViewModel extends Notifier<CurrentOrderState> {
         )
         .toList();
     final actionId = const Uuid().v4();
+    // Sale también la línea temporal que siga en pantalla con el id viejo:
+    // antes quedaban la real y la copia editada (la línea se veía DOBLE).
+    final ids = resultItems.map((i) => i.id).toSet()
+      ..addAll(plan.removedIds)
+      ..addAll(renamed.keys);
+    CurrentOrderState apply(CurrentOrderState source) => _mutationItemsState(
+      source,
+      dedupeItemsById([
+        ...source.items.where((i) => !ids.contains(i.id)),
+        ...resultItems,
+      ]),
+    );
+    // Con red, y sin nada de esta cuenta que todavía vaya a subir por la cola
+    // (se saltaría su orden): directo al servidor, como antes del 15-oct.
+    // Encolado siempre, un rechazo (permiso, línea que otro equipo cambió o
+    // quitó) quedaba en silencio, la pantalla mostraba el cambio como hecho y
+    // la cuenta se trababa (20-oct, MESA78: 12 cambios detrás de uno). Mismo
+    // id de operación que tendría en la cola: si la respuesta se pierde y se
+    // encola, el servidor no lo aplica dos veces.
+    if (_connectivity.isConnected &&
+        !_isHubMode &&
+        // El Hub host espeja sus cambios a las cajas de la red local por su
+        // camino; aquí no se espejaría.
+        ref.read(hubModeProvider) != TerminalMode.hubHost &&
+        !orderId.startsWith('local-order-') &&
+        !plan.actions.any(
+          (a) => '${a['item_id'] ?? ''}${a['source_id'] ?? ''}'.contains(
+            'tmp_',
+          ),
+        ) &&
+        !await _offlinePos.hasLiveOrderActions(
+          businessId: businessId,
+          orderId: orderId,
+        )) {
+      final now = await _applyItemGroupNow(
+        mutation: mutation,
+        orderId: orderId,
+        opId: const Uuid().v5(
+          Namespace.url.value,
+          'mangopos-item-group:$actionId',
+        ),
+        actions: plan.actions,
+        what: edited.productName,
+        apply: apply,
+      );
+      // null: se cayó la red en el camino; sigue como sin internet.
+      if (now != null) return now;
+    }
     final action = <String, dynamic>{
       'id': actionId,
       'op_id': actionId,
@@ -8144,18 +8208,6 @@ class SalesViewModel extends Notifier<CurrentOrderState> {
       );
       return false;
     }
-    // Sale también la línea temporal que siga en pantalla con el id viejo:
-    // antes quedaban la real y la copia editada (la línea se veía DOBLE).
-    final ids = resultItems.map((i) => i.id).toSet()
-      ..addAll(plan.removedIds)
-      ..addAll(renamed.keys);
-    CurrentOrderState apply(CurrentOrderState source) => _mutationItemsState(
-      source,
-      dedupeItemsById([
-        ...source.items.where((i) => !ids.contains(i.id)),
-        ...resultItems,
-      ]),
-    );
     _applyOrderMutation(mutation, apply);
     try {
       await _persistOrderMutation(mutation, apply);
@@ -8180,13 +8232,89 @@ class SalesViewModel extends Notifier<CurrentOrderState> {
     }
     return true;
   }
+  /// Aplica el cambio de grupo en el servidor y espera su respuesta. true:
+  /// aplicado y en pantalla. false: el servidor lo rechazó (se avisa y nada
+  /// cambia en pantalla ni en la cola). null: falló la red; quien llama lo
+  /// encola como sin internet.
+  Future<bool?> _applyItemGroupNow({
+    required _OrderMutationContext mutation,
+    required String orderId,
+    required String opId,
+    required List<Map<String, dynamic>> actions,
+    required String what,
+    required CurrentOrderState Function(CurrentOrderState) apply,
+  }) async {
+    final repository = ref.read(salesRepositoryProvider);
+    final OrderEditResult result;
+    try {
+      // Con tope: con red mala no se queda esperando. Un timeout cuenta como
+      // pasajero y se encola con el mismo id: no se aplica dos veces.
+      result = await repository
+          .applyItemGroup(orderId: orderId, opId: opId, actions: actions)
+          .timeout(const Duration(seconds: 8));
+    } on OrderEditConflict catch (conflict) {
+      if (_isMutationOrderActive(mutation)) {
+        _onEditConflict(
+          conflict,
+          what: 'cambio de $what',
+          applyMine: () async {
+            await repository.applyItemGroup(
+              orderId: orderId,
+              opId: opId,
+              actions: actions,
+              force: true,
+            );
+          },
+        );
+        // Un retiro se rehace desde el producto: aplicarlo «a la fuerza» lo
+        // quitaba sin comprobante, sin aviso al área ni el PIN que autorizó.
+        if (actions.any((a) => a['removal_reason'] != null)) {
+          _conflictApplyMine = null;
+        }
+      }
+      return false;
+    } catch (e) {
+      if (OfflinePosService.isTransientFailure(e)) return null;
+      _applyOrderMutation(mutation, (s) => s, error: FriendlyError.from(e));
+      return false;
+    }
+    // Una carga que leyó antes de este cambio no lo deshace (ver _runEdit).
+    if (_isMutationOrderActive(mutation) && !state.loading) ++_loadGeneration;
+    // Las líneas quedan con la versión que dio el servidor: un cambio
+    // siguiente sobre la misma línea no choca consigo mismo.
+    final versions = result.versions;
+    CurrentOrderState applied(CurrentOrderState source) {
+      final next = apply(source);
+      if (versions.isEmpty) return next;
+      return next.copyWith(
+        error: next.error,
+        syncStatus: next.syncStatus,
+        items: [
+          for (final item in next.items)
+            versions[item.id] == null
+                ? item
+                : item.copyWith(version: versions[item.id]),
+        ],
+      );
+    }
+
+    _applyOrderMutation(mutation, applied);
+    try {
+      await _persistOrderMutation(mutation, applied);
+    } catch (e) {
+      debugPrint('Grupo aplicado; respaldo local pendiente: $e');
+    }
+    if (_isMutationOrderActive(mutation)) refreshOrder();
+    return true;
+  }
+
   /// La pantalla puede mostrar «por enviar» una línea que ya salió a cocina
   /// (otro equipo envió la ronda hace un momento, o la copia en pantalla era
   /// vieja: mesas con cambios sin subir en 2.0.27). Sumarle unidades en sitio
   /// las cobraba sin comanda y «Enviar» respondía «ya estaba en cocina». Al
   /// SUMAR, con red, se confirma con el servidor: sobre una línea enviada lo
   /// sumado va en una línea nueva, que sí sale a cocina. Sin respuesta en
-  /// 3 s se sigue con lo que se ve, como antes.
+  /// 1,5 s se sigue con lo que se ve, como antes.
   Future<List<OrderItem>> _withServerKitchenStatus(
     String orderId,
     List<OrderItem> lines,
@@ -8211,7 +8339,7 @@ class SalesViewModel extends Notifier<CurrentOrderState> {
       live = await ref
           .read(salesRepositoryProvider)
           .fetchItemStatuses(orderId, shownDraft)
-          .timeout(const Duration(seconds: 3));
+          .timeout(const Duration(milliseconds: 1500));
     } catch (e) {
       debugPrint('[SalesVM] estado de cocina sin confirmar: $e');
       return lines;
@@ -8844,6 +8972,7 @@ class SalesViewModel extends Notifier<CurrentOrderState> {
   }
 
   Future<void> _flushQueuedOrderRefresh() async {
+    if (!ref.mounted) return;
     if (_refreshOrderInFlight) return;
     if (_queuedRefreshOrderId == null) return;
     _refreshOrderInFlight = true;

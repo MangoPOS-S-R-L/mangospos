@@ -17,6 +17,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:mangopos/core/offline/offline_pos_service.dart';
 import 'package:mangopos/core/offline/storage/offline_queue_db.dart';
+import 'package:mangopos/core/storage/storage_service.dart';
 import 'package:mangopos/data/models/offline_payment_replay.dart';
 import 'package:mangopos/data/models/order_edit.dart';
 import 'package:mangopos/data/repositories/cashier_repository.dart';
@@ -441,5 +442,86 @@ void main() {
       OfflinePaymentResolution.postToOpenSession,
       OfflinePaymentResolution.acknowledge,
     ]);
+  });
+
+  // Revisión 20-oct.
+  test('una acción que siempre excede el tiempo del servidor (57014) pasa a '
+      '«Sin resolver» a los 20 intentos seguidos', () async {
+    const biz = 'statement-timeouts';
+    await enqueueNote(biz);
+    server.notesError = const PostgrestException(
+      message: 'canceling statement due to statement timeout',
+      code: '57014',
+    );
+    for (var i = 0; i < OfflinePosService.maxStatementTimeouts - 1; i++) {
+      await sync(biz);
+      expect((await queued(biz, '$biz-note'))?['status'], 'failed');
+    }
+    await sync(biz);
+    expect((await queued(biz, '$biz-note'))?['status'], 'dead');
+  });
+
+  test('«Limpiar cola» quita el respaldo de mesa de una cuenta sin red que '
+      'se quedó sin nada por subir (no queda fantasma en el salón)', () async {
+    const biz = 'clear-phantom';
+    final draft = await service.createLocalDraft(
+      businessId: biz,
+      origin: 'table',
+      tableId: 'mesa-fantasma',
+    );
+    await service.enqueueAction(
+      businessId: biz,
+      action: {
+        'type': 'add_item',
+        'origin': 'table',
+        'table_id': 'mesa-fantasma',
+        'order_id': draft.order!.id,
+        'menu_item_id': 'corona',
+        'qty': 1,
+      },
+    );
+    expect(await service.listPendingTableDrafts(biz), hasLength(1));
+
+    expect(await service.clearPendingActions(biz), 1);
+
+    expect(await service.listPendingTableDrafts(biz), isEmpty);
+  });
+
+  test('«Descartar cuenta» muestra antes también los cobros guardados con el '
+      'id del servidor', () async {
+    const biz = 'discard-preview-mapped';
+    final storage = await StorageService.getInstance();
+    await storage.writeJson('offline_order_map_$biz', {
+      _localOrder: _remoteOrder,
+    });
+    await service.enqueueAction(
+      businessId: biz,
+      action: {
+        'type': 'add_item',
+        'order_id': _localOrder,
+        'menu_item_id': 'presidente',
+        'qty': 1,
+        'status': 'dead',
+        'last_error': 'No se pudo resolver la mesa',
+      },
+    );
+    await service.enqueueAction(
+      businessId: biz,
+      action: {
+        'type': 'process_payment',
+        'order_id': _remoteOrder,
+        'amount': 500,
+      },
+    );
+
+    final preview = await service.stuckAccountPreview(
+      businessId: biz,
+      orderId: _localOrder,
+    );
+
+    expect(
+      preview.map((a) => a['type']),
+      unorderedEquals(['add_item', 'process_payment']),
+    );
   });
 }

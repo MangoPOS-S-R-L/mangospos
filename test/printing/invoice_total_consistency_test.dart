@@ -1,5 +1,6 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mangopos/data/models/payment_models.dart';
+import 'package:mangopos/data/models/printing.dart';
 import 'package:mangopos/data/models/sales_models.dart';
 import 'package:mangopos/services/printing/print_ticket_service.dart';
 
@@ -75,9 +76,8 @@ String _invoice(
     ).rawText ??
     '';
 
-String _totalLine(String text) => text
-    .split('\n')
-    .firstWhere((line) => line.trimLeft().startsWith('TOTAL'));
+String _totalLine(String text) =>
+    text.split('\n').firstWhere((line) => line.trimLeft().startsWith('TOTAL'));
 
 void main() {
   for (final template in ['standard', 'compact', 'simple', 'modern']) {
@@ -96,28 +96,32 @@ void main() {
         },
       );
 
-      test(
-        '$template $discountDisplayMode: rechaza total 6900 si las partes suman 6800',
-        () {
-          expect(
-            () => _invoice(
-              _order(total: 6900),
-              template: template,
-              discountDisplayMode: discountDisplayMode,
-            ),
-            throwsA(
-              isA<StateError>().having(
-                (error) => error.message,
-                'explica la diferencia',
-                allOf(contains('6800.00'), contains('6900.00')),
-              ),
-            ),
-          );
-        },
-      );
+      // NCF del motor viejo (v6): guardó lo COBRADO (6,900) como total con
+      // partes que suman 6,800. Es un documento ya emitido: la reimpresión
+      // no se bloquea, sale tal cual se guardó y sin inventar líneas.
+      test('$template $discountDisplayMode: reimprime tal cual el total 6900 '
+          'aunque las partes sumen 6800', () {
+        final text = _invoice(
+          _order(total: 6900),
+          template: template,
+          discountDisplayMode: discountDisplayMode,
+        );
+        expect(_totalLine(text), contains('RD\$6,900.00'));
+        // Las partes salen con sus importes guardados, no recomputadas
+        // desde el TOTAL (6900 / 1.28 = 5,390.63 sería inventado).
+        expect(text, contains('5,312.50'));
+        expect(text, contains('956.25'));
+        expect(text, contains('531.25'));
+        expect(text, isNot(contains('5,390.63')));
+        // Ninguna línea nueva para cuadrar la diferencia.
+        expect(text.toUpperCase(), isNot(contains('DESCUENTO')));
+        expect(text, isNot(contains('100.00')));
+      });
     }
   }
 
+  // Factura NUEVA (sin preferStoredOrderTotals) armada con el respaldo
+  // guardado: aquí sí se exige que cuadre, todavía se puede corregir.
   test('el respaldo guardado por impuestos ausentes también debe cuadrar', () {
     expect(
       () => _invoice(
@@ -125,7 +129,13 @@ void main() {
         preferStoredOrderTotals: false,
         missingItemTax: true,
       ),
-      throwsStateError,
+      throwsA(
+        isA<StateError>().having(
+          (error) => error.message,
+          'explica la diferencia',
+          allOf(contains('6800.00'), contains('6900.00')),
+        ),
+      ),
     );
   });
 
@@ -134,19 +144,52 @@ void main() {
     expect(_totalLine(text), contains('RD\$6,800.01'));
   });
 
-  test('rechaza dos centavos de diferencia entre partes y total guardado', () {
-    expect(() => _invoice(_order(total: 6800.02)), throwsStateError);
-  });
-
-  test('la validación incluye delivery y resta el descuento', () {
+  test('factura nueva: rechaza dos centavos de diferencia entre partes y '
+      'total guardado', () {
     expect(
-      () => _invoice(_order(total: 6875, deliveryFee: 175, discounts: 100)),
-      returnsNormally,
-    );
-    expect(
-      () => _invoice(_order(total: 6975, deliveryFee: 175, discounts: 100)),
+      () => _invoice(
+        _order(total: 6800.02),
+        preferStoredOrderTotals: false,
+        missingItemTax: true,
+      ),
       throwsStateError,
     );
+  });
+
+  test('reimpresión: dos centavos de diferencia salen tal cual', () {
+    final text = _invoice(_order(total: 6800.02));
+    expect(_totalLine(text), contains('RD\$6,800.02'));
+  });
+
+  test(
+    'factura nueva: la validación incluye delivery y resta el descuento',
+    () {
+      expect(
+        () => _invoice(
+          _order(total: 6875, deliveryFee: 175, discounts: 100),
+          preferStoredOrderTotals: false,
+          missingItemTax: true,
+        ),
+        returnsNormally,
+      );
+      expect(
+        () => _invoice(
+          _order(total: 6975, deliveryFee: 175, discounts: 100),
+          preferStoredOrderTotals: false,
+          missingItemTax: true,
+        ),
+        throwsStateError,
+      );
+    },
+  );
+
+  test('reimpresión con delivery y descuento que no cuadran: tal cual', () {
+    final text = _invoice(
+      _order(total: 6975, deliveryFee: 175, discounts: 100),
+    );
+    expect(_totalLine(text), contains('RD\$6,975.00'));
+    expect(text, contains('175.00'));
+    expect(text, contains('-RD\$100.00'));
   });
 
   test('un comprobante guardado no acepta importes no finitos', () {
@@ -157,7 +200,7 @@ void main() {
   });
 
   for (final total in [6800.0, 6900.0]) {
-    test('factura fiscal valida también el total guardado $total', () {
+    test('factura fiscal reimprime el total guardado $total tal cual', () {
       final order = _order(total: total);
       final fiscalDoc = FiscalDocument(
         id: 'fiscal-1',
@@ -174,7 +217,7 @@ void main() {
         status: 'active',
         issuedAt: order.createdAt,
       );
-      void generate() => PrintTicketService.generateFiscalInvoice(
+      PrintTicket generate() => PrintTicketService.generateFiscalInvoice(
         order: order,
         items: [_item()],
         fiscalDoc: fiscalDoc,
@@ -194,7 +237,13 @@ void main() {
         preferStoredOrderTotals: true,
       );
 
-      expect(generate, total == 6800 ? returnsNormally : throwsStateError);
+      expect(generate, returnsNormally);
+      final text = generate().rawText ?? '';
+      expect(
+        text.split('\n').firstWhere((l) => l.trimLeft().startsWith('TOTAL')),
+        contains(total == 6800 ? '6,800.00' : '6,900.00'),
+      );
+      expect(text, contains('5,312.50'));
     });
   }
 }

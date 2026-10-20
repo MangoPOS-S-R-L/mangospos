@@ -271,13 +271,16 @@ void _expectSameTotal({
   required String discountMode,
   required String origin,
   Order? paymentOrder,
+  // Todos los productos de la orden, cuando el cobro es de una subcuenta y
+  // el papel solo lleva los suyos ([items]).
+  List<OrderItem>? paymentItems,
   List<OrderCheck> checks = const [],
   String? checkId,
 }) {
   final paymentTotal = freshPaymentScopeTotal(
     expectedOrderId: order.id,
     order: paymentOrder ?? order,
-    items: items,
+    items: paymentItems ?? items,
     checks: checks,
     checkId: checkId,
     forcedOrigin: origin,
@@ -333,33 +336,84 @@ void main() {
         final selectedItems = [
           _item(checkId: 'check-1', price: 500, subtotal: 390.63, tax: 109.37),
         ];
-        // La selección de alcance entrega a pantalla e impresión la misma
-        // orden acotada. El cargo pertenece al comprobante de la mesa entera.
+        final checks = [_subcheck('check-1'), _subcheck('check-2')];
+        final allItems = [
+          ...selectedItems,
+          _item(
+            id: 'item-2',
+            checkId: 'check-2',
+            price: 300,
+            subtotal: 234.38,
+            tax: 65.62,
+          ),
+        ];
+        // Queda otra subcuenta por cobrar: esta no lleva el envío. Pantalla,
+        // precuenta y cobro usan la misma orden acotada.
+        final scopeOrder = orderForPaymentScope(
+          order: source,
+          items: allItems,
+          checks: checks,
+          checkId: 'check-1',
+        );
+        expect(scopeOrder.deliveryFee, 0);
         _expectSameTotal(
-          order: source.copyWith(deliveryFee: 0),
+          order: scopeOrder,
           paymentOrder: source,
           items: selectedItems,
+          paymentItems: allItems,
           expected: 500,
           template: template,
           discountMode: discountMode,
           origin: 'delivery',
           checkId: 'check-1',
-          checks: const [
-            OrderCheck(
-              id: 'check-1',
-              orderId: 'order-1',
-              label: 'C1',
-              position: 2,
-              isClosed: false,
-              subtotal: 390.63,
-              tax: 109.37,
-              serviceFee: 0,
-              discounts: 0,
-              total: 500,
-            ),
-          ],
+          checks: checks,
+        );
+      });
+
+      test('subcuenta $template $discountMode que cierra la orden cobra el envio que muestra', () {
+        final source = _order(deliveryFee: 100);
+        final selectedItems = [
+          _item(checkId: 'check-1', price: 500, subtotal: 390.63, tax: 109.37),
+        ];
+        final checks = [
+          _subcheck('check-1'),
+          _subcheck('check-2', closed: true),
+        ];
+        // La otra subcuenta ya se cobró: esta termina la orden y el envío va
+        // una sola vez, con ella. Lo mostrado es lo cobrado (antes el botón
+        // decía 600 y se cobraban 500).
+        final scopeOrder = orderForPaymentScope(
+          order: source,
+          items: selectedItems,
+          checks: checks,
+          checkId: 'check-1',
+        );
+        expect(scopeOrder.deliveryFee, 100);
+        _expectSameTotal(
+          order: scopeOrder,
+          paymentOrder: source,
+          items: selectedItems,
+          expected: 600,
+          template: template,
+          discountMode: discountMode,
+          origin: 'delivery',
+          checkId: 'check-1',
+          checks: checks,
         );
       });
     }
   }
 }
+
+OrderCheck _subcheck(String id, {bool closed = false}) => OrderCheck(
+  id: id,
+  orderId: 'order-1',
+  label: id,
+  position: 2,
+  isClosed: closed,
+  subtotal: 0,
+  tax: 0,
+  serviceFee: 0,
+  discounts: 0,
+  total: 0,
+);

@@ -217,8 +217,26 @@ Future<void> reprintInvoiceFromPayment(
           .where((payment) => payment.checkId == null)
           .toList(growable: false);
     }
-    printOrder = issuedReceiptOrder(bundle.order!, issuedDocument);
+    // Las líneas solo informan el descuento que la venta REGISTRÓ cuando el
+    // NCF lo dejó en su cero por defecto; nunca se deduce de la diferencia
+    // entre partes y total (un abono o un pago de más no son descuento).
+    printOrder = issuedReceiptOrder(
+      bundle.order!,
+      issuedDocument,
+      items: printItems,
+    );
     validateIssuedReceiptItems(printOrder, printItems);
+    // Un documento emitido que no cuadra consigo mismo (NCF del motor viejo
+    // con lo cobrado como total) se reimprime igual, tal cual se guardó. Solo
+    // se registra para poder revisarlo.
+    final partsGap = issuedReceiptPartsGap(printOrder);
+    if (partsGap.abs() > 0.01) {
+      debugPrint(
+        '[invoice_reprint] comprobante con partes que no suman su total '
+        'order_id=$orderId document_id=${fdId ?? 'unresolved'} '
+        'diferencia=${partsGap.toStringAsFixed(2)}',
+      );
+    }
     if (printItems.isEmpty) {
       throw StateError(
         'Faltan los productos del comprobante original. '

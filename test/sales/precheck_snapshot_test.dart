@@ -178,6 +178,49 @@ void main() {
     );
   });
 
+  test('subaccount that settles the order prints the fee it charges', () {
+    // La otra subcuenta ya se cobró: esta lleva el envío una sola vez, igual
+    // en la precuenta, en el botón y en el cobro.
+    final live = _state(
+      order: _order(deliveryFee: 100),
+      items: [
+        _item(checkId: 'c1'),
+        _item(id: 'other', checkId: 'c2', price: 425),
+      ],
+      checks: [_check('c1'), _check('c2', closed: true)],
+      checkId: 'c1',
+    );
+    final snapshot = _capture(live, checkId: 'c1');
+    expect(snapshot.items.map((item) => item.id), ['initial']);
+    expect(snapshot.order.deliveryFee, 100);
+    expect(snapshot.summary.total, 1870);
+    expect(
+      freshPaymentScopeTotal(
+        expectedOrderId: 'order-1',
+        order: live.order,
+        items: live.items,
+        checks: live.checks,
+        checkId: 'c1',
+        forcedOrigin: live.origin,
+      ),
+      snapshot.summary.total,
+    );
+  });
+
+  test('subaccount without loaded subaccounts (offline/Hub) is captured', () {
+    final live = _state(
+      items: [
+        _item(checkId: 'c1'),
+        _item(id: 'other', checkId: 'c2', price: 425),
+      ],
+      checkId: 'c1',
+    );
+    final snapshot = _capture(live, checkId: 'c1');
+    expect(snapshot.items.map((item) => item.id), ['initial']);
+    expect(snapshot.summary.total, 1770);
+    expect(snapshot.matches(live), isTrue);
+  });
+
   test('ignores ordering and kitchen progress without financial changes', () {
     final first = _item(status: 'preparing');
     final second = _item(id: 'second', price: 425);

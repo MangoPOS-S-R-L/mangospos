@@ -100,13 +100,24 @@ void main() {
       Duration age, {
       DateTime? nextAttemptAt,
       DateTime? nextRetryAt,
+      String status = 'pending',
     }) => {
       'id': 'job-1',
       'kind': kind,
+      'status': status,
+      'retry_count': 0,
       'created_at': now.subtract(age).toIso8601String(),
       'next_attempt_at': nextAttemptAt?.toIso8601String(),
       'next_retry_at': nextRetryAt?.toIso8601String(),
     };
+
+    /// Lo que deja `PrintingRepository.retryJob` («Reintentar»): 'pending',
+    /// retry_count 0, sin error ni last_error; el trigger mueve updated_at.
+    Map<String, dynamic> manuallyRetried(Duration age, Duration sinceRetry) =>
+        row('kitchen_order', age)
+          ..['error'] = null
+          ..['last_error'] = null
+          ..['updated_at'] = now.subtract(sinceRetry).toIso8601String();
 
     test('comanda de más de 10 min: vencida, no se imprime tarde', () {
       expect(
@@ -203,10 +214,11 @@ void main() {
     // created_at; el trigger le actualiza updated_at. Medida desde created_at,
     // la comanda vencida se volvía a vencer sin imprimirse nunca.
     test('reintento a mano de una comanda vieja: se imprime', () {
-      final retried = row('kitchen_order', const Duration(hours: 2))
-        ..['updated_at'] = now
-            .subtract(const Duration(seconds: 20))
-            .toIso8601String();
+      final retried = manuallyRetried(
+        const Duration(hours: 2),
+        const Duration(seconds: 20),
+      );
+      expect(isManualCloudQueueRetry(retried), isTrue);
       expect(decideCloudQueueJob(retried, now), CloudQueueJobDecision.print);
     });
 
@@ -218,10 +230,10 @@ void main() {
     });
 
     test('reintento a mano que tampoco salió en 10 min: vence otra vez', () {
-      final retriedLongAgo = row('kitchen_order', const Duration(hours: 2))
-        ..['updated_at'] = now
-            .subtract(const Duration(minutes: 11))
-            .toIso8601String();
+      final retriedLongAgo = manuallyRetried(
+        const Duration(hours: 2),
+        const Duration(minutes: 11),
+      );
       expect(
         decideCloudQueueJob(retriedLongAgo, now),
         CloudQueueJobDecision.expire,
@@ -229,12 +241,119 @@ void main() {
     });
 
     test('updated_at anterior a created_at (reloj raro): manda created_at', () {
-      final odd = row('kitchen_order', const Duration(minutes: 2))
-        ..['updated_at'] = now
-            .subtract(const Duration(hours: 3))
-            .toIso8601String();
+      final odd = manuallyRetried(
+        const Duration(minutes: 2),
+        const Duration(hours: 3),
+      );
       expect(cloudQueueAgeReference(odd), DateTime.parse(odd['created_at']));
       expect(decideCloudQueueJob(odd, now), CloudQueueJobDecision.print);
+    });
+
+    // El trigger trg_print_jobs_touch_updated_at mueve updated_at en CADA
+    // claim, fallo y reclaim. Si eso reiniciara el reloj, una comanda trabada
+    // que falla cada pocos segundos nunca vencería y saldría 20+ min tarde.
+    group('los cambios automáticos NO reinician el reloj', () {
+      test('fallo del worker (fn_mark_print_job_failed → retry + error)', () {
+        final failed =
+            row('kitchen_order', const Duration(minutes: 22), status: 'retry')
+              ..['error'] = 'Connection refused'
+              ..['updated_at'] = now
+                  .subtract(const Duration(seconds: 5))
+                  .toIso8601String();
+        expect(isManualCloudQueueRetry(failed), isFalse);
+        expect(
+          cloudQueueAgeReference(failed),
+          DateTime.parse(failed['created_at']),
+        );
+        expect(decideCloudQueueJob(failed, now), CloudQueueJobDecision.expire);
+      });
+
+      test('reclaim viejo / failover (pending con last_error)', () {
+        for (final lastError in [
+          ' [reclaimed: claim > 60s]',
+          'Primary printer falló: timeout. Failover a backup.',
+        ]) {
+          final requeued = row('kitchen_order', const Duration(minutes: 15))
+            ..['last_error'] = lastError
+            ..['updated_at'] = now
+                .subtract(const Duration(seconds: 3))
+                .toIso8601String();
+          expect(isManualCloudQueueRetry(requeued), isFalse);
+          expect(
+            decideCloudQueueJob(requeued, now),
+            CloudQueueJobDecision.expire,
+          );
+        }
+      });
+
+      test('pending con reintentos acumulados no es un «Reintentar»', () {
+        final retried = manuallyRetried(
+          const Duration(minutes: 30),
+          const Duration(seconds: 10),
+        )..['retry_count'] = 2;
+        expect(isManualCloudQueueRetry(retried), isFalse);
+        expect(decideCloudQueueJob(retried, now), CloudQueueJobDecision.expire);
+      });
+
+      test('reintento a mano que vuelve a fallar: vence desde su creación', () {
+        // Tras «Reintentar», el worker lo reclama y falla: queda 'retry' con
+        // error. Ya no es un pedido nuevo; vuelve a Salud como vencido.
+        final failedAgain =
+            row('kitchen_order', const Duration(hours: 2), status: 'retry')
+              ..['error'] = 'Connection refused'
+              ..['updated_at'] = now
+                  .subtract(const Duration(seconds: 15))
+                  .toIso8601String();
+        expect(
+          decideCloudQueueJob(failedAgain, now),
+          CloudQueueJobDecision.expire,
+        );
+      });
+    });
+
+    test('sin created_at ni «Reintentar»: no se descarta', () {
+      final noDates = {
+        'id': 'job-1',
+        'kind': 'kitchen_order',
+        'status': 'retry',
+        'error': 'x',
+        'updated_at': now.subtract(const Duration(hours: 1)).toIso8601String(),
+      };
+      expect(cloudQueueAgeReference(noDates), isNull);
+      expect(decideCloudQueueJob(noDates, now), CloudQueueJobDecision.print);
+    });
+  });
+
+  group('cloudQueueExpiredReason', () {
+    final now = DateTime.utc(2026, 10, 17, 20, 0);
+
+    test('empieza con el motivo de vencida y dice cuánto esperó', () {
+      final reason = cloudQueueExpiredReason({
+        'kind': 'kitchen_order',
+        'status': 'pending',
+        'created_at': now
+            .subtract(const Duration(minutes: 12))
+            .toIso8601String(),
+      }, now);
+      expect(reason, startsWith(kPrintJobExpiredReason));
+      expect(reason, contains('12 min en la cola'));
+      expect(reason, contains('máximo 10 min'));
+      expect(reason, isNot(contains('último error')));
+    });
+
+    test('conserva el último error (recortado)', () {
+      final reason = cloudQueueExpiredReason({
+        'kind': 'precheck',
+        'status': 'retry',
+        'error': 'Connection refused ${'x' * 300}',
+        'created_at': now
+            .subtract(const Duration(minutes: 6))
+            .toIso8601String(),
+      }, now);
+      expect(reason, startsWith(kPrintJobExpiredReason));
+      expect(reason, contains('máximo 5 min'));
+      expect(reason, contains('último error: Connection refused'));
+      expect(reason.length, lessThan(kPrintJobExpiredReason.length + 260));
     });
   });
 

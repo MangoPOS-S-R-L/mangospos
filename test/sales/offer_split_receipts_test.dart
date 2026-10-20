@@ -239,11 +239,23 @@ void main() {
         'subtotal': 312.50,
         'itbis_amount': 56.25,
         'service_fee': 31.25,
+        'discount': 200,
         'total': 200,
       });
       expect(frozen.total, 200);
       expect(frozen.discounts, 200);
       expect(frozen.subtotal, 312.50);
+      // Sin descuento guardado ni líneas que lo registren, la diferencia
+      // entre partes y total NO se presenta como descuento (un abono o un
+      // pago de más también la producen).
+      final noDiscount = issuedReceiptOrder(o, {
+        'subtotal': 312.50,
+        'itbis_amount': 56.25,
+        'service_fee': 31.25,
+        'total': 200,
+      });
+      expect(noDiscount.discounts, 0);
+      expect(noDiscount.total, 200);
       expect(() => issuedReceiptOrder(o, {'total': 400}), throwsStateError);
       expect(
         () => issuedReceiptOrder(o, {'subtotal': 0, 'total': double.nan}),
@@ -261,7 +273,10 @@ void main() {
       'subtotal': 625,
       'itbis_amount': 175,
       'total': 400.50,
-    });
+    }, items: paidItems);
+    // El descuento es el que registran sus líneas (400), no la diferencia
+    // con el total (399.50): el documento se imprime tal cual, sin cuadrarlo.
+    expect(frozen.discounts, 400);
     final ticket = PrintTicketService.generateInvoice(
       order: frozen,
       items: paidItems,
@@ -273,6 +288,7 @@ void main() {
       RegExp(r'\bTOTAL:\s+RD\$([\d,.]+)').firstMatch(ticket.rawText!)!.group(1),
       '400.50',
     );
+    expect(ticket.rawText, contains('-RD\$400.00'));
   });
   test(
     'el desglose histórico no suma de nuevo la ley ni usa tasas actuales',

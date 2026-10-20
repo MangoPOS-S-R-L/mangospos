@@ -1264,6 +1264,33 @@ class PrintingRepository {
     }
   }
 
+  /// Jobs que el worker de la cola dio por VENCIDOS (no se imprimieron) en
+  /// la última [window] y que nadie reintentó ni descartó todavía: siguen
+  /// 'failed' con el motivo que empieza por [errorPrefix]
+  /// (`kPrintJobExpiredReason`). Alimenta el aviso del encabezado: sin él,
+  /// una comanda vencida solo se veía entrando a Salud de impresión.
+  Future<List<Map<String, dynamic>>> getRecentExpiredPrintJobs(
+    String businessId, {
+    required String errorPrefix,
+    Duration window = const Duration(hours: 3),
+    int limit = 30,
+  }) async {
+    final since = DateTime.now().toUtc().subtract(window).toIso8601String();
+    final data = await _client
+        .from('print_jobs')
+        .select(
+          'id, area_code, kind, status, error, created_at, idempotency_key, '
+          'printer_id, printers!print_jobs_printer_id_fkey(name)',
+        )
+        .eq('business_id', businessId)
+        .eq('status', 'failed')
+        .like('error', '$errorPrefix%')
+        .gte('created_at', since)
+        .order('created_at', ascending: false)
+        .limit(limit);
+    return List<Map<String, dynamic>>.from(data as List);
+  }
+
   /// Printing v2 — Slice C.3: lista los jobs ya IMPRESOS recientemente.
   /// Útil para el flujo "el cajero dice 'no salió el ticket' y quiere
   /// reimprimir desde historial".

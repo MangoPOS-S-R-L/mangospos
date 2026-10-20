@@ -37,6 +37,20 @@ class SplitBillState extends Equatable {
   /// decide (ver SplitBillViewModel.resolveEditConflict).
   final EditConflictNotice? editConflict;
 
+  /// B7: productos que no se pueden mover (su subcuenta tiene un pago
+  /// completado, un comprobante activo, productos cobrados o está cerrada).
+  /// Se muestran fijos en vez de bloquear el modal.
+  final Set<String> lockedItemIds;
+
+  /// B7: subcuentas visibles protegidas por pago/comprobante: no reciben ni
+  /// sueltan productos, ni se eliminan o unen.
+  final Set<String> protectedCheckIds;
+
+  /// B1: al Aplicar se separaron unidades en el servidor (la cuenta ya no
+  /// tiene los IDs de antes). Si la división no llega a aplicarse, la
+  /// pantalla de la mesa debe recargarse al cerrar el modal.
+  final bool serverUnitsPrepared;
+
   const SplitBillState({
     this.loading = false,
     this.initializationFailed = false,
@@ -51,6 +65,9 @@ class SplitBillState extends Equatable {
     this.pendingDeletedCheckIds = const {},
     this.reservedPositions = const {},
     this.editConflict,
+    this.lockedItemIds = const {},
+    this.protectedCheckIds = const {},
+    this.serverUnitsPrepared = false,
   });
 
   SplitBillState copyWith({
@@ -68,6 +85,9 @@ class SplitBillState extends Equatable {
     Set<int>? reservedPositions,
     EditConflictNotice? editConflict,
     bool clearEditConflict = false,
+    Set<String>? lockedItemIds,
+    Set<String>? protectedCheckIds,
+    bool? serverUnitsPrepared,
   }) {
     return SplitBillState(
       loading: loading ?? this.loading,
@@ -86,6 +106,9 @@ class SplitBillState extends Equatable {
       editConflict: clearEditConflict
           ? null
           : (editConflict ?? this.editConflict),
+      lockedItemIds: lockedItemIds ?? this.lockedItemIds,
+      protectedCheckIds: protectedCheckIds ?? this.protectedCheckIds,
+      serverUnitsPrepared: serverUnitsPrepared ?? this.serverUnitsPrepared,
     );
   }
 
@@ -154,5 +177,8 @@ class SplitBillState extends Equatable {
     pendingDeletedCheckIds,
     reservedPositions,
     editConflict,
+    lockedItemIds,
+    protectedCheckIds,
+    serverUnitsPrepared,
   ];
 }

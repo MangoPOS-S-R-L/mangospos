@@ -109,4 +109,35 @@ void main() {
     expect(await dao.statusCounts('biz-1'), (pending: 0, dead: 1));
     expect(await dao.statusCounts('biz-2'), (pending: 0, dead: 0));
   });
+
+  // Revisión 20-oct (lentitud): la cola se lee entera muchas veces.
+  test('una fila sin cambios no se vuelve a descifrar; una fila cambiada sí, '
+      'y cada lectura entrega mapas nuevos', () async {
+    await dao.upsertAction('biz-cache', {
+      'id': 'op1',
+      'type': 'add_item',
+      'order_id': 'o1',
+      'notes': 'sin sal',
+      'actions': [
+        {'kind': 'details', 'item_id': 'i1'},
+      ],
+      'queued_at': '2026-10-20T00:00:00.000Z',
+    });
+
+    final first = await dao.readQueue('biz-cache');
+    final afterFirst = dao.decryptCount;
+    (first.single['actions'] as List).clear(); // quien lee puede mutar
+    final second = await dao.readQueue('biz-cache');
+    expect(dao.decryptCount, afterFirst, reason: 'misma fila: sin descifrar');
+    expect(second.single['actions'], hasLength(1), reason: 'nada compartido');
+
+    await dao.upsertAction('biz-cache', {
+      ...second.single,
+      'notes': 'bien cocido',
+    });
+    final third = await dao.readQueue('biz-cache');
+    expect(dao.decryptCount, afterFirst + 1, reason: 'cambió: se descifra');
+    expect(third.single['notes'], 'bien cocido');
+  });
 }
+

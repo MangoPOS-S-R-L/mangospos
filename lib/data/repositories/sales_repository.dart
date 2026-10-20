@@ -3328,6 +3328,40 @@ class SalesRepository {
     }
   }
 
+  /// Subcuentas de la orden que el servidor no deja tocar al dividir (las
+  /// mismas que fn_bill_split_check_protected, 20261015_0003): con productos
+  /// cobrados, con comprobante activo o con un pago completado. Las cerradas
+  /// ya vienen en el bundle. SOLO LECTURA: el modal «Dividir» no escribe
+  /// nada al abrirse (B1); con esto muestra esas líneas fijas (B7).
+  Future<Set<String>> getBillSplitProtectedCheckIds(String orderId) async {
+    final rows = await Future.wait([
+      _client
+          .from('order_items')
+          .select('check_id')
+          .eq('order_id', orderId)
+          .eq('status', 'paid')
+          .not('check_id', 'is', null),
+      _client
+          .from('fiscal_documents')
+          .select('check_id')
+          .eq('order_id', orderId)
+          .eq('status', 'active')
+          .not('check_id', 'is', null),
+      _client
+          .from('payments')
+          .select('check_id')
+          .eq('order_id', orderId)
+          .eq('status', 'completed')
+          .not('check_id', 'is', null),
+    ]);
+    return {
+      for (final list in rows)
+        for (final row in list)
+          if (row['check_id']?.toString() case final id? when id.isNotEmpty)
+            id,
+    };
+  }
+
   /// Mover item a otro check
   Future<OrderEditResult> moveItemToCheck({
     required String itemId,

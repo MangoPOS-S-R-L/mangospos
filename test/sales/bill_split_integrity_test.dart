@@ -30,11 +30,33 @@ class _Repository extends f.FixtureSales {
   Object? reject;
   Completer<void>? gate;
   Object? preparationFailure;
+  Object? loadFailure;
+  Set<String>? protectedChecks;
   @override
   Future<int> explodeItemsToUnits({required String orderId}) async {
     if (preparationFailure case final failure?) throw failure;
     return super.explodeItemsToUnits(orderId: orderId);
   }
+
+  @override
+  Future<
+    ({
+      Order? order,
+      List<OrderItem> items,
+      List<OrderCheck> checks,
+      String? customerId,
+      String? customerName,
+      String? note,
+    })
+  >
+  getOrderBundle(String id, {String? businessId}) async {
+    if (loadFailure case final failure?) throw failure;
+    return super.getOrderBundle(id, businessId: businessId);
+  }
+
+  @override
+  Future<Set<String>> getBillSplitProtectedCheckIds(String orderId) async =>
+      protectedChecks ?? await super.getBillSplitProtectedCheckIds(orderId);
 
   @override
   Future<OrderEditResult> applyBillSplit(BillSplitEdit intent) async {
@@ -116,16 +138,71 @@ Map<String, dynamic> source({
   };
 }
 
+/// Una línea de [qty] unidades del mismo producto (fila 'a').
+Map<String, dynamic> grouped(int qty, {String? check, double discount = 0}) {
+  final data = source();
+  final first = (data['items'] as List).first as Map<String, dynamic>;
+  final row = Map<String, dynamic>.from(first)
+    ..addAll({
+      'product_name': 'JUGOS NATURALES',
+      'qty': qty,
+      'unit_price': 250,
+      'subtotal': 250 * qty,
+      'total': 250 * qty - discount,
+      'discounts': discount,
+      'check_id': check ?? first['check_id'],
+    });
+  data['items'] = [row];
+  return data;
+}
+
+/// Como lo deja fn_explode_items_to_units: la fila original con 1 y las
+/// nuevas con su misma hora, producto y cuenta.
+Map<String, dynamic> exploded(
+  Map<String, dynamic> data, {
+  List<String> ids = const ['a', 'jugo-2', 'jugo-3'],
+  Map<String, dynamic> change = const {},
+}) {
+  final row = Map<String, dynamic>.from((data['items'] as List).first);
+  return {
+    ...data,
+    'items': [
+      for (final id in ids)
+        {
+          ...row,
+          'id': id,
+          'qty': 1,
+          'subtotal': 250,
+          'total': 250,
+          'discounts': 0,
+          'version': id == 'a' ? 2 : 1,
+          ...change,
+        },
+    ],
+  };
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   late SupabaseClient client;
-  setUp(
-    () => client = SupabaseClient(
+  // Todo lo que llega a Supabase fuera de los métodos simulados.
+  final requests = <http.BaseRequest>[];
+  setUp(() {
+    requests.clear();
+    client = SupabaseClient(
       'http://localhost:54321',
       'test',
-      httpClient: MockClient((_) async => http.Response('[]', 200)),
-    ),
-  );
+      httpClient: MockClient((r) async {
+        requests.add(r);
+        return http.Response(
+          '[]',
+          200,
+          headers: {'content-type': 'application/json'},
+          request: r,
+        );
+      }),
+    );
+  });
   tearDown(() => client.dispose());
   Future<(ProviderContainer, SplitBillViewModel)> prepare(
     _Repository repo,
@@ -146,62 +223,244 @@ void main() {
   test(
     'tres jugos enviados juntos se reparten uno por uno entre cuentas',
     () async {
-      final grouped = source();
-      final row = Map<String, dynamic>.from((grouped['items'] as List).first)
-        ..addAll({
-          'product_name': 'JUGOS NATURALES',
-          'qty': 3,
-          'unit_price': 250,
-          'subtotal': 750,
-          'total': 750,
-          'status': 'pending',
-        });
-      grouped['items'] = [row];
-      final prepared = {
-        ...grouped,
-        'items': [
-          for (final id in ['a', 'jugo-2', 'jugo-3'])
-            {...row, 'id': id, 'qty': 1, 'subtotal': 250, 'total': 250},
-        ],
-      };
+      final data = grouped(3);
       final repo = _Repository(
         client,
-        current: grouped,
-        afterExplode: prepared,
+        current: data,
+        afterExplode: exploded(data),
       );
       final (c, vm) = await prepare(repo);
       final initial = c.read(splitBillViewModelProvider);
+      // B1: abrir no separa nada en el servidor; las unidades son visuales.
+      expect(repo.explodeCalls, 0);
       expect(initial.unassignedItems, hasLength(3));
       expect(
         initial.allItems.every((i) => i.quantity == 1 && i.status == 'pending'),
         true,
       );
-      vm.toggleItemSelection('a');
+      vm.toggleItemSelection('a#u1');
       await vm.assignSelectedItemsToCheck('temp_c2');
-      vm.toggleItemSelection('jugo-2');
+      vm.toggleItemSelection('a#u2');
       await vm.assignSelectedItemsToCheck('temp_c3');
       var state = c.read(splitBillViewModelProvider);
       expect(state.itemsForCheck('temp_c2').single.quantity, 1);
       expect(state.itemsForCheck('temp_c3').single.quantity, 1);
-      expect(state.unassignedItems.single.id, 'jugo-3');
+      expect(state.unassignedItems.single.id, 'a#u3');
       expect(state.checks.map((c) => c.total), [250, 250]);
-      await vm.unassignItem('a');
+      await vm.unassignItem('a#u1');
       state = c.read(splitBillViewModelProvider);
-      expect(state.itemsForCheck('temp_c3').single.id, 'jugo-2');
+      expect(state.itemsForCheck('temp_c3').single.id, 'a#u2');
       expect(state.unassignedItems, hasLength(2));
-      vm.toggleItemSelection('a');
+      vm.toggleItemSelection('a#u1');
+      await vm.assignSelectedItemsToCheck('temp_c2');
+      expect(repo.explodeCalls, 0);
+      expect(repo.commits, isEmpty);
+      await vm.applySplit();
+      // Recién al Aplicar se separa la línea y cada unidad va a SU fila.
+      expect(repo.explodeCalls, 1);
+      final assignments = repo.commits.single.assignments;
+      expect(
+        {for (final a in assignments) a['item_id']: a['target_position']},
+        {'a': 2, 'jugo-2': 3},
+      );
+      // Base de cada fila: la versión que dejó la separación.
+      expect(
+        {for (final a in assignments) a['item_id']: a['base_version']},
+        {'a': 2, 'jugo-2': 1},
+      );
+      expect(c.read(splitBillViewModelProvider).splitApplied, true);
+    },
+  );
+
+  test('abrir y cerrar sin aplicar no escribe nada en el servidor', () async {
+    final repo = _Repository(client, current: grouped(3));
+    final c = ProviderContainer(
+      overrides: [
+        sessionProvider.overrideWith(_Session.new),
+        salesRepositoryProvider.overrideWithValue(repo),
+      ],
+    );
+    final sub = c.listen(splitBillViewModelProvider, (_, _) {});
+    final vm = c.read(splitBillViewModelProvider.notifier);
+    await vm.initialize(f.sale(repo.current));
+    expect(c.read(splitBillViewModelProvider).allItems, hasLength(3));
+    vm.toggleItemSelection('a#u1');
+    await vm.assignSelectedItemsToCheck('temp_c2');
+    await vm.createNewCheck();
+    await vm.setNcfTypeForCheck('temp_c2', 'B01');
+    // Cerrar el modal (el provider es autoDispose).
+    sub.close();
+    c.dispose();
+    expect(repo.explodeCalls, 0);
+    expect(repo.commits, isEmpty);
+    // Solo lecturas (subcuentas protegidas); ninguna RPC ni escritura.
+    expect(requests.map((r) => r.url.pathSegments.last).toSet(), {
+      'order_items',
+      'fiscal_documents',
+      'payments',
+    });
+    expect(requests.every((r) => r.method == 'GET'), true);
+    expect(requests.any((r) => r.url.path.contains('/rpc/')), false);
+  });
+
+  test('mover una línea de 3 completa no separa la cuenta', () async {
+    final repo = _Repository(
+      client,
+      current: grouped(3),
+      afterExplode: exploded(grouped(3)),
+    );
+    final (c, vm) = await prepare(repo);
+    for (final id in ['a#u1', 'a#u2', 'a#u3']) {
+      vm.toggleItemSelection(id);
+    }
+    await vm.assignSelectedItemsToCheck('temp_c2');
+    expect(c.read(splitBillViewModelProvider).checks.first.total, 750);
+    await vm.applySplit();
+    expect(repo.explodeCalls, 0);
+    final a = repo.commits.single.assignments.single;
+    expect(a['item_id'], 'a');
+    expect(a['target_position'], 2);
+    expect(a['base_version'], 1);
+  });
+
+  test(
+    'si el servidor no separa la línea, no se mueve entera en silencio',
+    () async {
+      // Sin afterExplode: el servidor deja la línea de 3 como estaba.
+      final repo = _Repository(client, current: grouped(3));
+      final (c, vm) = await prepare(repo);
+      vm.toggleItemSelection('a#u1');
       await vm.assignSelectedItemsToCheck('temp_c2');
       await vm.applySplit();
-      expect(repo.commits.single.assignments.map((a) => a['item_id']).toSet(), {
-        'a',
-        'jugo-2',
-      });
-      expect(
-        repo.commits.single.assignments
-            .map((a) => a['target_position'])
-            .toSet(),
-        {2, 3},
+      expect(repo.explodeCalls, 1);
+      expect(repo.commits, isEmpty);
+      final state = c.read(splitBillViewModelProvider);
+      expect(state.splitApplied, false);
+      expect(state.error, contains('JUGOS NATURALES'));
+      expect(state.serverUnitsPrepared, true);
+    },
+  );
+
+  test(
+    'otro equipo cambió la línea: conflicto antes de mover unidades',
+    () async {
+      final data = grouped(3);
+      final repo = _Repository(
+        client,
+        current: data,
+        afterExplode: exploded(data, change: {'notes': 'sin hielo'}),
       );
+      final (c, vm) = await prepare(repo);
+      vm.toggleItemSelection('a#u3');
+      await vm.assignSelectedItemsToCheck('temp_c3');
+      await vm.applySplit();
+      expect(repo.commits, isEmpty);
+      final notice = c.read(splitBillViewModelProvider).editConflict;
+      expect(notice, isNotNull);
+      expect(vm.canApplyConflictingEdit, true);
+      // Las notas también son parte de la llave: con «aplicar lo mío» las
+      // filas nuevas ya no son reconocibles y hay que recargar.
+      await vm.resolveEditConflict(applyMine: true, noticeId: notice!.id);
+      expect(repo.commits, isEmpty);
+      expect(c.read(splitBillViewModelProvider).editConflict, isNotNull);
+      expect(vm.canApplyConflictingEdit, false);
+    },
+  );
+
+  test(
+    'aplicar sobre lo vigente mueve las tres filas que dejó otro equipo',
+    () async {
+      final data = grouped(3);
+      final repo = _Repository(client, current: data)
+        ..reject = const OrderEditConflict(
+          OrderEditResult(status: 'conflict', reason: 'stale_version'),
+        );
+      final (c, vm) = await prepare(repo);
+      // Un equipo con la versión anterior separó la línea al abrir «Dividir».
+      repo.current = exploded(data);
+      for (final id in ['a#u1', 'a#u2', 'a#u3']) {
+        vm.toggleItemSelection(id);
+      }
+      await vm.assignSelectedItemsToCheck('temp_c2');
+      await vm.applySplit();
+      expect(repo.commits.single.assignments.single['item_id'], 'a');
+      final notice = c.read(splitBillViewModelProvider).editConflict!;
+      await vm.resolveEditConflict(applyMine: true, noticeId: notice.id);
+      expect(repo.explodeCalls, 0);
+      final forced = repo.commits.last;
+      expect(forced.force, true);
+      expect(
+        {
+          for (final a in forced.assignments)
+            a['item_id']: a['target_position'],
+        },
+        {'a': 2, 'jugo-2': 2, 'jugo-3': 2},
+      );
+      expect(c.read(splitBillViewModelProvider).splitApplied, true);
+    },
+  );
+
+  test(
+    'B7: una subcuenta con pago muestra su línea fija y no bloquea el modal',
+    () async {
+      final data = grouped(3, check: 'temp_c2');
+      final first = (data['items'] as List).first as Map<String, dynamic>;
+      (data['items'] as List).add({
+        ...first,
+        'id': 'b',
+        'qty': 1,
+        'subtotal': 100,
+        'total': 100,
+        'unit_price': 100,
+        'product_name': 'Refresco',
+        'check_id': ((source()['items'] as List).first as Map)['check_id'],
+      });
+      final repo = _Repository(client, current: data)
+        ..protectedChecks = {'temp_c2'};
+      final (c, vm) = await prepare(repo);
+      var state = c.read(splitBillViewModelProvider);
+      expect(state.initializationFailed, false);
+      expect(state.error, isNull);
+      // La línea de 3 queda entera y fija en su subcuenta.
+      expect(state.itemsForCheck('temp_c2').single.id, 'a');
+      expect(state.itemsForCheck('temp_c2').single.quantity, 3);
+      expect(state.lockedItemIds, {'a'});
+      expect(state.protectedCheckIds, {'temp_c2'});
+      vm.toggleItemSelection('a');
+      expect(c.read(splitBillViewModelProvider).selectedItemIds, isEmpty);
+      await vm.unassignItem('a');
+      expect(
+        c.read(splitBillViewModelProvider).itemsForCheck('temp_c2').single.id,
+        'a',
+      );
+      // No recibe productos ni se elimina.
+      vm.toggleItemSelection('b');
+      await vm.assignSelectedItemsToCheck('temp_c2');
+      await vm.deleteCheck('temp_c2');
+      state = c.read(splitBillViewModelProvider);
+      expect(state.itemsForCheck('temp_c2').single.id, 'a');
+      expect(state.checks.map((ch) => ch.id), contains('temp_c2'));
+      // Lo demás se divide normal y la subcuenta protegida no viaja.
+      await vm.assignSelectedItemsToCheck('temp_c3');
+      await vm.applySplit();
+      final commit = repo.commits.single;
+      expect(commit.assignments.single['item_id'], 'b');
+      expect(commit.assignments.single['target_position'], 3);
+      expect(commit.checks.map((ch) => ch['position']), isNot(contains(2)));
+      expect(repo.explodeCalls, 0);
+    },
+  );
+
+  test(
+    'partes iguales con una línea de 4 no separa nada al abrir ni al enviar',
+    () async {
+      final repo = _Repository(client, current: grouped(4));
+      final (c, vm) = await prepare(repo);
+      expect(c.read(splitBillViewModelProvider).allItems, hasLength(4));
+      await vm.applyEqualSplit();
+      expect(repo.explodeCalls, 0);
+      expect(repo.commits.single.equalPeople, 2);
+      expect(repo.commits.single.assignments, isEmpty);
     },
   );
 
@@ -210,7 +469,7 @@ void main() {
     () async {
       final data = source();
       final repo = _Repository(client, current: data)
-        ..preparationFailure = TimeoutException('sin respuesta');
+        ..loadFailure = TimeoutException('sin respuesta');
       final (c, vm) = await prepare(repo);
       expect(c.read(splitBillViewModelProvider).initializationFailed, true);
       expect(c.read(splitBillViewModelProvider).canApplySplit, false);
@@ -219,29 +478,11 @@ void main() {
       await vm.applyEqualSplit();
       expect(repo.commits, isEmpty);
       expect(c.read(splitBillViewModelProvider).checks, isEmpty);
-      repo.preparationFailure = null;
+      expect(repo.explodeCalls, 0);
+      repo.loadFailure = null;
       await vm.initialize(f.sale(data));
       expect(c.read(splitBillViewModelProvider).initializationFailed, false);
       expect(c.read(splitBillViewModelProvider).canApplySplit, true);
-    },
-  );
-
-  test(
-    'si el servidor devuelve un grupo ordinario no se mueve entero',
-    () async {
-      final data = source();
-      final row = Map<String, dynamic>.from((data['items'] as List).first)
-        ..addAll({'qty': 3, 'subtotal': 300});
-      data['items'] = [row];
-      final repo = _Repository(client, current: data);
-      final (c, vm) = await prepare(repo);
-      final state = c.read(splitBillViewModelProvider);
-      expect(state.initializationFailed, true);
-      expect(state.error, contains('20261015_0004'));
-      vm.toggleItemSelection('a');
-      await vm.assignSelectedItemsToCheck('temp_c2');
-      await vm.applySplit();
-      expect(repo.commits, isEmpty);
     },
   );
 
@@ -261,6 +502,7 @@ void main() {
       final repo = _Repository(client, current: data);
       final (c, vm) = await prepare(repo);
       expect(c.read(splitBillViewModelProvider).initializationFailed, false);
+      expect(c.read(splitBillViewModelProvider).allItems.single.id, 'a');
       vm.toggleItemSelection('a');
       await vm.assignSelectedItemsToCheck('temp_c3');
       final target = c.read(splitBillViewModelProvider).checks.last;

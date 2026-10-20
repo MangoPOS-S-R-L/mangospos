@@ -93,7 +93,9 @@ class QuickSaleView extends ConsumerWidget {
                   ),
                   onPressed: !canPay
                       ? null
-                      : () => ref.read(paymentFlowProvider.notifier).run(() async {
+                      : () => ref.read(paymentFlowProvider.notifier).runFlow((
+                          flow,
+                        ) async {
                           final paidOrder = order.copyWith(
                             subtotal:
                                 pricingSummary?.subtotal ?? order.subtotal,
@@ -176,7 +178,12 @@ class QuickSaleView extends ConsumerWidget {
                           );
                           // El modal cierra antes de terminar el comprobante.
                           // Conservamos el bloqueo hasta que también termine
-                          // la impresión o la vista de factura en pantalla.
+                          // la impresión o la vista de factura en pantalla,
+                          // pero como máximo el tope posterior al pago: una
+                          // impresora o una red lenta dejaba «Pagar» apagado
+                          // en todas las cuentas sin límite. El trabajo sigue
+                          // corriendo aunque el bloqueo venza.
+                          flow.modalClosed();
                           await Future.wait<void>([
                             if (receiptWork != null) receiptWork!,
                             if (nextSaleWork != null) nextSaleWork!,

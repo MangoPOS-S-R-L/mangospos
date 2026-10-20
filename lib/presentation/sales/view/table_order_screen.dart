@@ -9,6 +9,7 @@ import 'package:go_router/go_router.dart';
 import 'package:intl/intl.dart';
 import 'package:mangopos/app/router/routes.dart';
 import 'package:mangopos/app/theme/breakpoints.dart';
+import 'package:mangopos/app/widgets/mouse_drag_scroll.dart';
 import 'package:mangopos/app/theme/sizes.dart';
 import 'package:mangopos/core/network/connectivity_service.dart';
 import 'package:mangopos/core/offline/hub/hub_client.dart';
@@ -2717,6 +2718,34 @@ class _DeliveryAddressBar extends StatelessWidget {
 String? _lastDiscountBiz;
 final Map<String, String> _stickyDiscountModeByBiz = {};
 
+// Último toque a «Dividir». Un segundo toque (con la app lenta) apilaba otra
+// división encima: dos fondos oscuros, la pantalla casi negra, y las dos
+// peleaban por la misma cuenta (20-oct). Con la división abierta su fondo ya
+// tapa el botón: basta con ignorar el toque repetido. Por tiempo, nunca queda
+// trabado aunque la ventana se cierre de una forma rara.
+DateTime? _splitBillTappedAt;
+
+// Último toque a un botón de la cuenta (opciones de la izquierda, Pagar,
+// Pre-Cuenta, Dividir…). Un segundo toque rápido —doble clic del mouse o la
+// app lenta— repetía la acción o abría dos ventanas (20-oct). Se ignora un
+// toque a menos de 700 ms del anterior. Los productos del menú no pasan por
+// aquí: tocar dos veces para sumar dos es intencional.
+DateTime? _lastAccountActionTapAt;
+
+VoidCallback? _singleTap(VoidCallback? action) {
+  if (action == null) return null;
+  return () {
+    final now = DateTime.now();
+    final last = _lastAccountActionTapAt;
+    if (last != null &&
+        now.difference(last) < const Duration(milliseconds: 700)) {
+      return;
+    }
+    _lastAccountActionTapAt = now;
+    action();
+  };
+}
+
 class _CartView extends ConsumerWidget {
   final OrderOrigin origin;
   final String tableCode;
@@ -3056,26 +3085,51 @@ class _CartView extends ConsumerWidget {
     String? customerId,
     String? customerName,
     bool creditMode = false,
-  }) => ref
-      .read(paymentFlowProvider.notifier)
-      .run(
-        () => _prepareAndShowPayment(
-          context,
-          ref,
-          order,
-          total,
-          checkId: checkId,
-          customerId: customerId,
-          customerName: customerName,
-          creditMode: creditMode,
-        ),
-      );
+  }) {
+    // Leído antes de cualquier espera: si la preparación vence, el aviso sale
+    // aunque esta pantalla ya no esté montada.
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    return ref
+        .read(paymentFlowProvider.notifier)
+        .runFlow(
+          (flow) => _prepareAndShowPayment(
+            context,
+            ref,
+            order,
+            total,
+            flow: flow,
+            checkId: checkId,
+            customerId: customerId,
+            customerName: customerName,
+            creditMode: creditMode,
+          ),
+          // Red lenta antes del modal: «Pagar» vuelve a encenderse en todas
+          // las cuentas y este cobro ya no abre su modal aunque la recarga
+          // termine después (ver PaymentFlowTicket.modalOpened).
+          preparationCap: PaymentFlowController.preparationCap,
+          onPreparationExpired: () {
+            if (messenger == null || !messenger.mounted) return;
+            messenger.showAppSnackBar(
+              const SnackBar(
+                content: Text(
+                  'La conexión está lenta y el cobro no se pudo preparar. '
+                  'No se cobró nada: vuelve a tocar Pagar.',
+                ),
+                backgroundColor: Colors.orange,
+              ),
+            );
+          },
+        );
+  }
 
   Future<void> _prepareAndShowPayment(
     BuildContext context,
     WidgetRef ref,
     Order order,
     double total, {
+    // Este cobro: tras cada espera con la red se comprueba que siga vigente,
+    // y solo abre su modal si [PaymentFlowTicket.modalOpened] lo permite.
+    required PaymentFlowTicket flow,
     String? checkId,
     String? customerId,
     String? customerName,
@@ -3091,9 +3145,9 @@ class _CartView extends ConsumerWidget {
     // cambie de sucursal mientras responde el servidor.
     final paymentBusinessId = ref.read(sessionProvider).activeBusinessId ?? '';
     final paymentIsRetail = ref.read(currentBusinessModelProvider).isRetail;
-    // Leído antes de cualquier espera: al cerrarse el modal la pantalla puede
-    // desmontarse (volver al salón) y el bloqueo de «Pagar» igual debe soltarse.
-    final paymentFlow = ref.read(paymentFlowProvider.notifier);
+    // `flow` no depende de la pantalla: al cerrarse el modal la pantalla
+    // puede desmontarse (volver al salón) y el bloqueo de «Pagar» igual debe
+    // soltarse.
     final pendingProducts = ref.read(_catalogProductTapsProvider);
     if (pendingProducts.isPending(
       businessId: paymentBusinessId,
@@ -3122,12 +3176,24 @@ class _CartView extends ConsumerWidget {
     if (checkId == null && order.id.startsWith('local-order-')) {
       final orderNotifier = ref.read(currentOrderProvider.notifier);
       // Segundo toque mientras sube: abriría un cobro offline en paralelo.
-      if (orderNotifier.isPromotingLocalOrder) return;
+      // Con el tope de preparación este toque ya puede llegar (el cobro
+      // anterior venció con la subida en curso): se avisa en vez de callar.
+      if (orderNotifier.isPromotingLocalOrder) {
+        ScaffoldMessenger.of(context).showAppSnackBar(
+          const SnackBar(
+            content: Text(
+              'La venta todavía se está subiendo. Espera unos segundos y '
+              'vuelve a tocar Pagar.',
+            ),
+          ),
+        );
+        return;
+      }
       if (ConnectivityService().isConnected) {
         final remoteId = await orderNotifier.promoteLocalOrderForPayment(
           order.id,
         );
-        if (!context.mounted) return;
+        if (!context.mounted || !flow.isActive) return;
         final promotedState = ref.read(currentOrderProvider);
         final promoted = promotedState.order;
         if (remoteId != null && promoted != null && promoted.id == remoteId) {
@@ -3174,7 +3240,7 @@ class _CartView extends ConsumerWidget {
           await ref
               .read(salesRepositoryProvider)
               .markOrderItemsAsReady(order.id);
-          if (!context.mounted) return;
+          if (!context.mounted || !flow.isActive) return;
           // Marcar ready puede descontar inventario aunque luego se cancele
           // el modal de pago. Actualizar el badge sin esperar a Realtime.
           unawaited(ref.read(menuBrowserVmProvider.notifier).refreshStock());
@@ -3207,7 +3273,9 @@ class _CartView extends ConsumerWidget {
     // eventos, u otra caja agregó ítems). No-op offline o en orden local; el
     // estado se re-lee abajo, así prePaymentItems queda fresco.
     await ref.read(currentOrderProvider.notifier).reloadOrderNow();
-    if (!context.mounted) return;
+    // Si la recarga tardó más que el tope, este cobro ya venció: otro toque
+    // de «Pagar» pudo empezar uno nuevo y este no muestra nada más.
+    if (!context.mounted || !flow.isActive) return;
 
     var currentOrderState = ref.read(currentOrderProvider);
 
@@ -3225,22 +3293,26 @@ class _CartView extends ConsumerWidget {
     // ya cobrada) sobre los ítems de DB5FE207 (710.72, sin cobrar).
     final freshOrder = currentOrderState.order;
     if (freshOrder != null && freshOrder.id != paymentOrderId) {
-      await showDialog<void>(
-        context: context,
-        builder: (dctx) => AlertDialog(
-          title: const Text('La mesa cambió'),
-          content: const Text(
-            'Esta mesa ya no tiene la misma cuenta que cuando abriste el '
-            'cobro: se cerró y se abrió una cuenta nueva.\n\n'
-            'No se cobró nada. Vuelve a entrar a la mesa para cobrar la '
-            'cuenta correcta.',
-          ),
-          actions: [
-            FilledButton(
-              onPressed: () => Navigator.pop(dctx),
-              child: const Text('Entendido'),
+      // Mientras el cajero lee el aviso no corre el tope de preparación (si
+      // venciera, saldría además el aviso de conexión lenta).
+      await flow.waitForCashier(
+        () => showDialog<void>(
+          context: context,
+          builder: (dctx) => AlertDialog(
+            title: const Text('La mesa cambió'),
+            content: const Text(
+              'Esta mesa ya no tiene la misma cuenta que cuando abriste el '
+              'cobro: se cerró y se abrió una cuenta nueva.\n\n'
+              'No se cobró nada. Vuelve a entrar a la mesa para cobrar la '
+              'cuenta correcta.',
             ),
-          ],
+            actions: [
+              FilledButton(
+                onPressed: () => Navigator.pop(dctx),
+                child: const Text('Entendido'),
+              ),
+            ],
+          ),
         ),
       );
       return;
@@ -3255,15 +3327,18 @@ class _CartView extends ConsumerWidget {
         currentOrderState.deliveryType == 'own') {
       final oldFee = currentOrderState.order?.deliveryFee ?? 0;
       final feeCurrency = currentBusinessCurrencyOrFallback(ref);
-      final chosenFee = await _promptDeliveryFee(
-        context,
-        presets: features.deliveryFeePresets,
-        min: features.deliveryFeeMin,
-        required: features.deliveryFeeRequired,
-        currentFee: oldFee,
-        formatAmount: feeCurrency.formatter.format,
+      // El tope de preparación no corre mientras el cajero elige el monto.
+      final chosenFee = await flow.waitForCashier(
+        () => _promptDeliveryFee(
+          context,
+          presets: features.deliveryFeePresets,
+          min: features.deliveryFeeMin,
+          required: features.deliveryFeeRequired,
+          currentFee: oldFee,
+          formatAmount: feeCurrency.formatter.format,
+        ),
       );
-      if (!context.mounted) return;
+      if (!context.mounted || !flow.isActive) return;
       if (chosenFee == null) {
         // Canceló. Si es obligatorio, no se puede cobrar sin fee.
         if (features.deliveryFeeRequired) {
@@ -3290,7 +3365,7 @@ class _CartView extends ConsumerWidget {
           );
           return;
         }
-        if (!context.mounted) return;
+        if (!context.mounted || !flow.isActive) return;
         // El fee es aditivo y exento: total nuevo = total − feeAnterior + feeNuevo.
         total = total - oldFee + chosenFee;
         currentOrderState = ref.read(currentOrderProvider);
@@ -3391,9 +3466,11 @@ class _CartView extends ConsumerWidget {
           ),
         );
 
-        await onAssignClient();
+        // El tope de preparación no corre mientras el cajero busca o crea
+        // el cliente.
+        await flow.waitForCashier(onAssignClient);
 
-        if (!context.mounted) return;
+        if (!context.mounted || !flow.isActive) return;
 
         // RE-LEER estado después de la asignación y re-resolver (el cliente
         // pudo asignarse a la sub-cuenta o a la orden).
@@ -3475,12 +3552,35 @@ class _CartView extends ConsumerWidget {
     // totales por los ítems— no pueden pertenecer a órdenes distintas.
     var prePaymentOrder = currentOrderState.order ?? order;
     if (checkId != null) {
-      try {
-        final check = currentOrderState.checks.firstWhere(
-          (c) => c.id == checkId,
+      OrderCheck? paidCheck;
+      for (final c in currentOrderState.checks) {
+        if (c.id == checkId) {
+          paidCheck = c;
+          break;
+        }
+      }
+      if (paidCheck != null) {
+        prePaymentOrder = paidCheck.toOrder(createdAt: order.createdAt);
+      } else if (paymentSnapshot != null) {
+        // Mesa sin subcuentas cargadas (abierta sin red o desde el Hub): los
+        // importes salen de los productos de la subcuenta, como los de
+        // `toOrder`. Antes caía a la orden entera y el papel de la subcuenta
+        // salía con el total de toda la mesa.
+        final scopeOrder = paymentSnapshot.order.copyWith(deliveryFee: 0);
+        final scope = summarizeOrderPricing(
+          scopeOrder,
+          paymentSnapshot.items,
+          forcedOrigin: currentOrderState.origin,
         );
-        prePaymentOrder = check.toOrder(createdAt: order.createdAt);
-      } catch (_) {
+        prePaymentOrder = scopeOrder.copyWith(
+          subtotal: scope.subtotal,
+          discounts: scope.discounts,
+          serviceFee: 0,
+          tax: scope.tax,
+          total:
+              scope.subtotal + scope.tax + scope.serviceFee - scope.discounts,
+        );
+      } else {
         prePaymentOrder = order;
       }
     }
@@ -3505,29 +3605,32 @@ class _CartView extends ConsumerWidget {
         if (!context.mounted) return;
         final cov = currentBusinessCurrencyOrFallback(ref).formatter;
         final missing = coverageTotal - total;
-        final proceed = await showDialog<bool>(
-          context: context,
-          builder: (dctx) => AlertDialog(
-            title: const Text('El total de la cuenta cambió'),
-            content: Text(
-              'El monto mostrado era ${cov.format(total)}. Al actualizar '
-              'la cuenta, el total es ${cov.format(coverageTotal)} '
-              '(${cov.format(missing)} más).\n\n'
-              'Revisa los productos antes de confirmar el cobro.',
+        // El tope de preparación no corre mientras el cajero lo revisa.
+        final proceed = await flow.waitForCashier(
+          () => showDialog<bool>(
+            context: context,
+            builder: (dctx) => AlertDialog(
+              title: const Text('El total de la cuenta cambió'),
+              content: Text(
+                'El monto mostrado era ${cov.format(total)}. Al actualizar '
+                'la cuenta, el total es ${cov.format(coverageTotal)} '
+                '(${cov.format(missing)} más).\n\n'
+                'Revisa los productos antes de confirmar el cobro.',
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(dctx, false),
+                  child: const Text('Revisar cuenta'),
+                ),
+                FilledButton(
+                  onPressed: () => Navigator.pop(dctx, true),
+                  child: Text('Cobrar ${cov.format(coverageTotal)}'),
+                ),
+              ],
             ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(dctx, false),
-                child: const Text('Revisar cuenta'),
-              ),
-              FilledButton(
-                onPressed: () => Navigator.pop(dctx, true),
-                child: Text('Cobrar ${cov.format(coverageTotal)}'),
-              ),
-            ],
           ),
         );
-        if (proceed != true) return;
+        if (proceed != true || !flow.isActive) return;
       }
     }
 
@@ -4062,6 +4165,9 @@ class _CartView extends ConsumerWidget {
       // antes (onPaymentSuccess), el context se desmonta y la factura no
       // llega a imprimirse.
       Future<void>? creditCompletion;
+      // Sin esperas entre esta comprobación y el modal: un cobro vencido
+      // (otro pudo empezar) nunca abre el suyo.
+      if (!flow.modalOpened()) return;
       await _showSmoothDialog(
         context: context,
         barrierDismissible: false,
@@ -4076,22 +4182,25 @@ class _CartView extends ConsumerWidget {
           onComprobante: (payment, fiscalDoc, modalCustomerName, salesNote) =>
               creditCompletion = () async {
                 await handleConfirmed([payment]);
-                // Comprobante resuelto (este modal cierra antes de imprimir):
-                // el cierre en el servidor ya no deja «Pagar» apagado en
-                // todas las cuentas más allá del tope.
-                paymentFlow.modalClosed();
                 onFinish();
                 await finishWork;
               }(),
           onPaymentSuccess: () {},
         ),
       );
+      // Este modal cierra antes de imprimir: la impresión (impresora lenta o
+      // apagada) y el cierre en el servidor ya no dejan «Pagar» apagado en
+      // todas las cuentas más allá del tope. Siguen corriendo aunque venza.
+      flow.modalClosed();
       await creditCompletion;
       return;
     }
 
     final completionGate = PaymentCompletionGate(onFinish);
 
+    // Sin esperas entre esta comprobación y el modal: un cobro vencido (otro
+    // pudo empezar) nunca abre el suyo.
+    if (!flow.modalOpened()) return;
     final result = await _showSmoothDialog(
       context: context,
       barrierDismissible: false,
@@ -4119,22 +4228,38 @@ class _CartView extends ConsumerWidget {
     // Modal cerrado: cerrar en el servidor, recargar y abrir la siguiente
     // venta ya no deja «Pagar» apagado en todas las cuentas más allá del tope
     // (con internet lento esto tardaba minutos).
-    paymentFlow.modalClosed();
+    flow.modalClosed();
     completionGate.close(hasPaymentResult: result is List<Payment>);
     await finishWork;
   }
 
-  void _openSplitBillModal(BuildContext context, WidgetRef ref, Order order) {
-    _showSmoothDialog(
+  Future<void> _openSplitBillModal(
+    BuildContext context,
+    WidgetRef ref,
+    Order order,
+  ) async {
+    final now = DateTime.now();
+    final last = _splitBillTappedAt;
+    if (last != null && now.difference(last) < const Duration(seconds: 2)) {
+      return;
+    }
+    _splitBillTappedAt = now;
+    final notifier = ref.read(currentOrderProvider.notifier);
+    await _showSmoothDialog(
       context: context,
       builder: (context) => SplitBillModal(
         order: order,
         onSplitApplied: () {
           // Refrescar la orden actual
-          ref.read(currentOrderProvider.notifier).refreshOrder();
+          notifier.refreshOrder();
         },
       ),
     );
+    // Abrir la división parte las líneas en unidades en el servidor (con ids
+    // nuevos) aunque no se aplique nada. La cuenta se relee del servidor: si
+    // no, un cambio después nombraba líneas que ya no existían y el servidor
+    // lo rechazaba («otro equipo quitó este producto», 20-oct MESA78).
+    unawaited(notifier.reloadOrderNow());
   }
 
   // PRD 4: abre el selector de mesas en flujo Manual.
@@ -4553,8 +4678,19 @@ class _CartView extends ConsumerWidget {
     }
 
     // 2. Summary
+    // Con una subcuenta elegida, el envío solo aparece en la que termina de
+    // pagar la orden: la misma regla con la que después se cobra (ver
+    // orderForPaymentScope). Antes el botón lo sumaba y el cobro no.
+    final scopeOrder = orderState.order == null
+        ? null
+        : orderForPaymentScope(
+            order: orderState.order!,
+            items: allItems,
+            checks: allChecks,
+            checkId: selectedCheckId,
+          );
     final pricingSummary = summarizeOrderPricing(
-      orderState.order,
+      scopeOrder,
       displayedItems,
       forcedOrigin: orderState.origin,
     );
@@ -5355,7 +5491,11 @@ class _CartView extends ConsumerWidget {
             decoration: const BoxDecoration(
               border: Border(bottom: BorderSide(color: _salesDivider)),
             ),
-            child: SingleChildScrollView(
+            // Con mouse también: arrastrar o la rueda (equipos sin pantalla
+            // táctil no llegaban a la última subcuenta).
+            child: MouseDragScroll(
+              builder: (_, controller) => SingleChildScrollView(
+              controller: controller,
               scrollDirection: Axis.horizontal,
               padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
               child: Row(
@@ -5395,6 +5535,7 @@ class _CartView extends ConsumerWidget {
                       }),
                 ],
               ),
+            ),
             ),
           ),
 
@@ -8024,7 +8165,9 @@ class _RetailCartTabs extends ConsumerWidget {
       child: Row(
         children: [
           Expanded(
-            child: SingleChildScrollView(
+            child: MouseDragScroll(
+              builder: (_, controller) => SingleChildScrollView(
+              controller: controller,
               scrollDirection: Axis.horizontal,
               child: Row(
                 children: [
@@ -8040,6 +8183,7 @@ class _RetailCartTabs extends ConsumerWidget {
                     ),
                 ],
               ),
+            ),
             ),
           ),
           const SizedBox(width: 4),
@@ -8350,7 +8494,7 @@ class _RailButton extends StatelessWidget {
         : _salesSurface;
 
     final button = InkWell(
-      onTap: onTap,
+      onTap: _singleTap(onTap),
       borderRadius: BorderRadius.circular(14),
       child: Container(
         width: compact ? 52 : 72,
@@ -9052,7 +9196,7 @@ class _ActionButton extends StatelessWidget {
       // PRD 6 § 4.5 — primary touch target.
       constraints: const BoxConstraints(minHeight: TouchTargets.primary),
       child: ElevatedButton(
-        onPressed: onPressed,
+        onPressed: _singleTap(onPressed),
         onLongPress: onLongPress,
         style:
             ElevatedButton.styleFrom(
@@ -9116,7 +9260,7 @@ class _SecondaryActionButton extends StatelessWidget {
       // mantener altura visual consistente al alinearse en una Row).
       constraints: const BoxConstraints(minHeight: TouchTargets.primary),
       child: OutlinedButton(
-        onPressed: onPressed,
+        onPressed: _singleTap(onPressed),
         onLongPress: onLongPress,
         style: OutlinedButton.styleFrom(
           backgroundColor: onPressed == null

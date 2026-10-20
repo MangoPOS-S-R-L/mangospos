@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:mangopos/app/widgets/mouse_drag_scroll.dart';
 import 'package:mangopos/presentation/customers/viewmodel/customers_viewmodel.dart';
 import 'package:mangopos/presentation/settings/more%20settings/printing/printers/viewmodel/printers_viewmodel.dart';
 import 'package:mangopos/presentation/sales/widgets/pin_verification_modal.dart';
@@ -210,6 +211,26 @@ class _SplitBillModalState extends ConsumerState<SplitBillModal>
     });
   }
 
+  // B1: abrir y cerrar sin aplicar no toca la cuenta. Solo si al Aplicar se
+  // separaron unidades en el servidor y la división no quedó aplicada
+  // (conflicto, rechazo), la mesa se recarga al cerrar: sus IDs cambiaron.
+  bool _refreshOnClose = false;
+
+  @override
+  void dispose() {
+    if (_refreshOnClose) {
+      final refresh = widget.onSplitApplied;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        try {
+          refresh();
+        } catch (e) {
+          debugPrint('[SplitBillModal] recargar la mesa al cerrar falló: $e');
+        }
+      });
+    }
+    super.dispose();
+  }
+
   // T04: aviso de conflicto abierto (uno a la vez).
   bool _editConflictDialogOpen = false;
 
@@ -267,6 +288,13 @@ class _SplitBillModalState extends ConsumerState<SplitBillModal>
           _showEditConflicts();
         }
       },
+    );
+
+    ref.listen<bool>(
+      splitBillViewModelProvider.select(
+        (s) => s.serverUnitsPrepared && !s.splitApplied,
+      ),
+      (_, next) => _refreshOnClose = next,
     );
 
     // Listener para cierre exitoso
@@ -622,7 +650,10 @@ class _SplitBillModalState extends ConsumerState<SplitBillModal>
         // 2. Account Tabs / Filters
         Container(
           padding: const EdgeInsets.all(16),
-          child: SingleChildScrollView(
+          // Con mouse también (equipos sin pantalla táctil).
+          child: MouseDragScroll(
+            builder: (_, controller) => SingleChildScrollView(
+            controller: controller,
             scrollDirection: Axis.horizontal,
             child: Row(
               children: [
@@ -648,6 +679,7 @@ class _SplitBillModalState extends ConsumerState<SplitBillModal>
                 ),
               ],
             ),
+          ),
           ),
         ),
 
@@ -696,12 +728,19 @@ class _SplitBillModalState extends ConsumerState<SplitBillModal>
                   itemBuilder: (context, index) {
                     final item = unassignedItems[index];
                     final isSelected = state.selectedItemIds.contains(item.id);
+                    // B7: con pago o comprobante; se ve pero no se mueve.
+                    final locked = state.lockedItemIds.contains(item.id);
                     return InkWell(
                       onTap: () => viewModel.toggleItemSelection(item.id),
                       child: Container(
                         color: isSelected
                             ? _primary.withOpacity(0.05)
                             : Colors.white,
+                        foregroundDecoration: locked
+                            ? BoxDecoration(
+                                color: Colors.white.withValues(alpha: 0.45),
+                              )
+                            : null,
                         padding: const EdgeInsets.symmetric(
                           horizontal: 16,
                           vertical: 12,
@@ -751,6 +790,28 @@ class _SplitBillModalState extends ConsumerState<SplitBillModal>
                                       fontSize: 15,
                                     ),
                                   ),
+                                  if (locked)
+                                    const Row(
+                                      children: [
+                                        Icon(
+                                          Icons.lock_outline,
+                                          size: 13,
+                                          color: _textSecondary,
+                                        ),
+                                        SizedBox(width: 4),
+                                        Flexible(
+                                          child: Text(
+                                            'Con pago o comprobante',
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(
+                                              color: _textSecondary,
+                                              fontSize: 11,
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
                                 ],
                               ),
                             ),
@@ -800,7 +861,9 @@ class _SplitBillModalState extends ConsumerState<SplitBillModal>
                     return SizedBox(
                       height: 40,
                       child: ElevatedButton(
-                        onPressed: state.hasSelectedItems
+                        // B7: una subcuenta con pago o comprobante no recibe.
+                        onPressed: state.hasSelectedItems &&
+                                !state.protectedCheckIds.contains(check.id)
                             ? () =>
                                   viewModel.assignSelectedItemsToCheck(check.id)
                             : null,
@@ -1132,6 +1195,7 @@ class _SplitBillModalState extends ConsumerState<SplitBillModal>
                             items: items,
                             selectedItemIds:
                                 state.selectedItemIds, // Pass selection
+                            lockedItemIds: state.lockedItemIds,
                             onToggleSelection: viewModel
                                 .toggleItemSelection, // Pass toggle callback
                             onAssignCustomer: () async {
@@ -1728,6 +1792,9 @@ class _CheckCard extends StatelessWidget {
   final OrderCheck check;
   final List<OrderItem> items;
   final Set<String> selectedItemIds;
+
+  /// B7: productos con pago o comprobante: se ven, no se mueven.
+  final Set<String> lockedItemIds;
   final Function(String) onToggleSelection;
   final VoidCallback onAssignCustomer;
   final VoidCallback? onClearCustomer;
@@ -1742,6 +1809,7 @@ class _CheckCard extends StatelessWidget {
     required this.check,
     required this.items,
     required this.selectedItemIds,
+    this.lockedItemIds = const {},
     required this.onToggleSelection,
     required this.onAssignCustomer,
     required this.onClearCustomer,
@@ -2074,15 +2142,26 @@ class _CheckCard extends StatelessWidget {
                             'RD\$${_linePrice(item).toStringAsFixed(2)}',
                           ),
                         ),
-                        // 'Más' action (Remove)
-                        InkWell(
-                          onTap: () => onRemoveItem(item.id),
-                          child: const Icon(
-                            Icons.close,
-                            color: Colors.red,
-                            size: 18,
+                        // 'Más' action (Remove). B7: fijo si tiene pago o
+                        // comprobante.
+                        if (lockedItemIds.contains(item.id))
+                          const Tooltip(
+                            message: 'Con pago o comprobante',
+                            child: Icon(
+                              Icons.lock_outline,
+                              color: Color(0xFF9CA3AF),
+                              size: 18,
+                            ),
+                          )
+                        else
+                          InkWell(
+                            onTap: () => onRemoveItem(item.id),
+                            child: const Icon(
+                              Icons.close,
+                              color: Colors.red,
+                              size: 18,
+                            ),
                           ),
-                        ),
                       ],
                     ),
                   ),

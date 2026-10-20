@@ -412,6 +412,51 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
+  // NCF del motor viejo (v6): guardó como total lo COBRADO (4,350 por una
+  // venta de 4,250). Antes salía «Factura inconsistente» y el cliente se
+  // quedaba sin su copia. Es un documento emitido: se reimprime tal cual.
+  testWidgets('reimprime tal cual un NCF viejo con lo cobrado como total', (
+    tester,
+  ) async {
+    _activeDocument = {..._document(), 'discount': 0, 'total': 4350.0};
+    _activePayments = [_payment('cash', 'Efectivo', 4350)];
+    final printer = await _reprint(tester);
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(printer.tickets, hasLength(1));
+    final ticket = printer.tickets.single;
+    expect(
+      RegExp(r'\bTOTAL:\s+RD\$([\d,.]+)').firstMatch(ticket)?.group(1),
+      '4,350.00',
+    );
+    // Partes guardadas, sin recomputar desde el total ni inventar líneas.
+    expect(ticket, contains('3,320.31'));
+    expect(ticket, contains('597.66'));
+    expect(ticket, contains('332.03'));
+    expect(ticket, isNot(contains('DESCUENTO')));
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  // Abono previo: el NCF quedó por menos que la venta y sus líneas no tienen
+  // descuento. La diferencia NO se imprime como «Descuento».
+  testWidgets('un NCF por menos que la venta no imprime un descuento falso', (
+    tester,
+  ) async {
+    _activeDocument = {..._document(), 'discount': 0, 'total': 3000.0};
+    _activePayments = [_payment('card', 'Tarjeta', 3000)];
+    final printer = await _reprint(tester);
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(printer.tickets, hasLength(1));
+    final ticket = printer.tickets.single;
+    expect(
+      RegExp(r'\bTOTAL:\s+RD\$([\d,.]+)').firstMatch(ticket)?.group(1),
+      '3,000.00',
+    );
+    expect(ticket, isNot(contains('DESCUENTO')));
+    expect(ticket, isNot(contains('1,250.00')));
+    expect(ticket, contains('3,320.31'));
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets('bloquea un fiscal histórico prorrateado sin enviar papel', (
     tester,
   ) async {

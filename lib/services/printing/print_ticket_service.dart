@@ -1,4 +1,5 @@
 import 'package:decimal/decimal.dart';
+import 'package:flutter/foundation.dart' show debugPrint;
 
 import '../../data/models/bank_account.dart';
 import '../../data/models/business_profile.dart';
@@ -82,6 +83,9 @@ class PrintTicketService {
     required double serviceFee,
     required List<({String label, double amount})> taxBreakdown,
     required String discountDisplayMode,
+    // false = imprimir los importes nativos aunque las tasas sean uniformes
+    // (reimpresión de un documento cuyas partes no cuadran con su total).
+    bool allowRecompute = true,
   }) {
     final isPostDiscountMode = discountDisplayMode == 'post_discount';
     final lineRates = <double?>[];
@@ -94,7 +98,8 @@ class PrintTicketService {
         : 0.0;
     final actualRate = subtotal > 0.005 ? (tax + serviceFee) / subtotal : 0.0;
     final ratesAreUniform = (actualRate - declaredRate).abs() < 0.001;
-    final canRecompute = allRatesKnown && declaredRate > 0 && ratesAreUniform;
+    final canRecompute =
+        allowRecompute && allRatesKnown && declaredRate > 0 && ratesAreUniform;
     return _RecomputeContext(
       isPostDiscountMode: isPostDiscountMode,
       lineRates: lineRates,
@@ -118,8 +123,27 @@ class PrintTicketService {
 
     // Una reimpresión usa los importes del documento emitido incluso si la
     // diferencia con el catálogo actual es menor a un peso.
+    //
+    // Y NUNCA se bloquea porque sus partes no cuadren: el papel es copia de
+    // un comprobante ya emitido (y declarado). Los NCF del motor viejo (v6)
+    // guardaron como total lo COBRADO (venta 6,800 + pago 6,900 → total
+    // 6,900 con partes que suman 6,800); negarse a reimprimirlos dejaba al
+    // cliente sin su copia legal. Se imprime tal cual se guardó, sin inventar
+    // líneas que cuadren la diferencia, y solo se registra en el log.
     if (preferStoredOrderTotals && hasStoredTotals) {
-      _validateStoredReceiptTotals(order);
+      _requireFiniteStoredTotals(order);
+      final gapCents = _storedReceiptPartsGapCents(order);
+      final partsMismatch = gapCents.abs() > 1;
+      if (partsMismatch) {
+        debugPrint(
+          '[print_ticket] reimpresión con partes que no cuadran '
+          'order_id=${order.id} '
+          'partes=${_storedReceiptPartsSum(order).toStringAsFixed(2)} '
+          'total=${order.total.toStringAsFixed(2)} '
+          'diferencia=${(gapCents / 100).toStringAsFixed(2)}: '
+          'se imprime el documento tal cual se emitió',
+        );
+      }
       return _PrintableReceiptTotals(
         subtotal: order.subtotal,
         discounts: order.discounts,
@@ -127,6 +151,7 @@ class PrintTicketService {
         tax: order.tax,
         total: order.total,
         deliveryFee: order.deliveryFee,
+        storedPartsMismatch: partsMismatch,
       );
     }
 
@@ -145,6 +170,9 @@ class PrintTicketService {
       );
     }
 
+    // Factura NUEVA (cobro, copia post-pago, cola offline): aquí sí se exige
+    // que las partes cuadren, porque todavía se puede corregir la venta antes
+    // de entregar un papel con un total equivocado.
     _validateStoredReceiptTotals(order);
     return _PrintableReceiptTotals(
       subtotal: order.subtotal,
@@ -156,9 +184,9 @@ class PrintTicketService {
     );
   }
 
-  /// Un comprobante guardado conserva sus importes, pero debe cuadrar consigo
-  /// mismo antes de imprimirse. Los pagos no corrigen el valor del documento.
-  static void _validateStoredReceiptTotals(Order order) {
+  /// Un importe no finito no se puede imprimir (saldría «NaN» en un papel
+  /// fiscal): esto sí detiene también la reimpresión.
+  static void _requireFiniteStoredTotals(Order order) {
     final amounts = [
       order.subtotal,
       order.tax,
@@ -173,20 +201,34 @@ class PrintTicketService {
         'Recarga el comprobante original antes de reimprimir.',
       );
     }
-    final expected =
-        order.subtotal +
-        order.tax +
-        order.serviceFee +
-        order.deliveryFee -
-        order.discounts;
-    // Comparar en centavos evita falsos rechazos por punto flotante. Se admite
-    // un centavo de diferencia por el redondeo de las partes del documento.
-    final expectedCents = (expected * 100).round();
-    final storedCents = (order.total * 100).round();
-    if ((expectedCents - storedCents).abs() > 1) {
+  }
+
+  /// Subtotal + impuestos + servicio + delivery − descuento del documento.
+  static double _storedReceiptPartsSum(Order order) =>
+      order.subtotal +
+      order.tax +
+      order.serviceFee +
+      order.deliveryFee -
+      order.discounts;
+
+  /// Diferencia en centavos entre la suma de las partes y el total guardado.
+  /// Comparar en centavos evita falsos rechazos por punto flotante.
+  static int _storedReceiptPartsGapCents(Order order) =>
+      (_storedReceiptPartsSum(order) * 100).round() -
+      (order.total * 100).round();
+
+  /// Una factura NUEVA armada con los importes guardados debe cuadrar consigo
+  /// misma antes de imprimirse. Los pagos no corrigen el valor del documento.
+  /// La reimpresión de un documento ya emitido NO pasa por aquí (ver
+  /// [_resolvePrintableTotals]).
+  static void _validateStoredReceiptTotals(Order order) {
+    _requireFiniteStoredTotals(order);
+    // Se admite un centavo de diferencia por el redondeo de las partes.
+    if (_storedReceiptPartsGapCents(order).abs() > 1) {
       throw StateError(
         'Factura inconsistente: el subtotal, impuestos, servicio, delivery '
-        'y descuento suman ${expected.toStringAsFixed(2)}, pero el total '
+        'y descuento suman '
+        '${_storedReceiptPartsSum(order).toStringAsFixed(2)}, pero el total '
         'guardado es ${order.total.toStringAsFixed(2)}. '
         'Recarga el comprobante original antes de reimprimir.',
       );
@@ -1668,6 +1710,10 @@ class PrintTicketService {
       serviceFee: effectiveTotals.serviceFee,
       taxBreakdown: taxBreakdown,
       discountDisplayMode: discountDisplayMode,
+      // Recomputar desde el TOTAL un documento que no cuadra inventaría un
+      // subtotal y unos impuestos que el comprobante no tiene: se imprimen
+      // sus importes guardados tal cual.
+      allowRecompute: !effectiveTotals.storedPartsMismatch,
     );
 
     for (int i = 0; i < consolidatedItems.length; i++) {
@@ -3196,6 +3242,12 @@ class _PrintableReceiptTotals {
   /// Fee de delivery propio: cargo EXENTO ya incluido en [total].
   final double deliveryFee;
 
+  /// Reimpresión de un documento cuyas partes no suman su total (NCF del
+  /// motor viejo, que guardó lo cobrado como total). Se imprime con sus
+  /// importes guardados, sin recomputar subtotal/impuestos desde el TOTAL:
+  /// esa recomputación inventaría cifras que el documento no tiene.
+  final bool storedPartsMismatch;
+
   const _PrintableReceiptTotals({
     required this.subtotal,
     required this.discounts,
@@ -3203,6 +3255,7 @@ class _PrintableReceiptTotals {
     required this.tax,
     required this.total,
     this.deliveryFee = 0,
+    this.storedPartsMismatch = false,
   });
 }
 

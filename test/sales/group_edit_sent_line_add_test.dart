@@ -83,6 +83,9 @@ class _Server extends SalesRepository {
   final String liveStatus;
   final groups = <List<Map<String, dynamic>>>[];
 
+  /// Lo que lanza el servidor al aplicar el grupo (null = aplica).
+  Object? failWith;
+
   @override
   Future<Map<String, String>> fetchItemStatuses(
     String orderId,
@@ -96,8 +99,13 @@ class _Server extends SalesRepository {
     required List<Map<String, dynamic>> actions,
     bool force = false,
   }) async {
+    final error = failWith;
+    if (error != null) throw error;
     groups.add(actions);
-    return const OrderEditResult(status: 'applied');
+    return OrderEditResult(
+      status: 'applied',
+      versions: {for (final a in actions) a['item_id'].toString(): 7},
+    );
   }
 
   @override
@@ -270,6 +278,7 @@ void main() {
     final rows = polloRows(c);
     expect(rows.single.quantity, 2);
     expect(rows.single.status, 'draft');
+    expect(rows.single.version, 7, reason: 'la versión que dio el servidor');
 
     await until(() => server.groups.isNotEmpty);
     expect(
@@ -277,6 +286,43 @@ void main() {
         (a) => '${a['kind']}:${(a['args'] as Map)['qty']}',
       ),
       ['details:2.0'],
+    );
+  });
+
+  // 20-oct, MESA78: con red el cambio iba a la cola y un rechazo quedaba en
+  // silencio, con la pantalla mostrándolo hecho y la cuenta trabada.
+  test('con red, un cambio que el servidor rechaza se avisa al momento: no '
+      'se encola ni cambia la pantalla', () async {
+    final server = _Server(client, liveStatus: 'draft')
+      ..failWith = const PostgrestException(
+        message: 'PERMISSION_DENIED: ventas.orden.eliminar_item',
+        code: '42501',
+      );
+    const biz = 'direct-rejected';
+    final (c, vm) = await table(biz, server);
+
+    final ok = await vm.saveItemGroup([_pollo()], _pollo().copyWith(quantity: 2));
+
+    expect(ok, isFalse);
+    expect(c.read(currentOrderProvider).error, isNotNull);
+    expect(polloRows(c).single.quantity, 1, reason: 'la pantalla no cambia');
+    expect(await offline.unsettledActions(biz), isEmpty);
+  });
+
+  test('con red que se cae en el camino: el cambio queda en la cola, como '
+      'sin internet', () async {
+    final server = _Server(client, liveStatus: 'draft')
+      ..failWith = TimeoutException('sin respuesta');
+    const biz = 'direct-network-drop';
+    final (c, vm) = await table(biz, server);
+
+    final ok = await vm.saveItemGroup([_pollo()], _pollo().copyWith(quantity: 2));
+
+    expect(ok, isTrue);
+    expect(polloRows(c).single.quantity, 2);
+    expect(
+      (await offline.unsettledActions(biz)).map((a) => a['type']),
+      ['edit_item_group'],
     );
   });
 }

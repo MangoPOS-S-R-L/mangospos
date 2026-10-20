@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:mangopos/app/widgets/mouse_drag_scroll.dart';
 
 import '../../../core/theme/app_colors.dart';
 import '../viewmodel/menu_browser_viewmodel.dart';
@@ -55,15 +56,19 @@ class PresentationTabs extends ConsumerWidget {
 
     return SizedBox(
       height: 40,
-      child: ListView(
-        scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.symmetric(vertical: 2),
-        children: [
-          chip('Todas', selected == null,
-              () => notifier.setSelectedPresentation(null)),
-          for (final t in tabs)
-            chip(t, selected == t, () => notifier.setSelectedPresentation(t)),
-        ],
+      // Con mouse también (equipos sin pantalla táctil).
+      child: MouseDragScroll(
+        builder: (_, controller) => ListView(
+          controller: controller,
+          scrollDirection: Axis.horizontal,
+          padding: const EdgeInsets.symmetric(vertical: 2),
+          children: [
+            chip('Todas', selected == null,
+                () => notifier.setSelectedPresentation(null)),
+            for (final t in tabs)
+              chip(t, selected == t, () => notifier.setSelectedPresentation(t)),
+          ],
+        ),
       ),
     );
   }
