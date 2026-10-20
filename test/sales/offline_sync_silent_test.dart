@@ -6,6 +6,7 @@
 
 import 'dart:async';
 
+import 'package:drift/drift.dart' show Value;
 import 'package:drift/native.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -290,6 +291,34 @@ void main() {
 
   String inOneHour() =>
       DateTime.now().add(const Duration(hours: 1)).toIso8601String();
+
+  test('un fallo al leer la cola para iniciar el monitor no deja el sync '
+      'bloqueado: al recuperarse la lectura sube la misma operación', () async {
+    const biz = 'monitor-read-failure-retry';
+    final c = container(biz, _sale('local-order-monitor-active'));
+    final vm = c.read(currentOrderProvider.notifier);
+    await enqueueSale(biz, 'local-order-monitor-retry');
+    final queued = await (db.select(db.queueActions)
+          ..where((row) => row.businessId.equals(biz)))
+        .getSingle();
+    // Falla la lectura REAL del DAO, antes de entrar al replay. Después se
+    // restaura exactamente la operación persistida, como una lectura local
+    // que se recupera; no se reemplaza el motor por un mock.
+    await (db.update(db.queueActions)..where((row) => row.id.equals(queued.id)))
+        .write(const QueueActionsCompanion(payloadJson: Value('{')));
+    await vm.syncPendingOfflineActions().catchError((Object _) {});
+    expect(repository.added, isEmpty);
+
+    await (db.update(db.queueActions)..where((row) => row.id.equals(queued.id)))
+        .write(QueueActionsCompanion(payloadJson: Value(queued.payloadJson)));
+    await vm.syncPendingOfflineActions(force: true)
+        .timeout(const Duration(seconds: 2));
+
+    expect(repository.added, ['remote-quick-monitor-retry']);
+    expect(await offline.unsettledActions(biz), isEmpty);
+    expect(c.read(currentOrderProvider).syncInFlight, isFalse);
+    expect(c.read(offlineQueueStatusProvider).lastResult?.completed, 1);
+  });
 
   test('pasada automática sin nada completado: sin aviso ni recarga; '
       '"Sincronizar ahora" sí sube y muestra su resultado', () async {

@@ -7844,6 +7844,11 @@ class SalesViewModel extends Notifier<CurrentOrderState> {
         );
       }
       final result = await send(OrderEdit(orderId: orderId, base: effective));
+      // Una carga en vuelo pudo leer la cuenta ANTES de este cambio: al
+      // aterrizar lo deshacía en pantalla (para llevar → la Ley de un plato,
+      // RD$45 en la precuenta). Sale sin escribir, como con un alta (ver
+      // _loadGeneration); la recarga que sigue trae lo confirmado.
+      ++_loadGeneration;
       _rememberOwnEdit(key, effective, result);
       _adoptEditVersion(
         itemId: itemId,
@@ -8052,12 +8057,20 @@ class SalesViewModel extends Notifier<CurrentOrderState> {
         mutation = _captureOrderMutation(orderId);
       }
     }
-    final lines = renamed.isEmpty
-        ? rows
-        : [
-            for (final r in rows)
-              renamed[r.id] == null ? r : r.copyWith(id: renamed[r.id]),
-          ];
+    final lines = await _withServerKitchenStatus(
+      orderId,
+      renamed.isEmpty
+          ? rows
+          : [
+              for (final r in rows)
+                renamed[r.id] == null ? r : r.copyWith(id: renamed[r.id]),
+            ],
+      edited,
+    );
+    if (lines.any((r) => r.status == 'paid' || r.status == 'void')) {
+      _applyOrderMutation(mutation, (s) => s, error: _groupEditStaleMessage);
+      return false;
+    }
     for (final id in {...rows.map((r) => r.id), ...renamed.values}) {
       if (_localKitchenPrints.isNotEmpty &&
           await _inLocalKitchenPrint(id, capturedBusinessId:mutation.businessId)) {
@@ -8167,6 +8180,55 @@ class SalesViewModel extends Notifier<CurrentOrderState> {
     }
     return true;
   }
+  /// La pantalla puede mostrar «por enviar» una línea que ya salió a cocina
+  /// (otro equipo envió la ronda hace un momento, o la copia en pantalla era
+  /// vieja: mesas con cambios sin subir en 2.0.27). Sumarle unidades en sitio
+  /// las cobraba sin comanda y «Enviar» respondía «ya estaba en cocina». Al
+  /// SUMAR, con red, se confirma con el servidor: sobre una línea enviada lo
+  /// sumado va en una línea nueva, que sí sale a cocina. Sin respuesta en
+  /// 3 s se sigue con lo que se ve, como antes.
+  Future<List<OrderItem>> _withServerKitchenStatus(
+    String orderId,
+    List<OrderItem> lines,
+    OrderItem edited,
+  ) async {
+    final current = lines.fold<double>(0, (s, i) => s + i.quantity);
+    final shownDraft = [
+      for (final line in lines)
+        if (!line.id.startsWith('tmp_') &&
+            (line.status == 'draft' || line.status == 'open'))
+          line.id,
+    ];
+    if (edited.quantity <= current + 0.0001 ||
+        shownDraft.isEmpty ||
+        orderId.startsWith('local-order-') ||
+        _isHubMode ||
+        !_connectivity.isConnected) {
+      return lines;
+    }
+    final Map<String, String> live;
+    try {
+      live = await ref
+          .read(salesRepositoryProvider)
+          .fetchItemStatuses(orderId, shownDraft)
+          .timeout(const Duration(seconds: 3));
+    } catch (e) {
+      debugPrint('[SalesVM] estado de cocina sin confirmar: $e');
+      return lines;
+    }
+    return [
+      for (final line in lines)
+        switch (live[line.id]) {
+          final String status
+              when status.isNotEmpty &&
+                  status != 'draft' &&
+                  status != 'open' =>
+            line.copyWith(status: status),
+          _ => line,
+        },
+    ];
+  }
+
   /// Detalle de una línea ([row] es lo que veía el operador) por la entrada
   /// versionada. Si otro equipo la cambió, deja el aviso y devuelve false.
   /// [partOfGroup]: la línea es parte de un cambio de varias; aplicar solo
@@ -8532,11 +8594,13 @@ class SalesViewModel extends Notifier<CurrentOrderState> {
     }
 
     _syncInFlight = true;
-    await _refreshOfflineMonitor(
-      syncStatus: _syncingStatus,
-      syncInFlight: true,
-    );
     try {
+      // El monitor también lee disco: si falla antes del replay, el finally
+      // debe soltar el bloqueo para que otra pasada pueda reintentar.
+      await _refreshOfflineMonitor(
+        syncStatus: _syncingStatus,
+        syncInFlight: true,
+      );
       final result = await _offlinePos.syncPendingActions(
         businessId: businessId,
         salesRepository: ref.read(salesRepositoryProvider),

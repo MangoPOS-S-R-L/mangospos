@@ -215,6 +215,37 @@ void main() {
     expect(shown.order!.total, 100, reason: 'se cobra una sola vez');
   });
 
+  // 18-oct, Mesa Elido1 (2.0.27, 7 pendientes): la nota se puso con la línea
+  // en borrador; la línea salió a cocina y el cambio siguió sin subir. El
+  // respaldo la volvía a pintar «POR CONFIRMAR» y «Enviar» decía «ya estaba
+  // en cocina» en bucle.
+  test('cambio pendiente sobre una línea ya enviada: conserva la nota y NO '
+      'la devuelve a «por confirmar»', () async {
+    const biz = 'overlay-keeps-sent';
+    await enqueueNote(biz, _real);
+
+    final sent = _pollo(_real).copyWith(status: 'pending');
+    final shown = await service.overlayQueuedItemGroups(biz, _table([sent]));
+
+    expect(shown.items.map((i) => i.id), [_real]);
+    expect(shown.items.single.notes, 'sin sal');
+    expect(shown.items.single.status, 'pending');
+  });
+
+  test('cambio pendiente sobre una línea todavía en borrador: sigue en '
+      'borrador', () async {
+    const biz = 'overlay-keeps-draft';
+    await enqueueNote(biz, _real);
+
+    final shown = await service.overlayQueuedItemGroups(
+      biz,
+      _table([_pollo(_real)]),
+    );
+
+    expect(shown.items.single.status, 'draft');
+    expect(shown.items.single.notes, 'sin sal');
+  });
+
   test('cambio huérfano (alta ya subida, mapeo nunca guardado): se retira la '
       'copia temporal que dejó en el respaldo y no vuelve a superponerse', () async {
     const biz = 'overlay-orphan';

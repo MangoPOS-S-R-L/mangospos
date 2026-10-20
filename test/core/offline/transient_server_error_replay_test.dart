@@ -188,6 +188,29 @@ void main() {
       message: 'canceling statement due to statement timeout',
       code: '57014',
     ),
+    for (final (code, message) in const [
+      ('40001', 'could not serialize access due to concurrent update'),
+      ('40P01', 'deadlock detected'),
+      ('08000', 'connection exception'),
+      ('08001', 'SQL client unable to establish SQL connection'),
+      ('08003', 'connection does not exist'),
+      ('08004', 'SQL server rejected establishment of SQL connection'),
+      ('08006', 'connection failure'),
+      ('53300', 'too many connections'),
+    ])
+      '$code recuperable de PostgreSQL': PostgrestException(
+        message: message,
+        code: code,
+      ),
+    '40001 envuelto por un repositorio': Exception(
+      'No se pudo aplicar el cambio: PostgrestException(message: '
+      'could not serialize access due to concurrent update, '
+      'code: 40001, details: null, hint: null)',
+    ),
+    '40P01 envuelto por un repositorio': Exception(
+      'No se pudo aplicar el cambio: PostgrestException(message: '
+      'deadlock detected, code: 40P01, details: null, hint: null)',
+    ),
     '429 límite de peticiones': const PostgrestException(
       message: '{"message":"API rate limit exceeded"}',
       code: '429',
@@ -223,52 +246,58 @@ void main() {
     });
   }
 
-  test('statement_timeout de UNA cuenta no corta la pasada: las demás '
-      'cuentas suben igual', () async {
-    const biz = 'slow-one-order';
-    const otherOrder = '0f000000-0000-4000-8000-000000000002';
-    final slow = _SlowOrderServer(
-      client,
-      failOrder: _order,
-      error: const PostgrestException(
-        message: 'canceling statement due to statement timeout',
-        code: '57014',
-      ),
-    );
-    await enqueueGroup(biz);
-    await service.enqueueAction(
-      businessId: biz,
-      action: {
-        'id': '$biz-other',
-        'type': 'edit_item_group',
-        'order_id': otherOrder,
-        'actions': [
-          {
-            'kind': 'details',
-            'item_id': '0f000000-0000-4000-8000-0000000000b2',
-            'base_version': 1,
-            'args': {'qty': 1, 'notes': 'sin hielo'},
-          },
-        ],
-        'result_items': <Map<String, dynamic>>[],
-        'removed_ids': <String>[],
-      },
-    );
+  for (final (code, message) in const [
+    ('57014', 'canceling statement due to statement timeout'),
+    ('40001', 'could not serialize access due to concurrent update'),
+    ('40P01', 'deadlock detected'),
+  ]) {
+    test('$code de UNA cuenta no corta la pasada: las demás '
+        'cuentas suben igual', () async {
+      final biz = 'slow-one-order-$code';
+      const otherOrder = '0f000000-0000-4000-8000-000000000002';
+      final slow = _SlowOrderServer(
+        client,
+        failOrder: _order,
+        error: PostgrestException(
+          message: message,
+          code: code,
+        ),
+      );
+      await enqueueGroup(biz);
+      await service.enqueueAction(
+        businessId: biz,
+        action: {
+          'id': '$biz-other',
+          'type': 'edit_item_group',
+          'order_id': otherOrder,
+          'actions': [
+            {
+              'kind': 'details',
+              'item_id': '0f000000-0000-4000-8000-0000000000b2',
+              'base_version': 1,
+              'args': {'qty': 1, 'notes': 'sin hielo'},
+            },
+          ],
+          'result_items': <Map<String, dynamic>>[],
+          'removed_ids': <String>[],
+        },
+      );
 
-    await service.syncPendingActions(
-      businessId: biz,
-      salesRepository: slow,
-      printingService: PrintingService(client),
-      inventoryRepository: InventoryRepository(client),
-      cashierRepository: CashierRepository(client),
-      force: true,
-    );
+      await service.syncPendingActions(
+        businessId: biz,
+        salesRepository: slow,
+        printingService: PrintingService(client),
+        inventoryRepository: InventoryRepository(client),
+        cashierRepository: CashierRepository(client),
+        force: true,
+      );
 
-    expect(slow.applied, [otherOrder], reason: 'la otra cuenta subió');
-    final held = (await group(biz))!;
-    expect(held['status'], 'failed', reason: 'la lenta sigue viva');
-    expect(held['transient_attempts'], 1);
-  });
+      expect(slow.applied, [otherOrder], reason: 'la otra cuenta subió');
+      final held = (await group(biz))!;
+      expect(held['status'], 'failed', reason: 'la lenta sigue viva');
+      expect(held['transient_attempts'], 1);
+    });
+  }
 
   test('tras una racha de 503, un error lógico no la mata de una: los '
       'intentos pasajeros no cuentan para el tope', () async {

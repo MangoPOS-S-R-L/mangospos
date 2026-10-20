@@ -261,6 +261,15 @@ class OfflinePosService {
   /// el estado deseado, item ausente, ya se cumple); los updates sobre
   /// ese item se reportan como conflicto visible al cashier.
   static bool _isItemMissingError(Object e) {
+    // Un proxy sin el servidor (404 sin código de PostgREST, p. ej. durante
+    // un reinicio), la sesión vencida o una función/tabla que todavía no
+    // existe NO dicen que el ítem se borró. Antes el «Not Found» del
+    // encabezado HTTP daba el cambio por hecho sin aplicarlo.
+    if (isTransientReplayError(e) ||
+        _isMissingRpcError(e) ||
+        _schemaCachePattern.hasMatch(e.toString())) {
+      return false;
+    }
     final msg = e.toString().toLowerCase();
     return msg.contains('pgrst116') ||
         msg.contains('no rows') ||
@@ -302,8 +311,13 @@ class OfflinePosService {
   /// Códigos con que el servidor dice «ahora no pude» sin que la acción
   /// tenga la culpa: proxy sin backend (502/503/504), límite de peticiones
   /// (429), PostgREST sin conexión a la base o recargando su caché de
-  /// esquema (PGRST000–PGRST003) y statement_timeout (57014).
+  /// esquema (PGRST000–PGRST003), conexión/pool de PostgreSQL, transacción
+  /// que debe repetirse (40001/40P01) y statement_timeout (57014).
   static const Set<String> _transientServerCodes = {
+    // 404 a secas: PostgREST siempre manda su código (PGRST…/SQLSTATE); un
+    // 404 sin él lo respondió el proxy mientras el servidor no estaba
+    // (reinicio en el VPS). Antes mataba la acción en ~3 minutos.
+    '404',
     '429',
     '502',
     '503',
@@ -313,6 +327,14 @@ class OfflinePosService {
     'PGRST002',
     'PGRST003',
     '57014',
+    '08000',
+    '08001',
+    '08003',
+    '08004',
+    '08006',
+    '40001',
+    '40P01',
+    '53300',
   };
 
   /// Lo mismo en el texto del error, por si un repositorio lo envolvió (los
@@ -322,11 +344,22 @@ class OfflinePosService {
   static final RegExp _transientServerPattern = RegExp(
     r'bad gateway|service unavailable|gateway time-?out|too many requests|'
     r'rate limit exceeded|\bpgrst00[0-3]\b|\b57014\b|'
+    r'\b(?:0800[01346]|40001|40p01|53300)\b|'
     r'canceling statement due to statement timeout|'
     r'could not query the database for the schema cache|'
     r'could not connect with the database|'
     r'timed out acquiring connection from connection pool|'
-    r'\b(?:status ?code|code)[:=]? ?(?:429|502|503|504)\b',
+    // Proxy sin el servidor (Traefik / Kong) y sesión vencida: el token se
+    // renueva solo y la acción no tiene la culpa.
+    r'404 page not found|no route matched with those values|\bjwt expired\b|'
+    r'\b(?:status ?code|code)[:=]? ?(?:404|429|502|503|504)\b',
+    caseSensitive: false,
+  );
+
+  /// PGRST200–209: la caché de esquema no tiene la relación, función,
+  /// columna o tabla (falta una migración). No es un ítem borrado.
+  static final RegExp _schemaCachePattern = RegExp(
+    r'\bpgrst20\d\b',
     caseSensitive: false,
   );
 
@@ -358,10 +391,24 @@ class OfflinePosService {
         text.contains('canceling statement due to statement timeout');
   }
 
+  /// Serialización/deadlock de UNA transacción: reintentar su operación no
+  /// implica que otra cuenta vaya a fallar. También reconoce el código si
+  /// un repositorio envolvió la excepción.
+  static bool _isTransactionRetry(Object e) {
+    if (e is PostgrestException &&
+        const {'40001', '40P01'}.contains(e.code?.trim().toUpperCase())) {
+      return true;
+    }
+    return RegExp(r'\b(?:40001|40p01)\b', caseSensitive: false)
+        .hasMatch(e.toString());
+  }
+
   /// Cortar la pasada: el resto fallaría igual (sin red, servidor caído o
-  /// saturado). Un statement_timeout no cuenta (ver [_isStatementTimeout]).
+  /// saturado). Un fallo de UNA consulta/transacción deja avanzar las demás.
   static bool _stopsQueuePass(Object e) =>
-      isTransientReplayError(e) && !_isStatementTimeout(e);
+      isTransientReplayError(e) &&
+      !_isStatementTimeout(e) &&
+      !_isTransactionRetry(e);
 
   /// PGRST202: el servidor todavía no tiene la función del RPC (la app se
   /// publicó antes que su migración, p. ej. `fn_open_offline_sale` de
@@ -889,11 +936,28 @@ class OfflinePosService {
         // Líneas temporales que ya tienen su id real: la copia del cambio
         // reemplaza a la línea real (y a la temporal, si sigue), nunca se
         // suman las dos.
+        //
+        // El cambio solo trae cantidad, nota, descuento y para llevar: el
+        // estado de cocina lo manda la fila actual. La copia se capturó con
+        // la línea en borrador; si ya salió a cocina (o se anuló), pintarla
+        // en borrador la devolvía a «POR CONFIRMAR» mientras el cambio no
+        // subiera, y «Enviar» respondía «ya estaba en cocina» en bucle
+        // (18-oct, Mesa Elido1, 7 pendientes).
+        final current = {for (final r in rows) r.id: r};
+        String keepSentStatus(String id, String captured) {
+          final live = current[id]?.status;
+          if (live == null || live == 'draft' || live == 'open') {
+            return captured;
+          }
+          return live;
+        }
+
         final result = [
           for (final item in captured)
-            item.id == resolve(item.id)
-                ? item
-                : item.copyWith(id: resolve(item.id)),
+            item.copyWith(
+              id: resolve(item.id),
+              status: keepSentStatus(resolve(item.id)!, item.status),
+            ),
         ];
         final ids = {
           ...removed,
@@ -1875,6 +1939,18 @@ class OfflinePosService {
   @visibleForTesting
   static Duration localPrintClaimTtl = const Duration(minutes: 3);
 
+  /// Una comanda que no salió y lleva más que esto en la cola ya no se
+  /// imprime sola al subir: queda como incierta para decidir en el área (la
+  /// cola en la nube usa 10 min para lo mismo).
+  @visibleForTesting
+  static Duration staleKitchenRoundAge = const Duration(minutes: 30);
+
+  static bool _isStaleKitchenRound(Map<String, dynamic> round) {
+    final queuedAt = DateTime.tryParse(round['queued_at']?.toString() ?? '');
+    return queuedAt != null &&
+        DateTime.now().difference(queuedAt) > staleKitchenRoundAge;
+  }
+
   static const String kitchenAreaPrinting = 'printing';
   static const String kitchenAreaDelivered = 'delivered';
   static const String kitchenAreaQueued = 'queued';
@@ -2068,10 +2144,11 @@ class OfflinePosService {
     required bool printed,
   }) async {
     var resolvedAreas = <String>{};
-    final found = await _patchQueuedAction(businessId, roundId, (action) {
+    final found = await _patchQueuedActionIf(businessId, roundId, (action) {
       final uncertain = ((action['uncertain_areas'] as List?) ?? const [])
           .map((area) => area.toString())
           .toList(growable: false);
+      if (uncertain.isEmpty) return false;
       resolvedAreas = uncertain.toSet();
       action
         ..['uncertain_areas'] = <String>[]
@@ -2091,6 +2168,13 @@ class OfflinePosService {
         ..remove('failed_at')
         ..remove('next_retry_at')
         ..remove('local_print_claim');
+      if (_isHubQuarantine(action)) {
+        // La caja cliente ya entregó esta ronda al Hub. La decisión queda
+        // durable aquí, pero conserva su autoridad: solo el uplink del Hub
+        // puede aplicarla con los mapeos de esa caja, nunca el replay local.
+        action[_hubKitchenResolutionKey] = printed;
+      }
+      return true;
     });
     if (!found) return false;
     OfflineQueueTrace.instance.record(
@@ -2532,20 +2616,91 @@ class OfflinePosService {
   }) async {
     if (businessId.isEmpty) return 0;
     final split = await _splitClearable(businessId);
+    return _discardActions(
+      businessId,
+      split.discard,
+      discardedBy: discardedBy,
+    );
+  }
+
+  /// Cuenta trabada para siempre: una operación suya agotó sus reintentos
+  /// por un error que no se arregla solo. No lo son un cobro por decidir
+  /// («Resolver»), una edición que chocó con otro equipo («Reintentar») ni
+  /// una comanda incierta (sus botones). Ej.: una cuenta sin red de una
+  /// versión anterior que no sabe en qué mesa estaba.
+  static bool isStuckAccountAction(Map<String, dynamic> action) =>
+      action['status']?.toString() == _statusDead &&
+      action['payment_resolution'] == null &&
+      action['edit_conflict'] != true &&
+      action['kitchen_hold'] != true &&
+      action['quarantined_from'] == null &&
+      (action['order_id']?.toString() ?? '').isNotEmpty;
+
+  /// «Descartar cuenta» del visor (dueño, administrador o gerente): saca de
+  /// la cola todo lo pendiente de una cuenta trabada
+  /// ([isStuckAccountAction]), cobros incluidos, con el mismo respaldo
+  /// cifrado que «Limpiar cola». «Limpiar cola» conserva esos cobros y la
+  /// cuenta se quedaba en la cola para siempre. Lo de caja (aperturas,
+  /// cierres, movimientos) y lo que una pasada está procesando no sale.
+  /// Devuelve cuántas operaciones descartó (0 si la cuenta ya no está
+  /// trabada).
+  Future<int> discardStuckAccount({
+    required String businessId,
+    required String orderId,
+    String? discardedBy,
+  }) async {
+    if (businessId.isEmpty || orderId.isEmpty) return 0;
+    final queue = await _readQueue(businessId);
+    final orderMap = await _readOrderMap(businessId);
+    Set<String> idsOf(String raw) {
+      final mapped = orderMap[raw]?.toString();
+      return {raw, if (mapped != null && mapped.isNotEmpty) mapped};
+    }
+
+    final accountIds = idsOf(orderId);
+    final account = [
+      for (final action in queue)
+        if (!_isCompleted(action) &&
+            idsOf(
+              action['order_id']?.toString() ?? '',
+            ).any(accountIds.contains))
+          action,
+    ];
+    if (!account.any(isStuckAccountAction)) return 0;
+    const cashTypes = {
+      'cash_transaction',
+      'open_cash_session',
+      'close_cash_session',
+    };
+    return _discardActions(businessId, [
+      for (final action in account)
+        if (action['status'] != _statusProcessing &&
+            !cashTypes.contains(action['type']))
+          action,
+    ], discardedBy: discardedBy);
+  }
+
+  /// Respalda [discard] y lo saca de la cola. Si el respaldo falla no
+  /// descarta nada.
+  Future<int> _discardActions(
+    String businessId,
+    List<Map<String, dynamic>> discard, {
+    String? discardedBy,
+  }) async {
     final ids = {
-      for (final action in split.discard)
+      for (final action in discard)
         if ((action['id']?.toString() ?? '').isNotEmpty)
           action['id'].toString(),
     };
     if (ids.isEmpty) return 0;
     await _backupDiscardedActions(
       businessId,
-      split.discard,
+      discard,
       discardedBy: discardedBy,
     );
     // Comandas del Hub en cuarentena: el cajero las resolvió (quedan en el
     // respaldo). El op-log ya puede soltarlas y el respaldo del Hub también.
-    for (final action in split.discard) {
+    for (final action in discard) {
       final opId = action['id']?.toString();
       if (_isHubQuarantine(action) && opId != null && opId.isNotEmpty) {
         await _markOpCompleted(businessId: businessId, opId: opId);
@@ -3168,6 +3323,7 @@ class OfflinePosService {
     final blockedOrders = <String>{};
     final quarantined = await _hubQuarantinedOps(businessId);
     final forced = await _hubForcedEditOps(businessId);
+    final kitchenResolutions = await _hubKitchenResolutionOps(businessId);
     for (final op in ops) {
       final opId = op['op_id']?.toString() ?? op['id']?.toString();
       final fingerprint = op['fingerprint']?.toString();
@@ -3182,21 +3338,33 @@ class OfflinePosService {
       if ((opId != null && completedOps.contains(opId)) ||
           (_fingerprintWasCompleted(fingerprint, completedFingerprints))) {
         completed++;
+        // El servidor pudo aceptar la recuperación antes de un cierre de la
+        // app. Su marcador gana: cerrar la copia sin volver a sacar papel.
+        if (opId != null && quarantined.containsKey(opId)) {
+          await _resolveHubQuarantine(businessId, opId);
+          quarantined.remove(opId);
+        }
         continue;
       }
       // En cuarentena (ver _quarantineHubKitchenOp): ni se sube ni falla.
-      // Salvo un conflicto de edición que el cajero decidió aplicar encima.
+      // Salvo una decisión manual sobre la edición o la impresión incierta.
       final forcedEdit = opId != null && forced.contains(opId);
-      if (opId != null && quarantined.containsKey(opId) && !forcedEdit) {
+      final kitchenResolution = opId == null ? null : kitchenResolutions[opId];
+      if (opId != null &&
+          quarantined.containsKey(opId) &&
+          !forcedEdit &&
+          kitchenResolution == null) {
         continue;
       }
       final orderId = op['order_id']?.toString();
       if (orderId != null && blockedOrders.contains(orderId)) continue;
+      final replayOp = kitchenResolution ??
+          (forcedEdit ? {...op, 'force_apply': true} : op);
       processed++;
       try {
         final mapped = await _replayAction(
           businessId: businessId,
-          action: forcedEdit ? {...op, 'force_apply': true} : op,
+          action: replayOp,
           salesRepository: salesRepository,
           printingService: printingService,
           inventoryRepository: inventoryRepository,
@@ -3214,7 +3382,7 @@ class OfflinePosService {
             fingerprint: fingerprint,
           );
         }
-        if (forcedEdit) {
+        if (opId != null && (forcedEdit || kitchenResolution != null)) {
           await _resolveHubQuarantine(businessId, opId);
           quarantined.remove(opId);
         }
@@ -3269,7 +3437,13 @@ class OfflinePosService {
         if (hold.terminal && opId != null && opId.isNotEmpty) {
           // No se confirma nada y NO se da por subida: pasa a la cuarentena
           // durable, visible para recuperarla a mano.
-          await _quarantineHubKitchenOp(businessId, opId, op, hold.message);
+          await _quarantineHubKitchenOp(
+            businessId,
+            opId,
+            replayOp,
+            hold.message,
+            actionPatch: hold.actionPatch,
+          );
           quarantined[opId] = orderId;
           conflicts.add(
             OfflineSyncConflict(
@@ -3298,7 +3472,7 @@ class OfflinePosService {
         if (opId != null && opId.isNotEmpty) {
           await _markOpCompleted(businessId: businessId, opId: opId);
         }
-        if (forcedEdit) {
+        if (opId != null && (forcedEdit || kitchenResolution != null)) {
           await _resolveHubQuarantine(businessId, opId);
           quarantined.remove(opId);
         }
@@ -3814,6 +3988,8 @@ class OfflinePosService {
   static bool _isHubQuarantine(Map<String, dynamic> action) =>
       action['quarantined_from'] == _hubQuarantineSource;
 
+  static const _hubKitchenResolutionKey = 'hub_kitchen_resolution';
+
   /// Comanda del op-log del Hub que no se confirma sola (versión anterior,
   /// sin los ids de sus productos). Queda en la cola de este equipo como
   /// dead-letter con el MISMO id: se ve en el visor y en el aviso de
@@ -3830,10 +4006,11 @@ class OfflinePosService {
     Map<String, dynamic>? current,
     String? paymentResolution,
     Map<String, dynamic>? paymentDetail,
+    Map<String, Object?> actionPatch = const {},
   }) async {
     await _withQueueMutation(businessId, () async {
       final now = DateTime.now().toIso8601String();
-      final action = _normalizeAction({...op, 'id': opId})
+      final action = _normalizeAction({...op, ...actionPatch, 'id': opId})
         ..['status'] = _statusDead
         ..['dead_at'] = now
         ..['attempts'] = 0
@@ -3843,6 +4020,7 @@ class OfflinePosService {
         ..['quarantined_at'] = now;
       action.remove('next_retry_at');
       action.remove('force_apply');
+      action.remove(_hubKitchenResolutionKey);
       if (editConflict) {
         action['edit_conflict'] = true;
         action['conflict_current'] = current;
@@ -3877,7 +4055,23 @@ class OfflinePosService {
         ?action['id']?.toString(),
   };
 
-  /// La edición en cuarentena ya se aplicó en el servidor: sale de la cola
+  /// Copia aprobada por el cajero de una comanda incierta del Hub. El log
+  /// conserva la operación original; esta copia contiene solo las áreas que
+  /// aún faltaban y la decisión de confirmar o imprimir. Sigue en cuarentena
+  /// para impedir que otra ruta la reproduzca con autoridad local.
+  Future<Map<String, Map<String, dynamic>>> _hubKitchenResolutionOps(
+    String businessId,
+  ) async => {
+    for (final action in await unsettledActions(businessId))
+      if (_isHubQuarantine(action) &&
+          _isKitchenRoundAction(action) &&
+          action['status'] == _statusPending &&
+          action[_hubKitchenResolutionKey] is bool &&
+          action['id'] != null)
+        action['id'].toString(): action,
+  };
+
+  /// La intención en cuarentena ya se aplicó en el servidor: sale de la cola
   /// local (su op ya está marcada como subida).
   Future<void> _resolveHubQuarantine(String businessId, String opId) async {
     await _withQueueMutation(businessId, () async {
@@ -3892,6 +4086,7 @@ class OfflinePosService {
             ..['status'] = _statusCompleted
             ..['completed_at'] = DateTime.now().toIso8601String()
             ..remove('force_apply')
+            ..remove(_hubKitchenResolutionKey)
             ..remove('edit_conflict'),
         );
       }
@@ -5085,6 +5280,15 @@ class OfflinePosService {
         final round = Map<String, dynamic>.from(action);
         if (round['local_print_claim'] is Map) _settleLocalKitchenAreas(round);
         final uncertainAreas = _stringSet(round['uncertain_areas']);
+        // Comanda vieja que nunca salió (sin impresora, o su cuenta trabada
+        // horas o días): no se imprime sola tan tarde. Queda como incierta
+        // para que alguien decida en el área. Si ya decidieron
+        // reimprimirla, se imprime.
+        final staleAreas = round['uncertain_resolved_at'] == null &&
+                _isStaleKitchenRound(round)
+            ? (_stringSet(round['missing_areas'])..removeAll(uncertainAreas))
+            : const <String>{};
+        uncertainAreas.addAll(staleAreas);
         // Primero los ids de la ronda: una comanda retenida no toca el
         // servidor (ni siquiera crea su orden).
         final idsByArea = await _kitchenRoundItemIdsByArea(
@@ -5225,7 +5429,12 @@ class OfflinePosService {
           }
           final areas = (uncertainAreas.toList()..sort()).join(', ');
           throw _KitchenRoundHold(
-            'No se pudo confirmar si salió la comanda de $areas. Revisa en el '
+            staleAreas.isNotEmpty
+                ? 'Esta comanda de $areas es de hace más de '
+                      '${staleKitchenRoundAge.inMinutes} min y no salió: no se '
+                      'imprime sola. Si ya la prepararon, márcala como '
+                      'impresa; si no, reimprímela.'
+                : 'No se pudo confirmar si salió la comanda de $areas. Revisa en el '
             'área: si salió, márcala como impresa; si no, reimprímela.',
             terminal: true,
             countsAttempt: false,
@@ -5534,6 +5743,15 @@ class OfflinePosService {
 
     final originalOrderId = action['order_id']?.toString();
     if (originalOrderId == null || originalOrderId.isEmpty) return null;
+
+    // Otra operación de la misma cuenta local que sí guardó su mesa. Al
+    // cobrar sin red se retira la copia de la mesa: una operación de una
+    // versión anterior (sin table_id) quedaba sin mesa para siempre.
+    for (final sibling in await _readQueue(businessId)) {
+      if (sibling['order_id']?.toString() != originalOrderId) continue;
+      final tableId = sibling['table_id']?.toString();
+      if (tableId != null && tableId.isNotEmpty) return tableId;
+    }
 
     final storage = await _storage;
     final prefix = 'offline_snapshot_${businessId}_';

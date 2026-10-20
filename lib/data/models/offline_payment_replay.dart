@@ -67,7 +67,9 @@ abstract final class OfflinePaymentResolution {
     return switch (reason) {
       'cash_session_closed' ||
       'cash_session_unknown' ||
-      'cash_session_missing' => const [postToOpenSession],
+      // Dejar constancia: ese dinero ya se contó en otra caja (o la venta se
+      // volvió a registrar). El servidor lo acepta para cualquier motivo.
+      'cash_session_missing' => const [postToOpenSession, acknowledge],
       'order_changed' => const [applyAsPartial],
       'paid_at_in_future' => const [applyAnyway],
       'order_already_paid' || 'order_voided' =>
@@ -94,7 +96,9 @@ abstract final class OfflinePaymentResolution {
   static String reasonMessage(String? reason) => switch (reason) {
     'cash_session_closed' =>
       'La caja de este cobro ya se cerró. No se movió solo a otra caja: '
-          'decide dónde registrarlo.',
+          'decide dónde registrarlo. Si ese dinero ya se contó en otra caja '
+          '(o la venta se volvió a registrar), deja constancia: la cuenta '
+          'queda abierta en el servidor para anularla.',
     'cash_session_unknown' =>
       'La caja de este cobro no existe en el servidor o es de otro negocio.',
     'cash_session_missing' =>

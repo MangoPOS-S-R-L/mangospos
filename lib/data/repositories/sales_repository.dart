@@ -3077,6 +3077,25 @@ class SalesRepository {
   /// «enviados» sin haber salido. Ronda nueva (el replay nunca fusiona) y
   /// reabre la cocina como [sendToKitchen]. No envuelve el error: el replay
   /// distingue PGRST202 (sin la migración) para volver a [sendToKitchen].
+  /// Estado en el servidor de las líneas [itemIds] de [orderId] (id →
+  /// status): si una línea que la pantalla muestra «por enviar» ya salió a
+  /// cocina (otro equipo envió la ronda, o la copia en pantalla era vieja).
+  Future<Map<String, String>> fetchItemStatuses(
+    String orderId,
+    List<String> itemIds,
+  ) async {
+    if (itemIds.isEmpty) return const {};
+    final rows = await _client
+        .from('order_items')
+        .select('id, status')
+        .eq('order_id', orderId)
+        .inFilter('id', itemIds);
+    return {
+      for (final row in rows)
+        row['id'].toString(): row['status']?.toString() ?? '',
+    };
+  }
+
   Future<void> confirmItemsToKitchen(
     String orderId,
     List<String> itemIds,

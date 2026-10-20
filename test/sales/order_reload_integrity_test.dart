@@ -9,6 +9,7 @@
 // y la cola no se lee (ni descifra) completa dos veces por recarga.
 
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:drift/drift.dart'
     show ApplyInterceptor, QueryExecutor, QueryInterceptor;
@@ -26,9 +27,12 @@ import 'package:mangopos/core/offline/hub/hub_mode_controller.dart';
 import 'package:mangopos/core/offline/offline_pos_service.dart';
 import 'package:mangopos/core/offline/storage/offline_queue_db.dart';
 import 'package:mangopos/data/models/fiscal_models.dart';
+import 'package:mangopos/data/models/order_edit.dart';
 import 'package:mangopos/data/models/order_item_tax_line.dart';
 import 'package:mangopos/data/models/sales_models.dart';
 import 'package:mangopos/data/repositories/sales_repository.dart';
+import 'package:mangopos/data/utils/order_pricing_utils.dart';
+import 'package:mangopos/presentation/sales/logic/precheck_snapshot.dart';
 import 'package:mangopos/presentation/sales/state/by_zone_state.dart';
 import 'package:mangopos/presentation/sales/state/sales_state.dart';
 import 'package:mangopos/presentation/sales/viewmodel/sales_by_zone_viewmodel.dart';
@@ -47,14 +51,24 @@ class _Session extends SessionController {
 }
 
 class _Sales extends SalesViewModel {
-  _Sales(this.initial);
+  _Sales(this.initial, {this.holdScheduledRefresh = false});
   final CurrentOrderState initial;
+  // Los tests de takeout entregan las lecturas una por una: la corrección
+  // debe proteger la respuesta en vuelo, sin depender del timer de 400 ms.
+  final bool holdScheduledRefresh;
 
   @override
   CurrentOrderState build() => initial;
 
   @override
   Future<bool> ensureCashSessionOpen() async => true;
+
+  @override
+  Future<void> refreshOrder({bool clearIfPaid = false}) async {
+    if (!holdScheduledRefresh) {
+      await super.refreshOrder(clearIfPaid: clearIfPaid);
+    }
+  }
 }
 
 class _CloudHub extends StateNotifier<TerminalMode>
@@ -125,6 +139,8 @@ class _Repository extends SalesRepository {
   _Bundle? bundle;
   final bundles = <String, _Bundle>{};
   Completer<_Bundle>? deferredBundle;
+  bool deferOnlyNextBundle = false;
+  final takeoutCalls = <({String itemId, bool takeout})>[];
 
   // Lecturas de respaldo.
   Order? fallbackOrder;
@@ -142,12 +158,26 @@ class _Repository extends SalesRepository {
   @override
   Future<_Bundle> getOrderBundle(String orderId, {String? businessId}) async {
     loaded.add(orderId);
-    if (deferredBundle != null) return deferredBundle!.future;
+    final deferred = deferredBundle;
+    if (deferred != null) {
+      if (deferOnlyNextBundle) deferredBundle = null;
+      return deferred.future;
+    }
     if (bundleError != null) throw bundleError!;
     final byId = bundles[orderId];
     if (byId != null) return byId;
     if (bundle != null) return bundle!;
     throw TimeoutException('bundle sin respuesta');
+  }
+
+  @override
+  Future<OrderEditResult> toggleItemTakeout({
+    required String itemId,
+    required bool isTakeout,
+    required OrderEdit edit,
+  }) async {
+    takeoutCalls.add((itemId: itemId, takeout: isTakeout));
+    return const OrderEditResult(status: 'applied', version: 2);
   }
 
   @override
@@ -281,8 +311,69 @@ _Bundle _bundle(Order order, List<OrderItem> items) => (
   note: null,
 );
 
+OrderItem _takeoutReceiptItem(
+  String id,
+  String orderId, {
+  required bool takeout,
+  int version = 1,
+}) => _item(id, orderId, price: 450).copyWith(
+  isTakeout: takeout,
+  version: version,
+  taxMode: 'exclusive',
+  taxRate: takeout ? 18 : 28,
+  originalTaxRate: 28,
+  tax: takeout ? 81 : 126,
+  total: takeout ? 531 : 576,
+  taxLines: [
+    OrderItemTaxLine.fromMap({
+      'id': 'itbis-$id',
+      'order_item_id': id,
+      'tax_id': 'itbis',
+      'tax_name': 'ITBIS',
+      'tax_rate': 18,
+      'amount': 81,
+      'created_at': '2026-10-19T17:20:00Z',
+    }),
+    if (!takeout)
+      OrderItemTaxLine.fromMap({
+        'id': 'ley-$id',
+        'order_item_id': id,
+        'tax_id': 'ley',
+        'tax_name': 'LEY',
+        'tax_rate': 10,
+        'amount': 45,
+        'created_at': '2026-10-19T17:20:00Z',
+      }),
+  ],
+);
+
 http.Response _emptyResponse(http.BaseRequest request) => http.Response(
-  request.method == 'GET' ? '[]' : 'null',
+  request.url.path.endsWith('/taxes') &&
+          (request.url.queryParameters['business_id'] ?? '').contains(
+            'takeout-stale-read',
+          )
+      ? jsonEncode([
+          {
+            'id': 'itbis',
+            'name': 'ITBIS',
+            'rate': 18,
+            'is_active': true,
+            'apply_on_zone': true,
+            'apply_on_takeout': true,
+          },
+          {
+            'id': 'ley',
+            'name': 'LEY',
+            'rate': 10,
+            'is_active': true,
+            'is_service_fee': true,
+            'apply_on_zone': true,
+            'apply_on_takeout': false,
+          },
+        ])
+      : request.method == 'GET'
+      ? '[]'
+      : 'null',
   200,
   headers: {'content-type': 'application/json'},
   request: request as http.Request,
@@ -347,12 +438,16 @@ void main() {
   ProviderContainer container(
     String biz,
     _Repository repository,
-    CurrentOrderState initial,
+    CurrentOrderState initial, {
+    bool holdScheduledRefresh = false,
+  }
   ) {
     final c = ProviderContainer(
       overrides: [
         sessionProvider.overrideWith(() => _Session(biz)),
-        currentOrderProvider.overrideWith(() => _Sales(initial)),
+        currentOrderProvider.overrideWith(
+          () => _Sales(initial, holdScheduledRefresh: holdScheduledRefresh),
+        ),
         currentBusinessModelProvider.overrideWithValue(
           BusinessModel.restaurant,
         ),
@@ -805,6 +900,103 @@ void main() {
           } else {
             expect(state.items.map((i) => i.id), ['item-server']);
           }
+        },
+      );
+    }
+  });
+
+  group('para llevar frente a una lectura anterior a su edición', () {
+    for (final takeout in [true, false]) {
+      test(
+        '${takeout ? 'marcar' : 'desmarcar'} para llevar invalida el bundle '
+        'que leyó la línea antes de confirmar el cambio',
+        () async {
+          final biz = 'takeout-stale-read-$takeout';
+          const orderId = 'order-three-450';
+          const editedId = 'item-second';
+          List<OrderItem> rows(bool selected, int version) => [
+            _takeoutReceiptItem('item-first', orderId, takeout: false),
+            _takeoutReceiptItem(
+              editedId,
+              orderId,
+              takeout: selected,
+              version: version,
+            ),
+            _takeoutReceiptItem('item-third', orderId, takeout: true),
+          ];
+
+          final oldItems = rows(!takeout, 1);
+          final freshItems = rows(takeout, 2);
+          final freshOrder = _order(orderId).copyWith(
+            subtotal: 1350,
+            tax: takeout ? 288 : 333,
+            total: takeout ? 1638 : 1683,
+          );
+          final delayed = Completer<_Bundle>();
+          final repository = _Repository(repoClient)
+            ..deferredBundle = delayed
+            ..deferOnlyNextBundle = true
+            ..bundle = _bundle(freshOrder, freshItems);
+          final c = container(
+            biz,
+            repository,
+            CurrentOrderState(
+              origin: 'table',
+              order: _order(orderId),
+              items: oldItems,
+            ),
+            holdScheduledRefresh: true,
+          );
+          final vm = c.read(currentOrderProvider.notifier);
+
+          // El servidor ya tomó una foto v1, pero esa respuesta tarda en
+          // llegar. Mientras tanto, la edición confirma v2 en el servidor.
+          final reload = vm.reloadOrderNow();
+          await _waitUntil(() => repository.loaded.isNotEmpty);
+          await vm.toggleItemTakeout(editedId, takeout);
+          expect(
+            c.read(currentOrderProvider).items[1].isTakeout,
+            takeout,
+            reason: 'la edición ya confirmó y la pantalla la muestra',
+          );
+          expect(repository.takeoutCalls.single, (
+            itemId: editedId,
+            takeout: takeout,
+          ));
+
+          // La respuesta vieja no debe deshacer el cambio confirmado ni
+          // alterar la Ley de una unidad (RD$45), antes de la precuenta.
+          delayed.complete(_bundle(_order(orderId), oldItems));
+          await reload;
+          final shown = c.read(currentOrderProvider);
+          final snapshot = PrecheckSnapshot.capture(
+            shown,
+            expectedOrderId: orderId,
+            checkId: null,
+          );
+          expect(shown.items[1].isTakeout, takeout);
+          expect(shown.items[1].version, 2);
+          expect(
+            shown.items.where((item) => item.isTakeout),
+            hasLength(takeout ? 2 : 1),
+          );
+          expect(snapshot, isNotNull);
+          expect(snapshot!.summary.subtotal, 1350);
+          expect(snapshot.summary.total, takeout ? 1638 : 1683);
+          expect(
+            buildOrderTaxBreakdown(snapshot.order, snapshot.items),
+            contains((label: 'LEY (10%)', amount: takeout ? 45.0 : 90.0)),
+          );
+
+          // No se fija el flag local para siempre: una edición posterior de
+          // otro equipo (v3), leída después, sí es la nueva verdad.
+          repository.bundle = _bundle(
+            freshOrder,
+            rows(!takeout, 3),
+          );
+          await vm.reloadOrderNow();
+          expect(c.read(currentOrderProvider).items[1].isTakeout, !takeout);
+          expect(c.read(currentOrderProvider).items[1].version, 3);
         },
       );
     }

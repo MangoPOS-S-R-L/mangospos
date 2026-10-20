@@ -611,9 +611,11 @@ class _OfflineQueueBadge extends ConsumerWidget {
         context,
         preview.kept == 0
             ? 'No hay operaciones pendientes.'
-            : 'No hay nada que limpiar: las ${preview.kept} operación(es) '
-                  'pendiente(s) son cobros, caja o cuentas con cobros, y se '
-                  'conservan.',
+            : 'Las ${preview.kept} operación(es) pendiente(s) son cobros, '
+                  'caja o cuentas con cobros: «Limpiar cola» no las borra. '
+                  'Ábrelas en «Ver operaciones»: un cobro «Por decidir» se '
+                  'resuelve con «Resolver», y una cuenta trabada se descarta '
+                  'con «Descartar cuenta» (dueño, administrador o gerente).',
       );
       return;
     }
@@ -821,6 +823,105 @@ Future<void> showOfflineQueueDetailDialog(
     actions,
     ref.read(offlineQueueStatusProvider),
   );
+  final canDiscardAccounts = const {
+    'owner',
+    'admin',
+    'manager',
+  }.contains(ref.read(sessionProvider).activeBusinessRole);
+  // Una fila de botón por cuenta trabada (la primera operación que murió).
+  final discardRowIds = <String>{};
+  if (canDiscardAccounts) {
+    final seenOrders = <String>{};
+    for (final action in actions) {
+      final orderId = action['order_id']?.toString();
+      if (!OfflinePosService.isStuckAccountAction(action) ||
+          orderId == null ||
+          !seenOrders.add(orderId)) {
+        continue;
+      }
+      final id = action['id']?.toString();
+      if (id != null) discardRowIds.add(id);
+    }
+  }
+
+  // Confirma y descarta una cuenta trabada. Muestra lo cobrado que no va a
+  // llegar al servidor: hay que anotarlo antes.
+  Future<void> discardAccount(
+    BuildContext dialogContext,
+    Map<String, dynamic> action,
+  ) async {
+    final orderId = action['order_id']?.toString();
+    if (orderId == null) return;
+    final ofAccount = actions
+        .where((a) => a['order_id']?.toString() == orderId)
+        .toList(growable: false);
+    final table = ofAccount
+        .map((a) => a['table_name']?.toString().trim() ?? '')
+        .firstWhere((name) => name.isNotEmpty, orElse: () => '');
+    final payments = [
+      for (final a in ofAccount)
+        if (a['type'] == 'process_payment')
+          _OfflineQueueActionRow._detail(a) ?? 'Cobro',
+    ];
+    final ok = await showDialog<bool>(
+      context: dialogContext,
+      builder: (confirmContext) => AlertDialog(
+        title: Text(
+          table.isEmpty ? 'Descartar esta cuenta' : 'Descartar cuenta · $table',
+        ),
+        content: SizedBox(
+          width: 440,
+          child: Text(
+            'Esta cuenta no puede subir al servidor. Se sacan de la cola '
+            '${ofAccount.length} operación(es) suyas y queda una copia '
+            'guardada en este equipo.'
+            '${payments.isEmpty ? '' : '\n\nIncluye cobros que NO van a '
+                      'aparecer en los reportes:\n• ${payments.join('\n• ')}'
+                      '\n\nAntes de descartar, revisa si esa venta se volvió '
+                      'a registrar o anótala.'}',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(confirmContext).pop(false),
+            child: const Text('Cancelar'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: const Color(0xFFB91C1C),
+            ),
+            onPressed: () => Navigator.of(confirmContext).pop(true),
+            child: const Text('Descartar'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true) return;
+    final int discarded;
+    try {
+      discarded = await OfflinePosService().discardStuckAccount(
+        businessId: businessId,
+        orderId: orderId,
+        discardedBy: ref.read(sessionProvider).userName,
+      );
+    } catch (e) {
+      if (context.mounted) {
+        AppToast.error(context, 'No se descartó la cuenta: $e');
+      }
+      return;
+    }
+    if (dialogContext.mounted) Navigator.of(dialogContext).pop();
+    await ref.read(offlineQueueStatusProvider.notifier).refreshNow();
+    if (!context.mounted) return;
+    AppToast.success(
+      context,
+      discarded == 0
+          ? 'Esa cuenta ya no estaba trabada.'
+          : 'Cuenta descartada: $discarded operación(es) respaldada(s) en '
+                'este equipo.',
+    );
+  }
+
   Future<void> resolveKitchen(
     BuildContext dialogContext,
     Map<String, dynamic> action, {
@@ -925,6 +1026,11 @@ Future<void> showOfflineQueueDetailDialog(
                                     Navigator.of(dialogContext).pop();
                                   }
                                 },
+                          onDiscardAccount: discardRowIds.contains(
+                                actions[i]['id']?.toString(),
+                              )
+                              ? () => discardAccount(dialogContext, actions[i])
+                              : null,
                         ),
                       ),
                     ),
@@ -1018,6 +1124,7 @@ class _OfflineQueueActionRow extends StatelessWidget {
     this.onResolve,
     this.onKitchenPrinted,
     this.onKitchenReprint,
+    this.onDiscardAccount,
   });
 
   final Map<String, dynamic> action;
@@ -1031,6 +1138,9 @@ class _OfflineQueueActionRow extends StatelessWidget {
   /// Comanda incierta: alguien revisó en el área y SÍ salió / NO salió.
   final VoidCallback? onKitchenPrinted;
   final VoidCallback? onKitchenReprint;
+
+  /// Cuenta que nunca va a subir (dueño, administrador o gerente).
+  final VoidCallback? onDiscardAccount;
 
   static String _label(String? type) {
     switch (type) {
@@ -1267,6 +1377,18 @@ class _OfflineQueueActionRow extends StatelessWidget {
                         onPressed: onKitchenReprint,
                       ),
                   ],
+                ),
+              if (onDiscardAccount != null)
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: TextButton.icon(
+                    style: TextButton.styleFrom(
+                      foregroundColor: const Color(0xFFB91C1C),
+                    ),
+                    icon: const Icon(Icons.delete_outline_rounded, size: 16),
+                    label: const Text('Descartar cuenta'),
+                    onPressed: onDiscardAccount,
+                  ),
                 ),
             ],
           ),
