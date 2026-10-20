@@ -2383,6 +2383,49 @@ class SalesRepository {
     return (approved: false, approverName: null);
   }
 
+  /// D1 (20261020_0002): el servidor valida el PIN del supervisor y entrega
+  /// una aprobación para borrar ESOS productos ya enviados de ESA cuenta
+  /// (vence en 2 h). El PIN no se guarda: en el borrado solo viaja `token`.
+  /// `errorCode` 'MIGRATION_MISSING' si el servidor todavía no tiene la
+  /// función (el borrado sigue como antes: según el permiso de la cuenta).
+  Future<({String? token, String? approverName, String? errorCode})>
+  issueRemovalApproval({
+    required String orderId,
+    required List<String> itemIds,
+    required String approverPin,
+  }) async {
+    try {
+      final result = await _client.rpc(
+        'fn_issue_order_item_removal_approval',
+        params: {
+          'p_order_id': orderId,
+          'p_item_ids': itemIds,
+          'p_approver_pin': approverPin,
+        },
+      );
+      if (result is Map && result['approved'] == true) {
+        final name = result['approver_name']?.toString().trim();
+        return (
+          token: result['token']?.toString(),
+          approverName: name == null || name.isEmpty ? null : name,
+          errorCode: null,
+        );
+      }
+      return (
+        token: null,
+        approverName: null,
+        errorCode: result is Map
+            ? result['error_code']?.toString() ?? 'APPROVAL_DENIED'
+            : 'APPROVAL_DENIED',
+      );
+    } on PostgrestException catch (e) {
+      if (e.code == 'PGRST202') {
+        return (token: null, approverName: null, errorCode: 'MIGRATION_MISSING');
+      }
+      rethrow;
+    }
+  }
+
   /// Los motivos configurados para quitar un producto de la cuenta. Si el
   /// servidor todavía no tiene el catálogo (migración 20260920_0002), se
   /// devuelven los de fábrica: sin esto el cajero no podría borrar nada.

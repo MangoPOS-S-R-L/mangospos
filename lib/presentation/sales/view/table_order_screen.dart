@@ -4457,7 +4457,7 @@ class _CartView extends ConsumerWidget {
               return;
             }
           }
-          final ok=await orderNotifier.saveItemGroup(items,updatedItem,reductionReason:reduction?.text,reasonCode:reduction?.reason.code,isWaste:reduction?.isWaste);
+          final ok=await orderNotifier.saveItemGroup(items,updatedItem,reductionReason:reduction?.text,reasonCode:reduction?.reason.code,isWaste:reduction?.isWaste,removalApproverPin:approverPin);
           if(!ok) throw StateError(ref.read(currentOrderProvider).error ?? 'No se guardó el grupo.');
           final removedQty=(originalTotalQty-targetTotalQty).clamp(0,double.infinity).toDouble();
           final removedIds=planUnitRemoval(items,removedQty).map((s)=>s.item.id).toList();
@@ -4493,7 +4493,8 @@ class _CartView extends ConsumerWidget {
           final steps=planUnitRemoval(rows,removedQty);
           final ok=await orderNotifier.saveItemGroup(rows,item.copyWith(
             quantity:total-removedQty,discounts:discountForGroupQuantity(rows,total-removedQty)),
-            reductionReason:decision.text,reasonCode:decision.reason.code,isWaste:decision.isWaste);
+            reductionReason:decision.text,reasonCode:decision.reason.code,isWaste:decision.isWaste,
+            removalApproverPin:approverPin);
           if(!ok) throw StateError(ref.read(currentOrderProvider).error ?? 'No se guardó el retiro.');
           final removedIds=steps.map((s)=>s.item.id).toList();
           final removedSent=steps.any((s)=>_itemAlreadySentToKitchen(s.item));

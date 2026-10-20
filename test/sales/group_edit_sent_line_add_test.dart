@@ -86,6 +86,23 @@ class _Server extends SalesRepository {
   /// Lo que lanza el servidor al aplicar el grupo (null = aplica).
   Object? failWith;
 
+  /// D1: PIN que el servidor acepta como de supervisor.
+  String supervisorPin = '1111';
+  final approvals = <({List<String> itemIds, String pin})>[];
+
+  @override
+  Future<({String? token, String? approverName, String? errorCode})>
+  issueRemovalApproval({
+    required String orderId,
+    required List<String> itemIds,
+    required String approverPin,
+  }) async {
+    approvals.add((itemIds: itemIds, pin: approverPin));
+    return approverPin == supervisorPin
+        ? (token: 'aprobacion-1', approverName: 'Ana', errorCode: null)
+        : (token: null, approverName: null, errorCode: 'APPROVAL_DENIED');
+  }
+
   @override
   Future<Map<String, String>> fetchItemStatuses(
     String orderId,
@@ -325,4 +342,61 @@ void main() {
       ['edit_item_group'],
     );
   });
+
+  // D1 (20261020_0002): el PIN del supervisor autoriza en el servidor quitar
+  // algo ya enviado. En el borrado viaja la aprobación, nunca el PIN.
+  test('quitar algo ya enviado con el PIN del supervisor: el borrado lleva la '
+      'aprobación que dio el servidor', () async {
+    final server = _Server(client, liveStatus: 'pending');
+    const biz = 'removal-approved';
+    final (c, vm) = await table(biz, server);
+    final sent = _pollo(status: 'pending');
+
+    final ok = await vm.saveItemGroup(
+      [sent],
+      sent.copyWith(quantity: 0),
+      reductionReason: 'Cliente cambió de opinión',
+      removalApproverPin: '1111',
+    );
+
+    expect(ok, isTrue);
+    expect(server.approvals.single.itemIds, [_polloId]);
+    await until(() => server.groups.isNotEmpty);
+    final delete = server.groups.single.single;
+    expect(delete['kind'], 'delete');
+    expect((delete['args'] as Map)['approval_token'], 'aprobacion-1');
+    expect(delete.toString(), isNot(contains('1111')), reason: 'sin el PIN');
+    expect(polloRows(c), isEmpty);
+  });
+
+  test('PIN que el servidor no acepta: se avisa y no se quita nada', () async {
+    final server = _Server(client, liveStatus: 'pending');
+    const biz = 'removal-denied';
+    final (c, vm) = await table(biz, server);
+    final sent = _pollo(status: 'pending');
+
+    final ok = await vm.saveItemGroup(
+      [sent],
+      sent.copyWith(quantity: 0),
+      removalApproverPin: '2222',
+    );
+
+    expect(ok, isFalse);
+    expect(c.read(currentOrderProvider).error, contains('supervisor'));
+    expect(server.groups, isEmpty);
+    expect(await offline.unsettledActions(biz), isEmpty);
+  });
+
+  test('sin PIN (la cuenta tiene el permiso): no se pide aprobación', () async {
+    final server = _Server(client, liveStatus: 'pending');
+    const biz = 'removal-own-permission';
+    final (_, vm) = await table(biz, server);
+    final sent = _pollo(status: 'pending');
+
+    expect(await vm.saveItemGroup([sent], sent.copyWith(quantity: 0)), isTrue);
+    expect(server.approvals, isEmpty);
+    await until(() => server.groups.isNotEmpty);
+    expect(server.groups.single.single.containsKey('args'), isFalse);
+  });
 }
+

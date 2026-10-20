@@ -43,7 +43,7 @@ Revisión del 20-oct de todo lo cambiado desde la 2.0.24 (commits bf720ef8 → 5
 
 | # | Problema | Estado |
 |---|---|---|
-| D1 | El PIN del supervisor no autoriza en el servidor borrar algo ya enviado (nunca lo hizo; 20261005_0003 solo anota quién autorizó) | ⏳ cambio de 3 funciones, a planear |
+| D1 | El PIN del supervisor no autoriza en el servidor borrar algo ya enviado (nunca lo hizo; 20261005_0003 solo anota quién autorizó) | ◐ migración 20261020_0002 (+ROLLBACK, probada en local) y app listas; falta correr la migración y publicar la app |
 | D2 | Borrados hechos desde el producto (grupo) no salen en el reporte de Eliminaciones (`is_user_action=false`); la 0027 nunca se aplicó | ✅ APLICADA 20-oct: 20261020_0001 (0027 + grupo, con su ROLLBACK) |
 | D3 | 20261016_0001: el trigger de pagos LANZA `FISCAL_DOCUMENT_ITEMS_MISSING` y dejó de prorratear — verificar si está aplicada | ✅ verificado 20-oct: NO está activa (el cobro no puede fallar por esto) |
 | D4 | Índice de `order_items.promotion_id` (columna creada a mano el 17-oct) | ✅ APLICADO 20-oct (válido) |

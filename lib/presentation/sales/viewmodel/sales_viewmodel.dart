@@ -8032,6 +8032,9 @@ class SalesViewModel extends Notifier<CurrentOrderState> {
     String? reductionReason,
     String? reasonCode,
     bool? isWaste,
+
+    /// PIN que escribió el supervisor para quitar algo ya enviado (D1).
+    String? removalApproverPin,
   }) async {
     if (!operatorHasPermissionRef(ref, 'ventas.orden.editar_item')) {
       state = state.copyWith(
@@ -8118,6 +8121,15 @@ class SalesViewModel extends Notifier<CurrentOrderState> {
         action['is_waste'] = isWaste;
         action['employee_id'] = mutation.actorEmployeeId;
       }
+    }
+    if (!await _attachRemovalApproval(
+      mutation: mutation,
+      orderId: orderId,
+      lines: lines,
+      actions: plan.actions,
+      approverPin: removalApproverPin,
+    )) {
+      return false;
     }
     // La copia temporal de una línea traducida tampoco es «otra» línea.
     final originalIds = {...lines.map((r) => r.id), ...renamed.keys};
@@ -8232,6 +8244,72 @@ class SalesViewModel extends Notifier<CurrentOrderState> {
     }
     return true;
   }
+  /// D1 (20261020_0002): borrar algo ya enviado con el PIN de un supervisor.
+  /// El servidor valida el PIN y entrega una aprobación para esos productos;
+  /// cada borrado lleva esa aprobación en sus args (el PIN no viaja ni se
+  /// guarda en la cola). Sin red, sin migración o si no hay borrados de lo
+  /// enviado, sigue como antes (decide el permiso de la cuenta). false: el
+  /// servidor rechazó el PIN (se avisa y no se aplica nada).
+  Future<bool> _attachRemovalApproval({
+    required _OrderMutationContext mutation,
+    required String orderId,
+    required List<OrderItem> lines,
+    required List<Map<String, dynamic>> actions,
+    required String? approverPin,
+  }) async {
+    final pin = approverPin?.trim();
+    if (pin == null || pin.isEmpty) return true;
+    final sentIds = {
+      for (final line in lines)
+        if (line.status != 'draft' && line.status != 'open') line.id,
+    };
+    final deletes = [
+      for (final action in actions)
+        if (action['kind'] == 'delete' &&
+            sentIds.contains(action['item_id']?.toString()))
+          action,
+    ];
+    if (deletes.isEmpty ||
+        orderId.startsWith('local-order-') ||
+        _isHubMode ||
+        !_connectivity.isConnected) {
+      return true;
+    }
+    final ({String? token, String? approverName, String? errorCode}) approval;
+    try {
+      approval = await ref
+          .read(salesRepositoryProvider)
+          .issueRemovalApproval(
+            orderId: orderId,
+            itemIds: [for (final d in deletes) d['item_id'].toString()],
+            approverPin: pin,
+          )
+          .timeout(const Duration(seconds: 8));
+    } catch (e) {
+      debugPrint('[SalesVM] aprobación del retiro sin respuesta: $e');
+      return true;
+    }
+    final token = approval.token;
+    if (token != null && token.isNotEmpty) {
+      for (final action in deletes) {
+        action['args'] = {
+          ...Map<String, dynamic>.from(action['args'] as Map? ?? const {}),
+          'approval_token': token,
+        };
+      }
+      return true;
+    }
+    if (approval.errorCode == 'APPROVAL_DENIED') {
+      _applyOrderMutation(
+        mutation,
+        (s) => s,
+        error: 'El PIN no es de un supervisor o administrador: no se quitó.',
+      );
+      return false;
+    }
+    return true;
+  }
+
   /// Aplica el cambio de grupo en el servidor y espera su respuesta. true:
   /// aplicado y en pantalla. false: el servidor lo rechazó (se avisa y nada
   /// cambia en pantalla ni en la cola). null: falló la red; quien llama lo
