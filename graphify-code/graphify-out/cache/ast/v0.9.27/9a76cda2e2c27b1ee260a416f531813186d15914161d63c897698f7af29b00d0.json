@@ -1,0 +1,1 @@
+{"nodes": [{"id": "users_cristiangomez_dev_mangospos_supabase_migrations_20261010_0001_cashier_default_permissions_rollback_sql", "label": "20261010_0001_cashier_default_permissions_ROLLBACK.sql", "file_type": "code", "source_file": "supabase/migrations/20261010_0001_cashier_default_permissions_ROLLBACK.sql", "source_location": null}], "edges": []}

@@ -1604,6 +1604,9 @@ class ReportsRepository {
             .eq('business_id', businessId),
       );
     }
+    // Forma de pago de cada comprobante. Arranca ya (solo depende de `rows`)
+    // y corre mientras se arma el resto; no lanza.
+    final paymentMethodByDocFuture = _paymentMethodByDocument(rows);
     // include_in_ecf NO viene en el bundle RPC (get_fiscal_summary_bundle), así
     // que lo consultamos aparte (tabla diminuta). Es la señal CONFIGURADA por el
     // negocio en Ajustes → Impuestos (toggle "Incluir en e-CF DGII"): un impuesto
@@ -1840,6 +1843,7 @@ class ReportsRepository {
       docCountByOrder[oid] = (docCountByOrder[oid] ?? 0) + 1;
     }
 
+    final paymentMethodByDoc = await paymentMethodByDocFuture;
     final enrichedDocs = <Map<String, dynamic>>[];
     for (final doc in rows) {
       final status = doc['status']?.toString() ?? 'active';
@@ -1996,6 +2000,7 @@ class ReportsRepository {
         'subtotal': taxableBase,
         'itbis_amount': pureItbis,
         'service_fee': serviceFee,
+        'payment_method': paymentMethodByDoc[doc['id']?.toString()],
         'tax_breakdown': pureItbis.abs() > 0.005
             ? <Map<String, dynamic>>[
                 {
@@ -2052,6 +2057,104 @@ class ReportsRepository {
   // NCF label centralizado en core/fiscal/ncf_types.dart. Antes este método
   // era un switch de 30 líneas duplicado en 4 archivos.
   String _ncfTypeLabel(String type) => ncfTypeName(type);
+
+  /// Forma de pago por comprobante (id → «Efectivo», «Tarjeta»… o
+  /// «Mixto (Efectivo + Tarjeta)»), con el mismo formato que el Historial de
+  /// ventas. Los pagos cuelgan del comprobante por
+  /// `payments.fiscal_document_id`; los que no lo tienen se buscan por
+  /// `fiscal_documents.payment_id` (el pago que emitió el NCF). Solo display:
+  /// si la consulta falla el reporte sale igual, con la columna vacía.
+  Future<Map<String, String>> _paymentMethodByDocument(
+    List<Map<String, dynamic>> documents,
+  ) async {
+    const select = 'id, fiscal_document_id, status, payment_methods(name)';
+    // Lotes de 150 (límite de URL), hasta 6 a la vez: un mes de comprobantes
+    // no debe sumar decenas de viajes en fila al Informe de ventas.
+    Future<List<Map<String, dynamic>>> fetch(
+      String column,
+      List<String> values,
+    ) async {
+      final chunks = [
+        for (var i = 0; i < values.length; i += _inFilterBatchSize)
+          values.sublist(
+            i,
+            i + _inFilterBatchSize > values.length
+                ? values.length
+                : i + _inFilterBatchSize,
+          ),
+      ];
+      final rows = <Map<String, dynamic>>[];
+      for (var i = 0; i < chunks.length; i += 6) {
+        final wave = chunks.skip(i).take(6);
+        final results = await Future.wait(wave.map(
+          (chunk) =>
+              _client.from(ReportsQueries.tablePayments).select(select).inFilter(
+                    column,
+                    chunk,
+                  ),
+        ));
+        for (final r in results) {
+          rows.addAll(List<Map<String, dynamic>>.from(r));
+        }
+      }
+      return rows;
+    }
+
+    final paymentsByDoc = <String, List<Map<String, dynamic>>>{};
+    try {
+      final docIds = documents
+          .map((d) => d['id']?.toString() ?? '')
+          .where((id) => id.isNotEmpty)
+          .toList(growable: false);
+      for (final p in await fetch('fiscal_document_id', docIds)) {
+        final docId = p['fiscal_document_id']?.toString();
+        if (docId == null) continue;
+        paymentsByDoc.putIfAbsent(docId, () => []).add(p);
+      }
+
+      final docIdByPaymentId = <String, String>{};
+      for (final d in documents) {
+        final docId = d['id']?.toString() ?? '';
+        final paymentId = d['payment_id']?.toString() ?? '';
+        if (docId.isEmpty || paymentId.isEmpty) continue;
+        if (paymentsByDoc.containsKey(docId)) continue;
+        docIdByPaymentId[paymentId] = docId;
+      }
+      for (final p in await fetch(
+        'id',
+        docIdByPaymentId.keys.toList(growable: false),
+      )) {
+        final docId = docIdByPaymentId[p['id']?.toString()];
+        if (docId == null) continue;
+        paymentsByDoc.putIfAbsent(docId, () => []).add(p);
+      }
+    } catch (_) {
+      // Sin red / RLS: lo que se alcanzó a leer se muestra, el resto en guion.
+    }
+
+    final result = <String, String>{};
+    paymentsByDoc.forEach((docId, payments) {
+      // Un pago anulado no es la forma de pago de la venta; si TODOS lo están
+      // (comprobante anulado) se muestra igual con qué se había cobrado.
+      final live = payments.where((p) {
+        final status = p['status']?.toString();
+        return status != 'cancelled' && status != 'refunded';
+      }).toList(growable: false);
+      final names = (live.isEmpty ? payments : live)
+          .map((p) =>
+              (p['payment_methods'] as Map?)?['name']?.toString().trim() ?? '')
+          .where((name) => name.isNotEmpty)
+          .toSet()
+          .toList(growable: false);
+      final summary = switch (names.length) {
+        0 => null,
+        1 => names.first,
+        _ => 'Mixto (${names.join(' + ')})',
+      };
+      if (summary != null) result[docId] = summary;
+    });
+    return result;
+  }
 
   String _purchaseStatusLabel(String status) {
     switch (status) {

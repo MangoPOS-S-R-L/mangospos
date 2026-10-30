@@ -7021,12 +7021,17 @@ class SalesViewModel extends Notifier<CurrentOrderState> {
   /// En línea, el servidor anula solo si la venta sigue abierta y sin cobros;
   /// si no, lanza [_OrderNotVoidable] y no cambia nada. La anulación que pide
   /// el cajero no lo usa.
+  /// [approverPin]: el PIN del supervisor que autorizó anular o liberar. En
+  /// línea, el servidor lo valida y deja constancia de quién autorizó para el
+  /// historial (fn_issue_order_void_approval, 20261020_0004) antes de anular.
+  /// No bloquea: si falla, se anula igual. Nunca va a la cola.
   Future<void> cancelCurrentOrder({
     String? reason,
     bool releaseOnlyIfEmpty = false,
     String? expectedOrderId,
     bool queueVoid = false,
     bool voidOnlyIfUnpaid = false,
+    String? approverPin,
   }) async {
     final cancellingState = state;
     final orderId = cancellingState.order?.id;
@@ -7053,6 +7058,9 @@ class SalesViewModel extends Notifier<CurrentOrderState> {
     // navegación durante el cierre nunca debe escribir la nota en otra mesa.
     final noteAtCancellation = cancellingState.sessionNote?.trim();
     final actorAtCancellation = ref.read(sessionProvider).userName?.trim() ?? '';
+    final operatorAtCancellation =
+        _trustedActiveWaiter()?.employeeId ??
+        _cachedAuthEmployeeIdFor(businessId);
     final cancellationAt = DateTime.now();
     final cancellationStamp = cancellationAt.toLocal().toIso8601String();
 
@@ -7223,6 +7231,23 @@ class SalesViewModel extends Notifier<CurrentOrderState> {
     // cualquiera falla por red mid-call, encolamos void_order como fallback
     // y resetamos UI igual.
     try {
+      final pin = approverPin?.trim();
+      if (pin != null && pin.isNotEmpty) {
+        try {
+          await ref
+              .read(salesRepositoryProvider)
+              .issueOrderVoidApproval(
+                orderId: orderId,
+                approverPin: pin,
+                operatorEmployeeId: operatorAtCancellation,
+              )
+              .timeout(const Duration(seconds: 8));
+        } catch (e) {
+          debugPrint(
+            'cancelCurrentOrder: aprobación de la anulación sin respuesta: $e',
+          );
+        }
+      }
       if (trimmedReason != null && trimmedReason.isNotEmpty) {
         try {
           final actor = actorAtCancellation.isEmpty
@@ -8250,6 +8275,10 @@ class SalesViewModel extends Notifier<CurrentOrderState> {
   /// guarda en la cola). Sin red, sin migración o si no hay borrados de lo
   /// enviado, sigue como antes (decide el permiso de la cuenta). false: el
   /// servidor rechazó el PIN (se avisa y no se aplica nada).
+  /// Bajar la cantidad de lo enviado también pide la aprobación: el registro
+  /// de retiros la toma de ahí y el historial dice quién autorizó
+  /// (20261020_0004). Ahí no hace falta en los args, y un rechazo no frena la
+  /// reducción (antes tampoco la frenaba el servidor).
   Future<bool> _attachRemovalApproval({
     required _OrderMutationContext mutation,
     required String orderId,
@@ -8269,7 +8298,24 @@ class SalesViewModel extends Notifier<CurrentOrderState> {
             sentIds.contains(action['item_id']?.toString()))
           action,
     ];
-    if (deletes.isEmpty ||
+    final sentQty = {
+      for (final line in lines)
+        if (sentIds.contains(line.id)) line.id: line.quantity,
+    };
+    final reducedIds = <String>[];
+    for (final action in actions) {
+      if (action['kind'] != 'details') continue;
+      final id = action['item_id']?.toString();
+      final before = sentQty[id];
+      final after = num.tryParse(
+        '${(action['args'] as Map?)?['qty'] ?? ''}',
+      );
+      if (id != null && before != null && after != null &&
+          after < before - 0.0001) {
+        reducedIds.add(id);
+      }
+    }
+    if ((deletes.isEmpty && reducedIds.isEmpty) ||
         orderId.startsWith('local-order-') ||
         _isHubMode ||
         !_connectivity.isConnected) {
@@ -8281,7 +8327,10 @@ class SalesViewModel extends Notifier<CurrentOrderState> {
           .read(salesRepositoryProvider)
           .issueRemovalApproval(
             orderId: orderId,
-            itemIds: [for (final d in deletes) d['item_id'].toString()],
+            itemIds: [
+              for (final d in deletes) d['item_id'].toString(),
+              ...reducedIds,
+            ],
             approverPin: pin,
           )
           .timeout(const Duration(seconds: 8));
@@ -8299,7 +8348,7 @@ class SalesViewModel extends Notifier<CurrentOrderState> {
       }
       return true;
     }
-    if (approval.errorCode == 'APPROVAL_DENIED') {
+    if (approval.errorCode == 'APPROVAL_DENIED' && deletes.isNotEmpty) {
       _applyOrderMutation(
         mutation,
         (s) => s,

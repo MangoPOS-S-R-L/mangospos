@@ -398,5 +398,50 @@ void main() {
     await until(() => server.groups.isNotEmpty);
     expect(server.groups.single.single.containsKey('args'), isFalse);
   });
+
+  // 20261020_0004: bajar la cantidad de algo enviado con el PIN también pide
+  // la aprobación; el registro de retiros la toma y el historial dice quién
+  // autorizó. No hace falta en los args.
+  test('bajar la cantidad de algo enviado con PIN: se pide la aprobación de '
+      'ese producto', () async {
+    final server = _Server(client, liveStatus: 'pending');
+    const biz = 'reduction-approved';
+    final (_, vm) = await table(biz, server);
+    final sent = _pollo(status: 'pending').copyWith(quantity: 3);
+
+    final ok = await vm.saveItemGroup(
+      [sent],
+      sent.copyWith(quantity: 1),
+      reductionReason: 'Cliente no quiso',
+      removalApproverPin: '1111',
+    );
+
+    expect(ok, isTrue);
+    expect(server.approvals.single.itemIds, [_polloId]);
+    await until(() => server.groups.isNotEmpty);
+    final details = server.groups.single.single;
+    expect(details['kind'], 'details');
+    expect((details['args'] as Map).containsKey('approval_token'), isFalse);
+  });
+
+  test('bajar la cantidad con un PIN que el servidor no acepta: la reducción '
+      'sigue (como antes), solo queda sin aprobador', () async {
+    final server = _Server(client, liveStatus: 'pending');
+    const biz = 'reduction-denied';
+    final (_, vm) = await table(biz, server);
+    final sent = _pollo(status: 'pending').copyWith(quantity: 3);
+
+    final ok = await vm.saveItemGroup(
+      [sent],
+      sent.copyWith(quantity: 1),
+      reductionReason: 'Cliente no quiso',
+      removalApproverPin: '2222',
+    );
+
+    expect(ok, isTrue);
+    expect(server.approvals, hasLength(1));
+    await until(() => server.groups.isNotEmpty);
+    expect(server.groups.single.single['kind'], 'details');
+  });
 }
 

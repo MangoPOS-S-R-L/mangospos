@@ -1333,8 +1333,11 @@ class _OrderScreenState extends ConsumerState<OrderScreen> {
     final hasBypassPermission =
         bypassPermission != null &&
         operatorHasPermission(ref, bypassPermission);
+    // El PIN aceptado viaja a cancelCurrentOrder para que el servidor deje
+    // constancia de quién autorizó (historial, 20261020_0004).
+    String? approverPin;
     if (!isOwner && !hasBypassPermission) {
-      final authorized = await showPinVerificationModal(
+      approverPin = await showPinVerificationCaptureModal(
         context,
         ref,
         level: PinAccessLevel.supervisor,
@@ -1342,7 +1345,7 @@ class _OrderScreenState extends ConsumerState<OrderScreen> {
         subtitle:
             'Se requiere PIN de Supervisor o Administrador para anular esta orden.',
       );
-      if (!authorized) return;
+      if (approverPin == null) return;
       if (!context.mounted) return;
     }
 
@@ -1369,7 +1372,10 @@ class _OrderScreenState extends ConsumerState<OrderScreen> {
 
     await ref
         .read(currentOrderProvider.notifier)
-        .cancelCurrentOrder(reason: dialogResult.reason);
+        .cancelCurrentOrder(
+          reason: dialogResult.reason,
+          approverPin: approverPin,
+        );
     if (!context.mounted) return;
 
     final reasonText = dialogResult.reason.trim();

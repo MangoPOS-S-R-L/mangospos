@@ -1,0 +1,1 @@
+{"nodes": [{"id": "users_cristiangomez_dev_mangospos_supabase_migrations_20260812_0001_fn_receive_purchase_order_v2_rollback_sql", "label": "20260812_0001_fn_receive_purchase_order_v2_ROLLBACK.sql", "file_type": "code", "source_file": "supabase/migrations/20260812_0001_fn_receive_purchase_order_v2_ROLLBACK.sql", "source_location": null}], "edges": []}

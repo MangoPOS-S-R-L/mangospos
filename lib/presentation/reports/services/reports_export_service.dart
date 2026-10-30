@@ -1553,6 +1553,7 @@ class ReportsExportService {
           'Subtotal',
           ...taxLabels,
           'Total',
+          'Forma de pago',
           'Estado',
           'Fecha',
         ],
@@ -1565,6 +1566,8 @@ class ReportsExportService {
               final customerRnc = doc['customer_rnc']?.toString() ?? '-';
               final subtotal = (doc['subtotal'] as num?)?.toDouble() ?? 0;
               final total = (doc['total'] as num?)?.toDouble() ?? 0;
+              final paymentMethod =
+                  doc['payment_method']?.toString().trim() ?? '';
               final status = doc['status']?.toString() ?? 'active';
               final issuedAt =
                   DateTime.tryParse(doc['issued_at']?.toString() ?? '') ??
@@ -1584,6 +1587,7 @@ class ReportsExportService {
                   return amount > 0 ? numberFormat.format(amount) : '-';
                 }),
                 numberFormat.format(total),
+                paymentMethod.isEmpty ? '-' : paymentMethod,
                 status == 'active' ? 'Activo' : 'Anulado',
                 dateFormat.format(issuedAt.toLocal()),
               ];

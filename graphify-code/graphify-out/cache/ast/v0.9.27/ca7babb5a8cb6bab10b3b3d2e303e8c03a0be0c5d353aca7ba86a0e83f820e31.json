@@ -1,0 +1,1 @@
+{"nodes": [{"id": "users_cristiangomez_dev_mangospos_installer_windows_support_purge_mangopos_localstate_ps1", "label": "Purge-MangoPOS-LocalState.ps1", "file_type": "code", "source_file": "installer/windows/support/Purge-MangoPOS-LocalState.ps1", "source_location": "L1"}], "edges": [], "raw_calls": []}

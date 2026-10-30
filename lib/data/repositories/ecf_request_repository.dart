@@ -10,9 +10,10 @@ import '../../core/business/business_resolver.dart';
 ///
 /// Todo pasa por la Edge Function `ecf-onboarding` (acciones `request_status`
 /// y `submit_request`), que valida que el usuario sea dueño o administrador
-/// del negocio. El certificado viaja a Alanube en la misma petición y no se
-/// guarda en MangoPOS. La clave de la Oficina Virtual sí se guarda, cifrada en
-/// el servidor, y nunca vuelve a la POS.
+/// del negocio. El certificado y su contraseña se guardan cifrados en el servidor
+/// para tramitar la certificación y firmar comprobantes y sets de pruebas, y se
+/// envían a Alanube para registrar la empresa. La clave de la Oficina Virtual
+/// también se guarda cifrada y nunca vuelve a la POS.
 
 /// En qué va la facturación electrónica del negocio (lo deriva el servidor).
 enum EcfRequestStage {
@@ -270,6 +271,7 @@ class EcfRequestRepository {
       'contact_phone': s.contactPhone,
       'already_authorized': s.alreadyAuthorized,
       'accept_terms': true,
+      'accept_certificate_storage': true,
       'certificate': {
         'filename': s.certificateFilename,
         'content_base64': base64Encode(s.certificateBytes),

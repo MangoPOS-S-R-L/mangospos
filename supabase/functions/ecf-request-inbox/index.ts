@@ -6,6 +6,7 @@
 //   Header: X-Ecf-Panel-Secret: <ECF_PANEL_NOTIFY_SECRET>
 //   Body:   { source, company_id, company_name, rnc, legal_name, trade_name,
 //             email, contact_name, contact_phone, already_authorized,
+//             phone, legal_rep_name, branches, ecf_types, ofv_user,
 //             alanube_company_id, company_registered, requested_at }
 //
 // Servidor a servidor: NO lleva JWT de usuario. Esas apps corren en otro
@@ -16,7 +17,8 @@
 // vez de crear otra. El cliente reintenta cuando el alta con Alanube falla.
 //
 // NO recibe ni guarda el certificado digital: ese viaja directo de esa app a
-// Alanube.
+// Alanube. Tampoco la clave de la Oficina Virtual: la certificación de esas
+// empresas es manual y se le pide al cliente por otra vía.
 
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2.45.0";
 import { corsPreflight, errorResponse, jsonResponse } from "../_shared/responses.ts";
@@ -39,6 +41,29 @@ function secretMatches(provided: string): boolean {
 function clean(v: unknown): string | null {
   const t = (v ?? "").toString().trim();
   return t.length > 0 ? t : null;
+}
+
+const MAX_BRANCHES = 30;
+
+/** Sucursales como [{ name, address }]; lo que no tenga dirección se ignora. */
+function cleanBranches(v: unknown): Array<{ name: string | null; address: string }> | null {
+  if (!Array.isArray(v)) return null;
+  const out: Array<{ name: string | null; address: string }> = [];
+  for (const b of v.slice(0, MAX_BRANCHES)) {
+    if (b === null || typeof b !== "object") continue;
+    const row = b as Record<string, unknown>;
+    const address = clean(row.address)?.slice(0, 150);
+    if (!address) continue;
+    out.push({ name: clean(row.name)?.slice(0, 80) ?? null, address });
+  }
+  return out;
+}
+
+/** Códigos e-CF (E31, E32...): cualquier otra cosa se descarta. */
+function cleanEcfTypes(v: unknown): string[] | null {
+  if (!Array.isArray(v)) return null;
+  const types = v.map((t) => String(t ?? "").trim().toUpperCase()).filter((t) => /^E\d{2}$/.test(t));
+  return [...new Set(types)];
 }
 
 Deno.serve(async (req: Request) => {
@@ -89,6 +114,11 @@ Deno.serve(async (req: Request) => {
         contact_name: clean(body.contact_name),
         contact_phone: clean(body.contact_phone),
         already_authorized: body.already_authorized === true,
+        phone: clean(body.phone),
+        legal_rep_name: clean(body.legal_rep_name),
+        branches: cleanBranches(body.branches),
+        ecf_types: cleanEcfTypes(body.ecf_types),
+        ofv_user: clean(body.ofv_user),
         alanube_company_id: clean(body.alanube_company_id),
         company_registered: body.company_registered === true,
         requested_at: clean(body.requested_at),

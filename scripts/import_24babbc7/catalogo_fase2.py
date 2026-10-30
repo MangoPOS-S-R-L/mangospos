@@ -1,0 +1,523 @@
+# Catálogo de RIQA FOOD, FASE 2: todo lo que falta después de los 41 tragos
+# de la fase 1 (catalogo.py). Business 24babbc7-5d00-4c99-85d5-203825f8e33c.
+# Fuentes del sistema anterior (22-oct-2026), copiadas tal cual:
+#   _fuente_productos.csv            (~/Downloads/productos.csv), 183 renglones
+#   _fuente_alimentos_botellas.csv   (~/Downloads/riqa_alimentos_botellas.csv), 77
+# Las dos traen solo BEBIDAS / ALIMENTOS. Este archivo les pone categoría,
+# área y correcciones.
+#
+# Para cambiar un precio, un nombre o una categoría: edita este archivo y corre
+# `python3 build_fase2_24babbc7.py`. No edites los .sql.
+#
+# Precios: como en la fase 1, son el precio FINAL con ITBIS 18% + Ley 10%
+# (SHAWARMA CLASICO 420 × 1.28 = 537.60). El usuario confirmó el 22-oct que los
+# impuestos están incluidos.
+
+import csv
+import os
+import re
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+FUENTES = [
+    ('productos', '_fuente_productos.csv', 183),
+    ('alimentos_botellas', '_fuente_alimentos_botellas.csv', 77),
+]
+
+# (nombre, posición, área). Área: 'cocina' o 'bar'. Una categoría que ya
+# exista (CERVEZAS la creó el dueño, BEBIDAS la fase 1) conserva su posición.
+CATEGORIAS = [
+    ('ENTRADAS',             10, 'cocina'),
+    ('SHAWARMAS Y GYROS',    11, 'cocina'),
+    ('AREPAS',               12, 'cocina'),
+    ('CACHAPAS',             13, 'cocina'),
+    ('PATACONES',            14, 'cocina'),
+    ('HAMBURGUESAS',         15, 'cocina'),
+    ('ALITAS',               16, 'cocina'),
+    ('PLATOS Y BOWLS',       17, 'cocina'),
+    ('PARRILLA',             18, 'cocina'),
+    ('ACOMPAÑANTES',         19, 'cocina'),
+    ('BEBIDAS',              30, 'bar'),
+    ('CERVEZAS',             31, 'bar'),
+    ('GIN TONIC',            32, 'bar'),
+    ('TRAGOS DE RON',        33, 'bar'),
+    ('TRAGOS DE WHISKY',     34, 'bar'),
+    ('TRAGOS DE VODKA',      35, 'bar'),
+    ('LICORES Y DIGESTIVOS', 36, 'bar'),
+    ('SHOTS',                37, 'bar'),
+    ('BOTELLAS',             38, 'bar'),
+    ('VINOS Y ESPUMANTES',   39, 'bar'),
+    ('REFRESCOS Y AGUAS',    40, 'bar'),
+    ('JUGOS Y FROZEN',       41, 'bar'),
+    ('CAFÉ',                 42, 'bar'),
+    ('CIGARROS',             43, 'bar'),
+]
+
+# Renglones que no se cargan: (fuente, código) → motivo.
+OMITIR = {
+    ('alimentos_botellas', 'ART00200'):
+        'PLATO PABELLON repetido: ya viene en productos.csv como ART00036, al mismo precio 499.20',
+}
+
+# El sistema viejo usó ART00168 para dos productos. GYRO MIXTO (productos.csv)
+# lo conserva y KIDS BURGER pasa a ART00168B.
+CODIGO_NUEVO = {
+    ('alimentos_botellas', 'ART00168'): 'ART00168B',
+}
+
+# Errores de tipeo, eñes y espacios. Un producto que ya exista con el nombre
+# del CSV se renombra al corregido.
+NOMBRES = {
+    'ART00288': 'TRAGO VODKA ABSOLUT',
+    'ART00092': 'SHOT ALTOS AÑEJO',
+    'ART00091': 'SHOT ALTOS REPOSADO',
+    'ART00088': 'SHOT CASAMIGOS BLANCO',
+    'ART00087': 'SHOT CASAMIGOS REPOSADO',
+    'ART00089': 'SHOT HERRADURA AÑEJO',
+    'ART00334': 'SHOT SAMBUCA',
+    'ART00047': 'AGUA PERRIER PEQUEÑA',
+    'ART00163': 'CAFE CAPPUCCINO',
+    'ART00256': 'FROZEN FRESA',
+    'ART00327': 'FROZEN CHINOLA',
+    'ART00326': 'FROZEN LIMON',
+    'ART00319': 'JARRA CRANBERRY 32 ONZ',
+    'ART00160': 'JARRA CRANBERRY 12 ONZ',
+    'ART00323': 'JARRA JUGO NARANJA 32 ONZ',
+    'ART00128': 'JARRA JUGO NARANJA 12 ONZ',
+    'ART00153': 'JUGO MOTTS 10 ONZ',
+    'ART00321': 'MORIR SOÑANDO CHINOLA',
+    'ART00332': 'SAN PELLEGRINO MEDIANA',
+    'ART00264': 'SAN PELLEGRINO PEQUEÑA',
+    'ART00276': 'SAN PELLEGRINO ARANCIATA',
+    'ART00004': 'TEQUEÑOS',
+    'ART00063': 'PAULANER RUBIA',
+    'ART00045': 'CERVEZA MICHELOB ULTRA',
+    'ART00107': "TRAGO BUCHANAN'S",
+    'ART00309': 'TRAGO CHIVAS 18 AÑOS',
+    'ART00174': 'TRAGO CHIVAS 12 AÑOS',
+    'ART00111': 'TRAGO JOHNNIE 18 AÑOS',
+    'ART00335': 'TRAGO DE SAMBUCA',
+    'ART00144': 'TRAGO DOBLE RESERVA',
+    'ART00103': 'TRAGO EXTRA VIEJO',
+    'ART00116': 'TRAGO MACALLAN 12 AÑOS',
+    'ART00106': 'TRAGO OLD PAR 12 AÑOS',
+    'ART00112': 'TRAGO BARCELO AÑEJO',
+    'ART00032': 'AREPA CIBAEÑA',
+    'ART00263': 'BACON CHEESEBURGER',
+    'ART00181': 'CHURRASCO 16 ONZ',
+    'ART00180': 'CHURRASCO 8 ONZ',
+    'ART00194': 'FLAP MEAT 16 ONZ',
+    'ART00195': 'FLAP MEAT 8 ONZ',
+    'ART00187': 'PECHUGA 16 ONZ',
+    'ART00186': 'PECHUGA AL GRILL 8 ONZ',
+    'ART00185': 'PICANA 16 ONZ',
+    'ART00184': 'PICANA 8 ONZ',
+    'ART00253': 'BOTELLA 19 CRIMES CALI RED',
+    'ART00154': 'BOTELLA VINO 19 CRIMES',
+    'ART00234': 'BOTELLA ALTOS REPOSADO',
+    'ART00246': 'BOTELLA BARCELO GRAN AÑEJO',
+    'ART00236': 'BOTELLA CASAMIGOS BLANCO',
+    'ART00237': 'BOTELLA CASAMIGOS REPOSADO',
+    'ART00110': 'BOTELLA CHIVAS 12 AÑOS',
+    'ART00250': "BOTELLA BUCHANAN'S",
+    'ART00108': 'BOTELLA JOHNNIE 18 AÑOS',
+    'ART00241': 'BOTELLA SIBONEY AÑEJO',
+    'ART00233': 'BOTELLA TEQUILA ALTOS AÑEJO',
+    'ART00235': 'BOTELLA TEQUILA ALTOS PLATA',
+    'ART00238': 'BOTELLA TEQUILA HERRADURA REPOSADO',
+}
+
+# Nombre de un producto que YA está en el catálogo (lo hizo el dueño a mano)
+# y es este renglón: se empareja con él, conserva su nombre y toma el SKU.
+ALIAS = {
+    'ART00074': 'HEINEKEN',
+}
+
+# Códigos de productos que ya estaban antes de la carga: el rollback no los
+# borra. Diagnóstico del 22-oct: solo la HEINEKEN.
+EXISTENTES = {'ART00074'}
+
+# Dudas para el dueño (columna `duda` de catalogo_fase2_revision.csv). Se
+# cargan TODOS: si uno sobra, se desactiva en la app.
+DUDAS = {
+    'ART00168B': 'el sistema viejo le daba el mismo código que a GYRO MIXTO (ART00168)',
+    'ART00101': '¿repetido? SEGURA VIUDA a 2816 y BOTELLA SEGURA VIUDA (ART00255) a 2500',
+    'ART00255': '¿repetido? SEGURA VIUDA (ART00101) a 2816 y BOTELLA SEGURA VIUDA a 2500',
+    'ART00155': '¿repetido? 689 = Six Eight Nine: BOTELLA VINO 689 a 2600.96 y SIX EIGHT NINE (ART00252) a 2500',
+    'ART00252': '¿repetido? 689 = Six Eight Nine: BOTELLA VINO 689 (ART00155) a 2600.96 y SIX EIGHT NINE a 2500',
+    'ART00178': '¿repetido? BOTELLA VINO SCARLET a 1500 y BOTELLA SCARLET (ART00251) a 1600',
+    'ART00251': '¿repetido? BOTELLA VINO SCARLET (ART00178) a 1500 y BOTELLA SCARLET a 1600',
+    'ART00167': '¿repetido? LA VERDOLAGA y VERDOLAGA (ART00278), los dos a 800',
+    'ART00278': '¿repetido? LA VERDOLAGA (ART00167) y VERDOLAGA, los dos a 800',
+    'ART00103': '¿repetido? Extra Viejo = Brugal XV: TRAGO EXTRA VIEJO y TRAGO BRUGAL XV (ART00096), los dos a 299.52',
+    'ART00096': '¿repetido? Extra Viejo = Brugal XV: TRAGO EXTRA VIEJO (ART00103) y TRAGO BRUGAL XV, los dos a 299.52',
+    'ART00205': '¿repetido? BOTELLA BRUGAL EXTRA VIEJO y BOTELLA BRUGAL XV (ART00192), las dos a 1400',
+    'ART00192': '¿repetido? BOTELLA BRUGAL EXTRA VIEJO (ART00205) y BOTELLA BRUGAL XV, las dos a 1400',
+    'ART00117': '¿repetido? BOTELLA LEYENDA y BOTELLA BRUGAL LEYENDA (ART00244), las dos a 2300',
+    'ART00244': '¿repetido? BOTELLA LEYENDA (ART00117) y BOTELLA BRUGAL LEYENDA, las dos a 2300',
+    'ART00158': '¿repetido? BOTELLA DOUBLE BLACK a 4900 y BOTELLA JOHNNIE DOUBLE BLACK (ART00247) a 6000',
+    'ART00247': '¿repetido? BOTELLA DOUBLE BLACK (ART00158) a 4900 y BOTELLA JOHNNIE DOUBLE BLACK a 6000',
+    'ART00332': '¿repetido? SAN PELLEGRINO MEDIANA y PEQUEÑA (ART00264), las dos a 256',
+    'ART00238': 'el nombre venía cortado («HERRADURA RE»); se completó como REPOSADO',
+    'ART00336': '¿«REICKY» está bien escrito?',
+    'ART00162': 'va en HAMBURGUESAS por el orden del archivo; confirmar',
+    'ART00159': 'va en HAMBURGUESAS por el orden del archivo; confirmar',
+    'ART00256': '¿lleva alcohol? va en JUGOS Y FROZEN (la MARGARITA FROZEN está en BEBIDAS a 473.60)',
+}
+
+# Código → categoría (orden de la caja dentro de cada categoría = orden aquí).
+CATEGORIA_POR_CODIGO = {
+    # ENTRADAS
+    'ART00006': 'ENTRADAS',  # AROS DE CEBOLLA
+    'ART00001': 'ENTRADAS',  # CHICKEN NUGGETS
+    'ART00002': 'ENTRADAS',  # FALAFEL
+    'ART00003': 'ENTRADAS',  # HUMMUS
+    'ART00216': 'ENTRADAS',  # HUMMUS Y CARNE
+    'ART00145': 'ENTRADAS',  # MINI PATACON MIXTO
+    'ART00099': 'ENTRADAS',  # MINI PATACON POLLO
+    'ART00280': 'ENTRADAS',  # MONTADITOS
+    'ART00057': 'ENTRADAS',  # QUIPES POLLO
+    'ART00279': 'ENTRADAS',  # QUIPES POLLO Y RES
+    'ART00005': 'ENTRADAS',  # QUIPES RES
+    'ART00004': 'ENTRADAS',  # TEQUENOS
+    # SHAWARMAS Y GYROS
+    'ART00168': 'SHAWARMAS Y GYROS',  # GYRO MIXTO
+    'ART00016': 'SHAWARMAS Y GYROS',  # GYRO POLLO
+    'ART00166': 'SHAWARMAS Y GYROS',  # GYRO RES
+    'ART00010': 'SHAWARMAS Y GYROS',  # SHAWARMA CARNIVORO
+    'ART00009': 'SHAWARMAS Y GYROS',  # SHAWARMA DE LA CASA
+    'ART00304': 'SHAWARMAS Y GYROS',  # SHAWARMA DE LA CASA MIXTO
+    'ART00013': 'SHAWARMAS Y GYROS',  # SHAWARMA FALAFEL/CARNE MIXTO
+    'ART00164': 'SHAWARMAS Y GYROS',  # SHAWARMA FALAFEL/CARNE POLLO
+    'ART00156': 'SHAWARMAS Y GYROS',  # SHAWARMA FALAFEL/CARNE RES
+    'ART00012': 'SHAWARMAS Y GYROS',  # SHAWARMA FULL CRISPY
+    'ART00169': 'SHAWARMAS Y GYROS',  # SHAWARMA HABIBI DE CERDO
+    'ART00126': 'SHAWARMAS Y GYROS',  # SHAWARMA HABIBI MIXTO
+    'ART00011': 'SHAWARMAS Y GYROS',  # SHAWARMA HABIBI POLLO
+    'ART00127': 'SHAWARMAS Y GYROS',  # SHAWARMA HABIBI RES
+    'ART00014': 'SHAWARMAS Y GYROS',  # SHAWARMA ONION
+    'ART00015': 'SHAWARMAS Y GYROS',  # SHAWARMA VEGANO
+    'ART00132': 'SHAWARMAS Y GYROS',  # SHAWARMA CLASICO MIXTO
+    'ART00007': 'SHAWARMAS Y GYROS',  # SHAWARMA CLASICO POLLO
+    'ART00230': 'SHAWARMAS Y GYROS',  # SHAWARMA CLASICO RES
+    'ART00232': 'SHAWARMAS Y GYROS',  # SHAWARMA OCCIDENTAL CERDO
+    'ART00229': 'SHAWARMAS Y GYROS',  # SHAWARMA OCCIDENTAL MIXTO
+    'ART00008': 'SHAWARMAS Y GYROS',  # SHAWARMA OCCIDENTAL POLLO
+    'ART00231': 'SHAWARMAS Y GYROS',  # SHAWARMA OCCIDENTAL RES
+    'ART00022': 'SHAWARMAS Y GYROS',  # PITA CHEESE MIXTO
+    'ART00021': 'SHAWARMAS Y GYROS',  # PITA CHEESE POLLO
+    # AREPAS
+    'ART00325': 'AREPAS',  # AREPA CHISPA
+    'ART00032': 'AREPAS',  # AREPA CIBAENA
+    'ART00030': 'AREPAS',  # AREPA FULL
+    'ART00196': 'AREPAS',  # AREPA PABELLON
+    'ART00033': 'AREPAS',  # AREPA RIQA
+    'ART00028': 'AREPAS',  # LLANERA
+    'ART00190': 'AREPAS',  # PARRILLERA POLLO
+    'ART00031': 'AREPAS',  # PARRILLERA RES
+    'ART00027': 'AREPAS',  # REINA PEPIADA
+    'ART00024': 'AREPAS',  # AREPA CATIRA
+    'ART00026': 'AREPAS',  # AREPA DE QUESO
+    'ART00025': 'AREPAS',  # AREPA MIXTA
+    'ART00023': 'AREPAS',  # AREPA PELUA
+    # CACHAPAS
+    'ART00042': 'CACHAPAS',  # BIG CACHAPA
+    'ART00037': 'CACHAPAS',  # CACHAPA CLASICA
+    'ART00040': 'CACHAPAS',  # CACHAPA DE POLLO
+    'ART00039': 'CACHAPAS',  # CACHAPA DE RES
+    'ART00038': 'CACHAPAS',  # CACHAPA ESPECIAL
+    'ART00041': 'CACHAPAS',  # CACHAPA MIXTA
+    # PATACONES
+    'ART00017': 'PATACONES',  # PATACON DE POLLO
+    'ART00018': 'PATACONES',  # PATACON DE RES
+    'ART00020': 'PATACONES',  # PATACON FULL
+    'ART00019': 'PATACONES',  # PATACON MIXTO
+    # HAMBURGUESAS
+    'ART00263': 'HAMBURGUESAS',  # BACONCHESSEBURGER
+    'ART00168B': 'HAMBURGUESAS',  # KIDS BURGER 2 UND
+    'ART00162': 'HAMBURGUESAS',  # LA EXPLOSIVA
+    'ART00159': 'HAMBURGUESAS',  # LA RIQA DOBLE
+    'ART00167': 'HAMBURGUESAS',  # LA VERDOLAGA
+    'ART00278': 'HAMBURGUESAS',  # VERDOLAGA
+    # ALITAS
+    'ART00269': 'ALITAS',  # ALITAS BBQ
+    'ART00271': 'ALITAS',  # ALITAS BUFFALO
+    'ART00272': 'ALITAS',  # ALITAS COREAN BBQ
+    'ART00268': 'ALITAS',  # ALITAS HONEY MUSTARD
+    'ART00273': 'ALITAS',  # ALITAS PARMESAN GARLIC
+    # PLATOS Y BOWLS
+    'ART00036': 'PLATOS Y BOWLS',  # PLATO PABELLON
+    'ART00034': 'PLATOS Y BOWLS',  # BOWLS ARABE
+    'ART00035': 'PLATOS Y BOWLS',  # BOWLS VENEZOLANO
+    'ART00267': 'PLATOS Y BOWLS',  # ENSALADA CESAR
+    # PARRILLA
+    'ART00291': 'PARRILLA',  # CARNE SALADA MEDIA LIBRA
+    'ART00181': 'PARRILLA',  # CHURRASCO 16ONZ
+    'ART00180': 'PARRILLA',  # CHURRASCO 8OZ
+    'ART00194': 'PARRILLA',  # FLAP MEAT 16ONZ
+    'ART00195': 'PARRILLA',  # FLAP MEAT 8ONZ
+    'ART00187': 'PARRILLA',  # PECHUGA 16ONZ
+    'ART00186': 'PARRILLA',  # PECHUGA AL GRILL 8ONZ
+    'ART00300': 'PARRILLA',  # PECHUGA RIQA
+    'ART00185': 'PARRILLA',  # PICANA 16ONZ
+    'ART00184': 'PARRILLA',  # PICANA 8ONZ
+    # ACOMPAÑANTES
+    'ART00157': 'ACOMPAÑANTES',  # ARROZ BLANCO
+    'ART00298': 'ACOMPAÑANTES',  # CASABE
+    'ART00292': 'ACOMPAÑANTES',  # ENSALADA
+    'ART00183': 'ACOMPAÑANTES',  # PAPAS FRITAS
+    'ART00182': 'ACOMPAÑANTES',  # SERVICIO DE TOSTONES
+    'ART00274': 'ACOMPAÑANTES',  # YUCA FRITA
+    # BEBIDAS
+    'ART00050': 'BEBIDAS',  # MOJITO CHINOLA
+    'ART00051': 'BEBIDAS',  # MOJITO COCO
+    'ART00049': 'BEBIDAS',  # MOJITO FRESA
+    'ART00048': 'BEBIDAS',  # MOJITO LIMON
+    # CERVEZAS
+    'ART00197': 'CERVEZAS',  # CERVEZA 5.0
+    'ART00198': 'CERVEZAS',  # CERVEZA 9.0
+    'ART00071': 'CERVEZAS',  # CERVEZA ALHAMBRA
+    'ART00066': 'CERVEZAS',  # CERVEZA BLUE MOON
+    'ART00076': 'CERVEZAS',  # CERVEZA COORS LIGHT
+    'ART00072': 'CERVEZAS',  # CERVEZA COORS ORIGINAL
+    'ART00044': 'CERVEZAS',  # CERVEZA CORONA
+    'ART00074': 'CERVEZAS',  # CERVEZA HEINEKEN
+    'ART00073': 'CERVEZAS',  # CERVEZA HEINEKEN 0.0
+    'ART00070': 'CERVEZAS',  # CERVEZA MAESTRA
+    'ART00075': 'CERVEZAS',  # CERVEZA MILLER
+    'ART00068': 'CERVEZAS',  # CERVEZA SOL
+    'ART00133': 'CERVEZAS',  # CERVEZA STELLA
+    'ART00282': 'CERVEZAS',  # CERVEZA THE ONE
+    'ART00045': 'CERVEZAS',  # CERVEZA ULTRA MICHELO
+    'ART00283': 'CERVEZAS',  # CORONA CERO
+    'ART00227': 'CERVEZAS',  # MICHELADA
+    'ART00337': 'CERVEZAS',  # MILLER GRANDE
+    'ART00061': 'CERVEZAS',  # MODELO NEGRA
+    'ART00060': 'CERVEZAS',  # MODELO RUBIA
+    'ART00064': 'CERVEZAS',  # PAULANER NEGRA
+    'ART00063': 'CERVEZAS',  # PAULANET RUBIA
+    'ART00056': 'CERVEZAS',  # PRESIDENTE LIGHT
+    'ART00059': 'CERVEZAS',  # PRESIDENTE NORMAL
+    'ART00065': 'CERVEZAS',  # SMIRNOFF ICE APPLE
+    'ART00067': 'CERVEZAS',  # SMIRNOFF ORIGINAL
+    # GIN TONIC
+    'ART00078': 'GIN TONIC',  # BEEFEATER AFRUTADO
+    'ART00079': 'GIN TONIC',  # BEEFEATER ESPECIADO
+    'ART00118': 'GIN TONIC',  # GIBSONS ORANGE
+    'ART00119': 'GIN TONIC',  # GIBSONS PINK
+    'ART00077': 'GIN TONIC',  # GIN TONIC BEEFEATER
+    'ART00124': 'GIN TONIC',  # GIN TONIC BOMBAY
+    'ART00080': 'GIN TONIC',  # GIN TONIC HENDRICKS
+    'ART00125': 'GIN TONIC',  # GIN TONIC TANQUERAY
+    'ART00082': 'GIN TONIC',  # HENDRICKS AFRUTADO
+    'ART00081': 'GIN TONIC',  # HENDRICKS ESPECIADO
+    # TRAGOS DE RON
+    'ART00112': 'TRAGOS DE RON',  # TRAGO BARCELO ANEJO
+    'ART00215': 'TRAGOS DE RON',  # TRAGO BARCELO IMPERIAL
+    'ART00095': 'TRAGOS DE RON',  # TRAGO BRUGAL 1888
+    'ART00098': 'TRAGOS DE RON',  # TRAGO BRUGAL TRIPLE RESERVA
+    'ART00096': 'TRAGOS DE RON',  # TRAGO BRUGAL XV
+    'ART00144': 'TRAGOS DE RON',  # TRAGO DOBLE RERSERVA
+    'ART00103': 'TRAGOS DE RON',  # TRAGO EXTRAVIEJO
+    'ART00093': 'TRAGOS DE RON',  # TRAGO LEYENDA
+    'ART00094': 'TRAGOS DE RON',  # TRAGO SIBONEY 1920
+    # TRAGOS DE WHISKY
+    'ART00107': 'TRAGOS DE WHISKY',  # TRAGO BUCHANNAS
+    'ART00309': 'TRAGOS DE WHISKY',  # TRAGO CHIVA 18
+    'ART00174': 'TRAGOS DE WHISKY',  # TRAGO CHIVAS 12 ANOS
+    'ART00111': 'TRAGOS DE WHISKY',  # TRAGO DE JHONNIE 18 ANOS
+    'ART00171': 'TRAGOS DE WHISKY',  # TRAGO DOUBLE BLACK
+    'ART00176': 'TRAGOS DE WHISKY',  # TRAGO JACK DANIELS
+    'ART00151': 'TRAGOS DE WHISKY',  # TRAGO JOHNNIE BLACK
+    'ART00109': 'TRAGOS DE WHISKY',  # TRAGO JOHNNIE GOLD
+    'ART00116': 'TRAGOS DE WHISKY',  # TRAGO MACALLAN 12 ANOS
+    'ART00106': 'TRAGOS DE WHISKY',  # TRAGO OLD PAR 12 ANOS
+    # TRAGOS DE VODKA
+    'ART00287': 'TRAGOS DE VODKA',  # TRAGO GREY GOOSE
+    'ART00135': 'TRAGOS DE VODKA',  # TRAGO STOLI
+    'ART00288': 'TRAGOS DE VODKA',  # TRAGO VODKA ADSOLUT
+    'ART00137': 'TRAGOS DE VODKA',  # TRAGO VODKA TITOS
+    'ART00296': 'TRAGOS DE VODKA',  # VODKA DE LA CASA
+    # LICORES Y DIGESTIVOS
+    'ART00270': 'LICORES Y DIGESTIVOS',  # DIGESTIVO FRANGELICO
+    'ART00201': 'LICORES Y DIGESTIVOS',  # FERNET BRANCA
+    'ART00316': 'LICORES Y DIGESTIVOS',  # TRAGO BAILEYS
+    'ART00335': 'LICORES Y DIGESTIVOS',  # TRAGO DE SAMBVCA
+    'ART00277': 'LICORES Y DIGESTIVOS',  # TRAGO HENNESSY VSOP
+    # SHOTS
+    'ART00092': 'SHOTS',  # SHOT ALTOS ANEJOS
+    'ART00090': 'SHOTS',  # SHOT ALTOS PLATA
+    'ART00091': 'SHOTS',  # SHOT ALTOS REPOSADOS
+    'ART00088': 'SHOTS',  # SHOT CASA AMIGO BLANCO
+    'ART00087': 'SHOTS',  # SHOT DE CASA AMIGO REPOSADO
+    'ART00086': 'SHOTS',  # SHOT DON JULIO REPOSADO
+    'ART00089': 'SHOTS',  # SHOT HERRADURA ANEJO
+    'ART00085': 'SHOTS',  # SHOT JOSE CUERVO
+    'ART00084': 'SHOTS',  # SHOT TEQUILA PATRON SILVER
+    'ART00142': 'SHOTS',  # SHOT SUMO LIMON
+    'ART00334': 'SHOTS',  # SHOT SAMBVUCA
+    'ART00102': 'SHOTS',  # SHOT DE FIREBALL
+    # BOTELLAS
+    'ART00234': 'BOTELLAS',  # BOTELLA ALTOS REPOSADOS
+    'ART00246': 'BOTELLAS',  # BOTELLA BARCELO GRAN ANEJO
+    'ART00245': 'BOTELLAS',  # BOTELLA BARCELO IMPERIAL
+    'ART00097': 'BOTELLAS',  # BOTELLA BOMBAY
+    'ART00191': 'BOTELLAS',  # BOTELLA BRUGAL 1888
+    'ART00205': 'BOTELLAS',  # BOTELLA BRUGAL EXTRA VIEJO
+    'ART00244': 'BOTELLAS',  # BOTELLA BRUGAL LEYENDA
+    'ART00192': 'BOTELLAS',  # BOTELLA BRUGAL XV
+    'ART00236': 'BOTELLAS',  # BOTELLA CASA AMIGO BLANCO
+    'ART00237': 'BOTELLAS',  # BOTELLA CASA AMIGOREPOSADO
+    'ART00110': 'BOTELLAS',  # BOTELLA CHIVAS 12 ANOS
+    'ART00250': 'BOTELLAS',  # BOTELLA DE BUCHANANS
+    'ART00249': 'BOTELLAS',  # BOTELLA DE MACALLAN
+    'ART00139': 'BOTELLAS',  # BOTELLA DOBLE RESERVA
+    'ART00158': 'BOTELLAS',  # BOTELLA DOUBLE BLACK
+    'ART00100': 'BOTELLAS',  # BOTELLA FIREBALL
+    'ART00147': 'BOTELLAS',  # BOTELLA GOLD LABEL
+    'ART00062': 'BOTELLAS',  # BOTELLA HENNESSY VSOP
+    'ART00105': 'BOTELLAS',  # BOTELLA JACK DANIEL'S
+    'ART00108': 'BOTELLAS',  # BOTELLA JOHNNIE 18 ANOS
+    'ART00248': 'BOTELLAS',  # BOTELLA JOHNNIE BLACK LABEL
+    'ART00247': 'BOTELLAS',  # BOTELLA JOHNNIE DOUBLE BLACK
+    'ART00204': 'BOTELLAS',  # BOTELLA JOSE CUERVO
+    'ART00117': 'BOTELLAS',  # BOTELLA LEYENDA
+    'ART00189': 'BOTELLAS',  # BOTELLA OLD PAR
+    'ART00122': 'BOTELLAS',  # BOTELLA PATRON SILVER
+    'ART00243': 'BOTELLAS',  # BOTELLA SIBONEY 1920
+    'ART00241': 'BOTELLAS',  # BOTELLA SIBONEY ANEJO
+    'ART00240': 'BOTELLAS',  # BOTELLA SIBONEY BLANCO
+    'ART00170': 'BOTELLAS',  # BOTELLA STOLI
+    'ART00123': 'BOTELLAS',  # BOTELLA TANQUERAY
+    'ART00233': 'BOTELLAS',  # BOTELLA TEQUILA ALTO ANEJO
+    'ART00235': 'BOTELLAS',  # BOTELLA TEQUILA ALTO PLATA
+    'ART00238': 'BOTELLAS',  # BOTELLA TEQUILA HERRADURA RE
+    'ART00113': 'BOTELLAS',  # BOTELLA TRIPLE RESERVA
+    'ART00289': 'BOTELLAS',  # BOTELLA VODKA ABSOLUT
+    'ART00290': 'BOTELLAS',  # BOTELLA VODKA GREY GOOSE
+    'ART00177': 'BOTELLAS',  # BOTELLA VODKA TITOS
+    'ART00203': 'BOTELLAS',  # TEQUILA DON JULIO REPOSADO
+    # VINOS Y ESPUMANTES
+    'ART00155': 'VINOS Y ESPUMANTES',  # BOTELLA VINO 689
+    'ART00179': 'VINOS Y ESPUMANTES',  # COPA VINO DE LA CASA
+    'ART00101': 'VINOS Y ESPUMANTES',  # SEGURA VIUDA
+    'ART00253': 'VINOS Y ESPUMANTES',  # BOTELLA 19 CRIMENES CALI RED
+    'ART00254': 'VINOS Y ESPUMANTES',  # BOTELLA DE ESPUMANTE PERLINO
+    'ART00251': 'VINOS Y ESPUMANTES',  # BOTELLA SCARLET
+    'ART00255': 'VINOS Y ESPUMANTES',  # BOTELLA SEGURA VIUDA
+    'ART00154': 'VINOS Y ESPUMANTES',  # BOTELLA VINO 19 CRIMENES
+    'ART00178': 'VINOS Y ESPUMANTES',  # BOTELLA VINO SCARLET
+    'ART00252': 'VINOS Y ESPUMANTES',  # BOTELLA VINO SIX EIGHT NINE
+    'ART00312': 'VINOS Y ESPUMANTES',  # DESCORCHE DE VINO
+    'ART00322': 'VINOS Y ESPUMANTES',  # DESCORCHE HENNESSY
+    # REFRESCOS Y AGUAS
+    'ART00069': 'REFRESCOS Y AGUAS',  # AGUA DASANI
+    'ART00209': 'REFRESCOS Y AGUAS',  # AGUA PERRIER GRANDE
+    'ART00047': 'REFRESCOS Y AGUAS',  # AGUA PERRIER PEQUENA
+    'ART00152': 'REFRESCOS Y AGUAS',  # CARIBIA GINGER
+    'ART00150': 'REFRESCOS Y AGUAS',  # CLAMATO
+    'ART00193': 'REFRESCOS Y AGUAS',  # COCA COLA
+    'ART00367': 'REFRESCOS Y AGUAS',  # COCA COLA 20 ONZAS
+    'ART00149': 'REFRESCOS Y AGUAS',  # GINGER CANADA DRY
+    'ART00172': 'REFRESCOS Y AGUAS',  # RED BULL
+    'ART00332': 'REFRESCOS Y AGUAS',  # SAN PEDEGRINO MEDIANA
+    'ART00265': 'REFRESCOS Y AGUAS',  # SAN PELLEGRINO GRANDE
+    'ART00264': 'REFRESCOS Y AGUAS',  # SAN PELLEGRINO PEQUENA
+    'ART00276': 'REFRESCOS Y AGUAS',  # SANPELLEGRINO ARANCIATA
+    'ART00138': 'REFRESCOS Y AGUAS',  # SEVEN UP
+    'ART00148': 'REFRESCOS Y AGUAS',  # SODA AMARGA
+    # JUGOS Y FROZEN
+    'ART00256': 'JUGOS Y FROZEN',  # FROZZEN FRESA
+    'ART00327': 'JUGOS Y FROZEN',  # FROZZER CHINOLA
+    'ART00326': 'JUGOS Y FROZEN',  # FROZZER LIMON
+    'ART00319': 'JUGOS Y FROZEN',  # JARRA CRAMBERRY 32ONZ
+    'ART00160': 'JUGOS Y FROZEN',  # JARRA CRAMBERRY 12ONZ
+    'ART00323': 'JUGOS Y FROZEN',  # JARRA DE JUGO NARANJA32ONZ
+    'ART00128': 'JUGOS Y FROZEN',  # JARRA JUGO NARANJA 12ONZ
+    'ART00153': 'JUGOS Y FROZEN',  # JUGO MOTTS 10ONZ
+    'ART00104': 'JUGOS Y FROZEN',  # JUGO NATURAL CHINOLA
+    'ART00175': 'JUGOS Y FROZEN',  # JUGO NATURAL FRESA
+    'ART00130': 'JUGOS Y FROZEN',  # JUGO NATURAL LIMON
+    'ART00321': 'JUGOS Y FROZEN',  # MORIR SONANDO CHINOLA
+    # CAFÉ
+    'ART00331': 'CAFÉ',  # CAFE AMERICANO
+    'ART00163': 'CAFÉ',  # CAFE CAPPUCCHINO
+    'ART00199': 'CAFÉ',  # CAFE CON LECHE
+    'ART00328': 'CAFÉ',  # CAFE CORTADITO
+    'ART00330': 'CAFÉ',  # CAFE DOMINICANO
+    'ART00165': 'CAFÉ',  # CAFE ESPRESSO
+    'ART00329': 'CAFÉ',  # CAFE LATTE
+    'ART00366': 'CAFÉ',  # TAZA LECHE
+    # CIGARROS
+    'ART00336': 'CIGARROS',  # CIGARRO REICKY
+}
+
+
+def precio_final(p):
+    # El sistema viejo guardaba la base y redondeaba base × 1.28 al centavo:
+    # 390.62 × 1.28 = 499.99. Si el precio queda a 15 centavos o menos de un
+    # entero y la base no es redonda, el precio buscado es el entero. Los
+    # exactos con centavos (282 × 1.28 = 360.96) se quedan.
+    r = round(p)
+    if p != r and abs(p - r) <= 0.15 and abs(p / 1.28 - round(p / 1.28, 1)) > 0.0005:
+        return float(r)
+    return p
+
+
+def productos():
+    orden = {c: i for i, c in enumerate(CATEGORIA_POR_CODIGO)}
+    cats = {c[0]: c for c in CATEGORIAS}
+    usados = set()
+    ps = []
+    for fuente, archivo, esperados in FUENTES:
+        filas = list(csv.DictReader(open(os.path.join(HERE, archivo), encoding='utf-8')))
+        assert len(filas) == esperados, (archivo, len(filas))
+        for f in filas:
+            code_csv = f['codigo'].strip()
+            if (fuente, code_csv) in OMITIR:
+                usados.add(('omitir', fuente, code_csv))
+                continue
+            code = CODIGO_NUEVO.get((fuente, code_csv), code_csv)
+            nombre_csv = ' '.join(f['nombre'].split())
+            precio_csv = float(f['precio'])
+            costo = float(f['costo'] or 0)
+            categoria = CATEGORIA_POR_CODIGO[code]
+            _, _, area = cats[categoria]
+            assert (f['categoria'] == 'ALIMENTOS') == (area == 'cocina'), (code, categoria)
+            ps.append({
+                'code': code,
+                'code_csv': code_csv,
+                'fuente': fuente,
+                'name': NOMBRES.get(code, nombre_csv),
+                'nombre_csv': nombre_csv,
+                'alias': ALIAS.get(code, ''),
+                'categoria': categoria,
+                'area': area,
+                'precio_csv': precio_csv,
+                'price': precio_final(precio_csv),
+                'cost': costo if costo > 0 else None,
+                'orden': orden[code],
+                'existente': code in EXISTENTES,
+                'duda': DUDAS.get(code, ''),
+            })
+    for k in list(NOMBRES) + list(ALIAS) + list(EXISTENTES) + list(DUDAS):
+        assert any(p['code'] == k for p in ps), f'{k} no está en la lista'
+    assert len(OMITIR) == sum(1 for u in usados if u[0] == 'omitir')
+    assert set(CATEGORIA_POR_CODIGO) == {p['code'] for p in ps}
+    assert {p['categoria'] for p in ps} == {c[0] for c in CATEGORIAS}
+    ps.sort(key=lambda p: p['orden'])
+    pos = {}
+    for p in ps:
+        pos[p['categoria']] = pos.get(p['categoria'], 0) + 1
+        p['posicion'] = pos[p['categoria']]
+    assert len(ps) == 259, len(ps)
+    assert sum(1 for p in ps if p['price'] != p['precio_csv']) == 48
+    return ps
+
+
+def _sin_espacios_raros():
+    for n in NOMBRES.values():
+        assert n == ' '.join(n.split()) and not re.search(r'\dONZ', n), n
+
+
+_sin_espacios_raros()

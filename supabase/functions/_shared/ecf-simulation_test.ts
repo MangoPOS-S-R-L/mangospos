@@ -1,5 +1,14 @@
 import { assert, assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
-import { buildSimulationCases, dgiiPhone, encfFor, encfNumber, SimulationIssuer, SimulationTemplate } from "./ecf-simulation.ts";
+import {
+  buildSimulationCases,
+  dgiiPhone,
+  encfFor,
+  encfNumber,
+  selectSimulationTemplates,
+  simulationCategory,
+  SimulationIssuer,
+  SimulationTemplate,
+} from "./ecf-simulation.ts";
 import { locationCodes, locationName, unitName } from "./dgii-catalogs.ts";
 import { TestSetField } from "./ecf-test-set.ts";
 
@@ -134,4 +143,90 @@ Deno.test("catalogos: provincia y municipio por nombre, y de vuelta en palabras"
   assertEquals(locationName("010100"), "SANTO DOMINGO DE GUZMÁN");
   assertEquals(unitName("43"), "Unidad");
   assertEquals(unitName("999"), null);
+});
+
+// ── Cantidades que pide el portal ───────────────────────────────────────────
+
+const SET = [
+  tpl(1, "E340000000018", { NCFModificado: "E460000000009", CodigoModificacion: "2" }),
+  tpl(2, "E340000000001", { NCFModificado: "E310000000001", CodigoModificacion: "2" }),
+  tpl(3, "E460000000009", {}),
+  tpl(4, "E310000000001", {}),
+  tpl(5, "E310000000005", {}),
+  tpl(6, "E320000000011", { MontoTotal: "40120.00" }),
+  tpl(7, "E320000000006", { MontoTotal: "413785.30" }),
+  tpl(8, "E460000000011", {}),
+];
+
+Deno.test("cantidades: el E32 se cuenta como lo cuenta el portal", () => {
+  assertEquals(SET.map(simulationCategory), ["34", "34", "46", "31", "31", "32rfce", "32", "46"]);
+});
+
+Deno.test("cantidades: 1 de cada uno, la nota con su factura", () => {
+  const r = selectSimulationTemplates(SET, { "31": 1, "32": 1, "32rfce": 1, "34": 1, "46": 1 });
+  assert(r.ok, JSON.stringify(!r.ok && r.errors));
+  assertEquals(r.value.map((t) => t.encf), ["E340000000018", "E460000000009", "E310000000001", "E320000000011", "E320000000006"]);
+});
+
+Deno.test("cantidades: si la factura de la nota no va, la nota pasa a otra del mismo tipo", () => {
+  // Sin E46: la nota que modificaba un E46 no tiene pareja; con 2 notas, la
+  // segunda modifica el E31 elegido.
+  const r = selectSimulationTemplates(SET, { "31": 1, "34": 1, "46": 0 });
+  assert(r.ok, JSON.stringify(!r.ok && r.errors));
+  assertEquals(r.value.map((t) => t.encf), ["E340000000001", "E310000000001"]);
+
+  const moved = selectSimulationTemplates(
+    [tpl(1, "E340000000001", { NCFModificado: "E310000000005" }), tpl(2, "E310000000001", {}), tpl(3, "E310000000005", {})],
+    { "31": 1, "34": 1 },
+  );
+  assert(moved.ok);
+  assertEquals(moved.value[0].fields.find(([c]) => c === "NCFModificado")?.[1], "E310000000001");
+});
+
+Deno.test("cantidades: errores claros", () => {
+  assert(!selectSimulationTemplates(SET, {}).ok);
+  assert(!selectSimulationTemplates(SET, { "31": 3 }).ok); // el set trae 2
+  assert(!selectSimulationTemplates(SET, { "99": 1 }).ok);
+  assert(!selectSimulationTemplates(SET, { "31": 1.5 }).ok);
+  // Una nota cuya factura no tiene a nadie de su tipo.
+  assert(!selectSimulationTemplates(SET, { "34": 1 }).ok);
+});
+
+
+// ── Modelo generico de la DGII ──────────────────────────────────────────────
+
+Deno.test("modelo generico: el set de la DGII sin datos de ningun contribuyente", async () => {
+  const { DGII_SIMULATION_TEMPLATES } = await import("./ecf-simulation-templates.ts");
+  assertEquals(DGII_SIMULATION_TEMPLATES.length, 25);
+  for (const t of DGII_SIMULATION_TEMPLATES) {
+    assertEquals(field(t.fields, "CasoPrueba"), undefined);
+    assertEquals(field(t.fields, "RNCEmisor"), "000000000");
+  }
+  const byCategory = new Map<string, number>();
+  for (const t of DGII_SIMULATION_TEMPLATES) {
+    const c = simulationCategory(t)!;
+    byCategory.set(c, (byCategory.get(c) ?? 0) + 1);
+  }
+  // Lo que pidio el portal la primera vez (4 E31, 2 de casi todo, 4 resumenes).
+  assertEquals(Object.fromEntries(byCategory), {
+    "31": 4, "32": 2, "32rfce": 4, "33": 1, "34": 2, "41": 2, "43": 2, "44": 2, "45": 2, "46": 2, "47": 2,
+  });
+});
+
+Deno.test("modelo generico: 1 de cada uno para un contribuyente nuevo", async () => {
+  const { DGII_SIMULATION_TEMPLATES } = await import("./ecf-simulation-templates.ts");
+  const templates = DGII_SIMULATION_TEMPLATES.map((t) => ({ ...t, fields: [...t.fields] }));
+  const counts = Object.fromEntries(["31", "32", "32rfce", "33", "34", "41", "43", "44", "45", "46", "47"].map((k) => [k, 1]));
+  const picked = selectSimulationTemplates(templates, counts);
+  assert(picked.ok, JSON.stringify(!picked.ok && picked.errors));
+  const r = buildSimulationCases(picked.value, { ...ISSUER, rnc: "131831151" }, "22-10-2026", {});
+  assert(r.ok, JSON.stringify(!r.ok && r.errors));
+  assertEquals(r.value.cases.length, 11);
+  for (const c of r.value.cases) {
+    assertEquals(field(c.fields, "RNCEmisor"), "131831151");
+    assert(c.fields.every(([, v]) => v !== "000000000"), c.encf); // el RNC en blanco del modelo no queda
+  }
+  // Las notas, con una factura de esta tanda.
+  const encfs = new Set(r.value.cases.map((c) => c.encf));
+  for (const c of r.value.cases.filter((c) => c.modifies)) assert(encfs.has(c.modifies!), c.encf);
 });

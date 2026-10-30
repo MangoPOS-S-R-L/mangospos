@@ -372,6 +372,7 @@ abstract final class ReportColumnIds {
   static const subtotal = 'subtotal';
   static const serviceFee = 'service_fee';
   static const total = 'total';
+  static const paymentMethod = 'payment_method';
   static const status = 'status';
   static const taxPrefix = 'tax:';
 }
@@ -875,6 +876,10 @@ abstract final class ReportCatalog {
         'Cargo de servicio del comprobante.', 'doc.service_fee');
     final total = money(ReportColumnIds.total, 'Total',
         'Total facturado. Los anulados no suman.', 'doc.total');
+    final paymentMethod = text(ReportColumnIds.paymentMethod, 'Forma de pago',
+        'Efectivo, tarjeta, transferencia… o Mixto si se cobró con varios '
+        'métodos. Se puede agrupar por ella.',
+        groupable: true);
     final status = ReportColumn(
       id: ReportColumnIds.status,
       label: 'Estado',
@@ -912,6 +917,7 @@ abstract final class ReportCatalog {
       serviceFee,
       total,
       share,
+      paymentMethod,
       status,
       issuedAt,
     ];
@@ -926,8 +932,8 @@ abstract final class ReportCatalog {
           'Cada columna es un campo del comprobante fiscal tal como lo '
           'devuelve el reporte (issued_at, ncf_number, ncf_type, '
           'customer_name, customer_rnc, subtotal, tax_breakdown[], '
-          'service_fee, total, status), más su % del total. Los anulados se '
-          'listan pero no suman.',
+          'service_fee, total, payment_method, status), más su % del total. '
+          'Los anulados se listan pero no suman.',
       totalLabel: (valid) => valid == 1
           ? 'Total de 1 documento válido'
           : 'Total de $valid documentos válidos',
@@ -944,6 +950,7 @@ abstract final class ReportCatalog {
             ...taxIds,
             if (hasServiceFee) ReportColumnIds.serviceFee,
             ReportColumnIds.total,
+            ReportColumnIds.paymentMethod,
             ReportColumnIds.status,
             ReportColumnIds.issuedAt,
           ]),
@@ -963,6 +970,8 @@ abstract final class ReportCatalog {
               ...taxIds,
               if (hasServiceFee) ReportColumnIds.serviceFee,
               ReportColumnIds.total,
+              // El 607 desglosa el monto por forma de pago.
+              ReportColumnIds.paymentMethod,
               ReportColumnIds.status,
             ],
             sortColumn: ReportColumnIds.issuedAt,
@@ -1042,6 +1051,7 @@ abstract final class ReportCatalog {
     final issuedAt = DateTime.tryParse(doc['issued_at']?.toString() ?? '');
     final rnc = doc['customer_rnc']?.toString().trim() ?? '';
     final serviceFee = (doc['service_fee'] as num?)?.toDouble() ?? 0;
+    final paymentMethod = doc['payment_method']?.toString().trim() ?? '';
     return ReportRecord(
       {
         ReportColumnIds.ncfNumber: doc['ncf_number']?.toString() ?? '',
@@ -1059,6 +1069,9 @@ abstract final class ReportCatalog {
           }(),
         ReportColumnIds.serviceFee: serviceFee > 0 ? serviceFee : null,
         ReportColumnIds.total: (doc['total'] as num?)?.toDouble() ?? 0,
+        // Sin pago enlazado (o caché de antes de esta columna) → guion.
+        ReportColumnIds.paymentMethod:
+            paymentMethod.isEmpty ? null : paymentMethod,
         ReportColumnIds.status: voided ? 'Anulado' : 'Activo',
         ReportColumnIds.issuedAt: issuedAt?.toLocal(),
       },

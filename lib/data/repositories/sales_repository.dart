@@ -2383,6 +2383,46 @@ class SalesRepository {
     return (approved: false, approverName: null);
   }
 
+  /// 20261020_0004: el servidor valida el PIN del supervisor que autorizó
+  /// anular o liberar ESTA cuenta y lo deja para el historial (vence en
+  /// 30 min y lo usa la anulación). [operatorEmployeeId] es quien la pidió
+  /// (el mesero con PIN). El PIN no se guarda. `errorCode`
+  /// 'MIGRATION_MISSING' si el servidor todavía no tiene la función.
+  Future<({String? approverName, String? errorCode})> issueOrderVoidApproval({
+    required String orderId,
+    required String approverPin,
+    String? operatorEmployeeId,
+  }) async {
+    try {
+      final result = await _client.rpc(
+        'fn_issue_order_void_approval',
+        params: {
+          'p_order_id': orderId,
+          'p_approver_pin': approverPin,
+          'p_operator_employee_id': operatorEmployeeId,
+        },
+      );
+      if (result is Map && result['approved'] == true) {
+        final name = result['approver_name']?.toString().trim();
+        return (
+          approverName: name == null || name.isEmpty ? null : name,
+          errorCode: null,
+        );
+      }
+      return (
+        approverName: null,
+        errorCode: result is Map
+            ? result['error_code']?.toString() ?? 'APPROVAL_DENIED'
+            : 'APPROVAL_DENIED',
+      );
+    } on PostgrestException catch (e) {
+      if (e.code == 'PGRST202') {
+        return (approverName: null, errorCode: 'MIGRATION_MISSING');
+      }
+      rethrow;
+    }
+  }
+
   /// D1 (20261020_0002): el servidor valida el PIN del supervisor y entrega
   /// una aprobación para borrar ESOS productos ya enviados de ESA cuenta
   /// (vence en 2 h). El PIN no se guarda: en el borrado solo viaja `token`.

@@ -11,7 +11,8 @@
 //   sync_fiscal       → copia RNC y razon social a fiscal_settings (lo que lee la POS)
 //   find_company      → empresas asociadas en Alanube con el RNC del negocio
 //   link_company      { alanube_company_id } — vincula una que ya existe
-//   register_company  { certificate: { filename, content_base64, password } }
+//   register_company  { certificate?: { filename, content_base64, password } }
+//   save_certificate  { certificate } — guarda o reemplaza el .p12 cifrado
 //   save_sequence     { sequence: SequenceInput } — desde el PDF de la DGII
 //   set_ecf_enabled   { enabled } — el mismo switch "Modalidad e-CF" de la POS
 //
@@ -23,14 +24,18 @@
 //                     la DGII: el de pruebas de datos e-CF (`ecf`) o el de
 //                     aprobaciones comerciales (`acecf`), que se reconoce solo.
 //                     Reemplaza los casos cargados de ese tipo.
-//   send_test_set     { certificate, set_kind? } — firma con el .p12 del cliente
+//   send_test_set     { certificate?, set_kind? } — firma con el .p12 del cliente
 //                     y manda a CerteCF los casos pendientes, en lotes de ~30 s:
-//                     si responde `more: true`, el panel vuelve a llamar. El
-//                     certificado no se guarda.
-//   generate_simulation_set → paso 4 ("Pruebas de simulacion e-CF"): arma los e-CF
-//                     con el set de datos aceptado como modelo, los datos reales
-//                     del emisor y e-NCF nuevos. Se manda con send_test_set
-//                     { set_kind: "sim" }.
+//                     si responde `more: true`, el panel vuelve a llamar.
+//                     Sin certificado explícito usa el guardado en la solicitud.
+//   generate_simulation_set { counts } → paso 4 ("Pruebas de simulacion e-CF"):
+//                     arma los e-CF que pide el portal ({"31": 1, "32": 1,
+//                     "32rfce": 1, ...}) con los datos reales del emisor y e-NCF
+//                     nuevos. Modelo: el set de datos de este negocio, el de
+//                     otro negocio con el mismo RNC (sucursales) o, si no hay
+//                     (quien se certifica con proveedor no pasa por las pruebas
+//                     de datos), el set generico de la DGII. Se manda con
+//                     send_test_set { set_kind: "sim" }.
 //   check_test_set    { certificate?, set_kind? } — consulta los trackId en la DGII
 //   test_case_xml     { case_id } → XML firmado de un caso (los E32 < 250 mil
 //                     se suben a mano en el portal de la DGII) y, si es un e-CF,
@@ -44,31 +49,38 @@
 // Solicitud del CLIENTE desde la POS (owner/admin del negocio, o operador):
 //   request_status    → en que va su facturacion electronica
 //   submit_request    { data, details, certificate, contact_name, contact_phone,
-//                       already_authorized, accept_terms }
+//                       already_authorized, accept_terms, accept_certificate_storage? }
 //                     → guarda la solicitud y registra la empresa en Alanube
 //                     `details` (telefono, representante legal, sucursales,
 //                     tipos de e-CF, usuario/clave OFV) es opcional para no
 //                     romper POS viejas; si viene, se exige completo.
+//                     Solo conserva el .p12 si acepta su almacenamiento.
 //
 // La activacion (`business_alanube_settings`) NO vive aqui: la hace
 // `provision-ecf`, que corre el preflight. El panel la llama directo.
 //
 // Todo lo demas es solo para operadores de MangoPOS (`is_platform_operator`).
-// Se escribe con service_role y queda en `noc_audit_log`. El certificado y su contrasena
-// viajan a Alanube en la misma peticion y no se guardan ni se registran.
-// La clave de la Oficina Virtual SI se guarda (el operador la necesita para la
-// certificacion), cifrada con AES-GCM y la llave `ECF_CREDENTIALS_KEY` del
-// entorno: la BD sola no la revela.
+// Se escribe con service_role y queda en `noc_audit_log`. El certificado, su
+// contraseña y la clave de la Oficina Virtual se guardan cifrados con AES-GCM
+// y `ECF_CREDENTIALS_KEY` del entorno: la BD sola no los revela. El .p12 se
+// descifra para firmar en el servidor, nunca se devuelve al navegador.
 
 import { createClient, SupabaseClient } from "https://esm.sh/@supabase/supabase-js@2.45.0";
 import { AlanubeClient, AlanubeError, createAlanubeClient } from "../_shared/alanube-client.ts";
 import { corsPreflight, errorResponse, jsonResponse } from "../_shared/responses.ts";
 import { environmentFromBaseUrl, normalizeRnc, normalizeText } from "../_shared/ecf-preflight.ts";
 import { importSecretKey, openSecret, sealSecret } from "../_shared/secret-box.ts";
+import { CertificateAccessError, certificateFilename, resolveCertificate, sealCertificate } from "../_shared/ecf-certificate.ts";
 import { DgiiCertificationClient, DgiiError, DgiiResult } from "../_shared/dgii-certification.ts";
 import { canonicalSeed, DgiiSigner, loadSigner, securityCode, SignerError, signXml } from "../_shared/dgii-signer.ts";
-import { buildSimulationCases, encfNumber, SimulationTemplate } from "../_shared/ecf-simulation.ts";
+import {
+  buildSimulationCases,
+  encfNumber,
+  selectSimulationTemplates,
+  SimulationTemplate,
+} from "../_shared/ecf-simulation.ts";
 import { buildPrintModel } from "../_shared/ecf-print.ts";
+import { DGII_SIMULATION_TEMPLATES } from "../_shared/ecf-simulation-templates.ts";
 import {
   buildAcecfXml,
   buildEcfXml,
@@ -110,6 +122,7 @@ import {
   summarizeCompany,
   TaxpayerData,
   TaxpayerInput,
+  ValidCertificate,
   validateCertificate,
   validateEnablingXml,
   validateRequestContact,
@@ -136,11 +149,13 @@ const ONBOARDING_COLUMNS =
   "postulation_signed_at, declaration_signed_at, roles_signed_at, dgii_authorized_at, " +
   "requested_at, contact_name, contact_phone, already_authorized, " +
   "phone, legal_rep_name, branches, ecf_types, ofv_user, ofv_password_updated_at, " +
+  "certificate_filename, certificate_updated_at, " +
   "test_set_filename, test_set_loaded_at, approval_set_filename, approval_set_loaded_at, " +
   "simulation_set_generated_at, simulation_sequences, " +
   "dgii_test_token_expires_at, created_at, updated_at";
 // `ofv_password_enc` (la clave cifrada) NO va en ONBOARDING_COLUMNS: solo la lee
-// reveal_ofv_password. Tampoco `dgii_test_token_enc`: solo la usa el set de pruebas.
+// reveal_ofv_password. Tampoco `dgii_test_token_enc` ni `certificate_enc`:
+// solo se leen para autenticar y firmar en el servidor.
 
 const TEST_CASE_COLUMNS =
   "id, kind, position, case_id, ecf_type, encf, total, via, modifies, status, track_id, security_code, " +
@@ -173,12 +188,16 @@ interface RequestBody {
   xml?: Omit<EnablingXmlInput, "kind">;
   file?: { filename?: string; content_base64?: string };
   set_kind?: string;
+  /** Simulacion: cuantos e-CF de cada tipo pide el portal ({"31": 1, "32rfce": 1...}). */
+  counts?: Record<string, unknown>;
   case_id?: string;
   authorized?: boolean;
   contact_name?: string;
   contact_phone?: string;
   already_authorized?: boolean;
   accept_terms?: boolean;
+  /** Las POS anteriores prometían no conservar el certificado. */
+  accept_certificate_storage?: boolean;
 }
 
 interface OnboardingRow extends TaxpayerData {
@@ -200,6 +219,8 @@ interface OnboardingRow extends TaxpayerData {
   ecf_types: string[] | null;
   ofv_user: string | null;
   ofv_password_updated_at: string | null;
+  certificate_filename: string | null;
+  certificate_updated_at: string | null;
   test_set_filename: string | null;
   test_set_loaded_at: string | null;
   approval_set_filename: string | null;
@@ -334,6 +355,8 @@ Deno.serve(async (req: Request) => {
         return await actionLinkCompany(ctx);
       case "register_company":
         return await actionRegisterCompany(ctx);
+      case "save_certificate":
+        return await actionSaveCertificate(ctx);
       case "save_sequence":
         return await actionSaveSequence(ctx);
       case "set_ecf_enabled":
@@ -611,8 +634,28 @@ async function actionRegisterCompany(ctx: Ctx): Promise<Response> {
   return jsonResponse({ ok: true, onboarding: saved, company: summarizeCompany(created) });
 }
 
+/** La carga manual recupera solicitudes anteriores que no conservaron el .p12. */
+async function actionSaveCertificate(ctx: Ctx): Promise<Response> {
+  const { service, businessId, userId, body } = ctx;
+  const result = validateCertificate(body.certificate ?? {});
+  if (!result.ok) throw new HttpError(422, "invalid_certificate", result.errors.join(" "), result.errors);
+  // No reemplazar un certificado utilizable por un archivo o clave erróneos.
+  await signerOrThrow(result.value);
+  const key = await credentialsKeyOrThrow();
+  const current = await loadOnboarding(service, businessId);
+  const certificate = await certificateWrite(key, result.value, businessId);
+  if (!(await audit(service, userId, businessId, "save_certificate", {
+    certificate_file: certificate.certificate_filename,
+    replacing: !!current?.certificate_updated_at,
+  }))) {
+    throw new HttpError(500, "audit_failed", "No se pudo registrar la carga; el certificado no se guardó.");
+  }
+  const saved = await upsertOnboarding(service, businessId, userId, current, certificate);
+  return jsonResponse({ ok: true, onboarding: saved });
+}
+
 /**
- * Da de alta la empresa en Alanube con el certificado de `ctx.body.certificate`
+ * Da de alta la empresa en Alanube con el certificado enviado o guardado.
  * y guarda el ULID. La usan el operador (register_company) y la solicitud del
  * cliente (submit_request). Lanza HttpError con codigo: incomplete_data,
  * already_linked, invalid_certificate, company_exists, alanube_rejected...
@@ -621,7 +664,7 @@ async function registerCompany(
   ctx: Ctx,
   current: OnboardingRow | null,
 ): Promise<{ saved: OnboardingRow; created: AssociatedCompany & Record<string, unknown> }> {
-  const { service, businessId, userId, body } = ctx;
+  const { service, businessId, userId } = ctx;
 
   const data = validateTaxpayer(current ?? {}, { forRegistration: true });
   if (!data.ok) throw new HttpError(409, "incomplete_data", data.errors.join(" "), data.errors);
@@ -640,8 +683,7 @@ async function registerCompany(
     });
   }
 
-  const cert = validateCertificate(body.certificate ?? {});
-  if (!cert.ok) throw new HttpError(422, "invalid_certificate", cert.errors.join(" "), cert.errors);
+  const cert = await certificateFor(ctx);
 
   const secret = Deno.env.get("ALANUBE_WEBHOOK_SECRET");
   if (!secret) {
@@ -667,7 +709,7 @@ async function registerCompany(
     const res = await alanube.request<Record<string, unknown>>({
       method: "POST",
       path: "/company",
-      body: buildCompanyPayload(data.value, cert.value, buildWebhooks(WEBHOOK_URL, secret)),
+      body: buildCompanyPayload(data.value, cert, buildWebhooks(WEBHOOK_URL, secret)),
       // Alanube prueba el webhook durante el alta.
       timeoutMs: 60_000,
     });
@@ -691,7 +733,7 @@ async function registerCompany(
     });
     await audit(service, userId, businessId, "register_company", {
       alanube_company_id: created.id,
-      certificate_file: body.certificate?.filename ?? null,
+      certificate_file: certificateFilename(cert),
       certificate_issuer: created.certificate?.issuerName ?? null,
       certificate_end_date: created.certificate?.endDate ?? null,
     });
@@ -1043,6 +1085,49 @@ async function signerOrThrow(cert: { content: string; password: string }): Promi
   return signer;
 }
 
+/** Nunca seleccionar el bundle cifrado al construir status ni request_status. */
+async function certificateFor(ctx: Ctx): Promise<ValidCertificate> {
+  const { service, businessId, userId, body } = ctx;
+  try {
+    const resolved = await resolveCertificate(
+      body.certificate,
+      async () => {
+        const { data, error } = await service
+          .from("ecf_onboarding")
+          .select("certificate_enc")
+          .eq("business_id", businessId)
+          .maybeSingle();
+        if (error) throw new HttpError(500, "db_error", "No se pudo leer el certificado guardado.", error.message);
+        return (data as { certificate_enc: string | null } | null)?.certificate_enc ?? null;
+      },
+      credentialsKeyOrThrow,
+      businessId,
+    );
+    if (resolved.stored && !(await audit(service, userId, businessId, "use_saved_certificate", {
+      for_action: body.action,
+      certificate_file: certificateFilename(resolved.certificate),
+    }))) {
+      throw new HttpError(500, "audit_failed", "No se pudo registrar el uso del certificado guardado.");
+    }
+    return resolved.certificate;
+  } catch (e) {
+    if (!(e instanceof CertificateAccessError)) throw e;
+    const status = e.code === "certificate_not_found" ? 404 : e.code === "invalid_certificate" ? 422 : 500;
+    throw new HttpError(status, e.code, e.message);
+  }
+}
+
+async function certificateWrite(key: CryptoKey, cert: ValidCertificate, businessId: string): Promise<OnboardingWrite> {
+  return {
+    certificate_filename: certificateFilename(cert),
+    certificate_updated_at: new Date().toISOString(),
+    certificate_enc: await sealCertificate(key, cert, businessId),
+    // Una renovación debe autenticarse con el certificado nuevo.
+    dgii_test_token_enc: null,
+    dgii_test_token_expires_at: null,
+  };
+}
+
 function tokenContext(businessId: string): string {
   return `${businessId}:dgii-test-token`;
 }
@@ -1282,8 +1367,7 @@ async function actionImportTestSet(ctx: Ctx): Promise<Response> {
 async function actionSendTestSet(ctx: Ctx): Promise<Response> {
   const { service, businessId, userId, body } = ctx;
   const kind = setKindOf(body.set_kind);
-  const cert = validateCertificate(body.certificate ?? {});
-  if (!cert.ok) throw new HttpError(422, "invalid_certificate", cert.errors.join(" "), cert.errors);
+  const cert = await certificateFor(ctx);
 
   const cases = await loadTestCases(service, businessId, kind);
   if (cases.length === 0) {
@@ -1304,7 +1388,7 @@ async function actionSendTestSet(ctx: Ctx): Promise<Response> {
 
   const started = Date.now();
   const outOfTime = () => Date.now() - started > TEST_SET_SEND_BUDGET_MS;
-  const signer = await signerOrThrow(cert.value);
+  const signer = await signerOrThrow(cert);
   const dgii = new DgiiCertificationClient();
   // Los lotes siguientes reusan la sesion de la DGII (dura ~1 h).
   const token = await storedDgiiToken(service, businessId) ??
@@ -1391,16 +1475,21 @@ async function actionCheckTestSet(ctx: Ctx): Promise<Response> {
     const dgii = new DgiiCertificationClient();
     let token = await storedDgiiToken(service, businessId);
     if (!token) {
-      if (!body.certificate) {
-        throw new HttpError(
-          409,
-          "dgii_session_expired",
-          "La sesion con la DGII vencio: elige el certificado otra vez para consultar.",
-        );
+      let cert: ValidCertificate;
+      try {
+        cert = await certificateFor(ctx);
+      } catch (e) {
+        if (e instanceof HttpError && e.code === "certificate_not_found") {
+          // Compatibilidad con paneles anteriores: permite la carga manual.
+          throw new HttpError(
+            409,
+            "dgii_session_expired",
+            "La sesion con la DGII vencio: carga el certificado del contribuyente para consultar.",
+          );
+        }
+        throw e;
       }
-      const cert = validateCertificate(body.certificate);
-      if (!cert.ok) throw new HttpError(422, "invalid_certificate", cert.errors.join(" "), cert.errors);
-      token = await authenticateDgii(dgii, await signerOrThrow(cert.value), service, businessId);
+      token = await authenticateDgii(dgii, await signerOrThrow(cert), service, businessId);
     }
     await refreshTrackIds(cases, dgii, token, service, businessId, outOfTime);
   }
@@ -1439,38 +1528,112 @@ async function actionTestCaseXml(ctx: Ctx): Promise<Response> {
   });
 }
 
+interface RncFamily {
+  /** Otros negocios con el mismo RNC (sucursales del mismo contribuyente). */
+  businessIds: string[];
+  /** e-NCF que ya usaron (sets de datos y de simulacion). */
+  usedEncf: Array<{ ecf_type: string; encf: string }>;
+  sequences: Array<Record<string, number>>;
+}
+
+async function rncFamily(service: SupabaseClient, businessId: string, rnc: string): Promise<RncFamily> {
+  const { data, error } = await service
+    .from("ecf_onboarding")
+    .select("business_id, simulation_sequences")
+    .eq("rnc", rnc)
+    .neq("business_id", businessId);
+  if (error) throw new HttpError(500, "db_error", "No se pudieron leer los otros negocios del RNC", error.message);
+  const rows = (data ?? []) as Array<{ business_id: string; simulation_sequences: Record<string, number> | null }>;
+  const businessIds = rows.map((r) => r.business_id);
+  let usedEncf: RncFamily["usedEncf"] = [];
+  if (businessIds.length > 0) {
+    const { data: used, error: usedErr } = await service
+      .from("ecf_test_set_cases")
+      .select("ecf_type, encf")
+      .in("business_id", businessIds)
+      .in("kind", ["ecf", "sim"]);
+    if (usedErr) throw testSetDbError(usedErr, "No se pudieron leer los e-NCF ya usados del RNC");
+    usedEncf = (used ?? []) as RncFamily["usedEncf"];
+  }
+  return { businessIds, usedEncf, sequences: rows.map((r) => r.simulation_sequences ?? {}) };
+}
+
+type SimulationModels = SimulationTemplate[] & { source: string };
+
+/**
+ * Modelo de la simulacion: el set de datos de este negocio; si no lo tiene, el
+ * del negocio con el mismo RNC que mas casos tenga aceptados (los pasos 2 y 3
+ * se pudieron hacer desde otra sucursal); si tampoco, el set generico de la
+ * DGII (quien se certifica con proveedor pasa directo a la simulacion).
+ */
+async function simulationTemplates(
+  service: SupabaseClient,
+  businessId: string,
+  family: RncFamily,
+): Promise<SimulationModels> {
+  const tag = (list: SimulationTemplate[], source: string) => Object.assign(list, { source }) as SimulationModels;
+
+  const own = await loadTestCases(service, businessId, "ecf");
+  if (own.length > 0) return tag(own as unknown as SimulationTemplate[], "own");
+
+  if (family.businessIds.length > 0) {
+    const { data, error } = await service
+      .from("ecf_test_set_cases")
+      .select("business_id, position, ecf_type, encf, status, fields")
+      .in("business_id", family.businessIds)
+      .eq("kind", "ecf")
+      .order("position");
+    if (error) throw testSetDbError(error, "No se pudo leer el set de datos de las otras sucursales");
+    const rows = (data ?? []) as Array<SimulationTemplate & { business_id: string; status: string }>;
+    const score = new Map<string, number>();
+    for (const r of rows) {
+      score.set(r.business_id, (score.get(r.business_id) ?? 0) + (r.status === "accepted" || r.status === "conditional" ? 1 : 0));
+    }
+    const best = [...score.entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
+    if (best) return tag(rows.filter((r) => r.business_id === best), `business:${best}`);
+  }
+
+  return tag(DGII_SIMULATION_TEMPLATES.map((t) => ({ ...t, fields: [...t.fields] })), "dgii");
+}
+
 /**
  * Paso 4: e-CF de simulacion con el set de datos aceptado como modelo. Volver a
  * generar reemplaza los casos y SIEMPRE usa e-NCF nuevos.
  */
 async function actionGenerateSimulationSet(ctx: Ctx): Promise<Response> {
-  const { service, businessId, userId } = ctx;
+  const { service, businessId, userId, body } = ctx;
   const onboarding = await loadOnboarding(service, businessId);
   if (!onboarding?.rnc || !onboarding.legal_name || !onboarding.fiscal_address) {
     throw new HttpError(409, "incomplete_data", "Faltan el RNC, la razon social o la direccion fiscal del contribuyente.");
   }
-  const templates = await loadTestCases(service, businessId, "ecf");
-  if (templates.length === 0) {
-    throw new HttpError(
-      409,
-      "no_test_set",
-      "La simulacion se arma con el set de pruebas de e-CF que acepto la DGII: cargalo primero (paso 2).",
-    );
-  }
+  const rnc = normalizeRnc(onboarding.rnc);
+  const family = await rncFamily(service, businessId, rnc);
+  const templates = await simulationTemplates(service, businessId, family);
   const current = await loadTestCases(service, businessId, "sim");
+  // Sin cantidades (panel viejo) va el set completo, como antes.
+  let models = templates as unknown as SimulationTemplate[];
+  if (body.counts && typeof body.counts === "object") {
+    const picked = selectSimulationTemplates(models, body.counts);
+    if (!picked.ok) throw new HttpError(422, "invalid_counts", picked.errors.join(" "), picked.errors);
+    models = picked.value;
+  }
 
   // Primer numero libre por tipo: despues de todo lo ya usado, aunque se haya borrado.
   const next: Record<string, number> = {};
   const bump = (type: string, n: number) => {
     next[type] = Math.max(next[type] ?? 1, n + 1);
   };
-  for (const c of [...templates, ...current]) bump(c.ecf_type, encfNumber(c.encf));
-  for (const [type, n] of Object.entries(onboarding.simulation_sequences ?? {})) bump(type, Number(n));
+  // La DGII cuenta los e-NCF por RNC: tambien lo que usaron otros negocios
+  // (sucursales) del mismo contribuyente.
+  for (const c of [...templates, ...current, ...family.usedEncf]) bump(c.ecf_type, encfNumber(c.encf));
+  for (const seq of [onboarding.simulation_sequences ?? {}, ...family.sequences]) {
+    for (const [type, n] of Object.entries(seq)) bump(type, Number(n));
+  }
 
   const built = buildSimulationCases(
-    templates as unknown as SimulationTemplate[],
+    models,
     {
-      rnc: normalizeRnc(onboarding.rnc),
+      rnc,
       legalName: onboarding.legal_name,
       tradeName: onboarding.trade_name ?? null,
       address: onboarding.fiscal_address,
@@ -1510,6 +1673,7 @@ async function actionGenerateSimulationSet(ctx: Ctx): Promise<Response> {
   const saved = await loadOnboarding(service, businessId);
 
   await audit(service, userId, businessId, "generate_simulation_set", {
+    template_source: templates.source,
     cases: cases.length,
     encf: cases.map((c) => c.encf),
     replaced: current.map((c) => ({ encf: c.encf, status: c.status })),
@@ -1625,14 +1789,15 @@ async function actionSubmitRequest(ctx: Ctx): Promise<Response> {
     ...(cert.ok ? [] : cert.errors),
     ...(body.accept_terms === true ? [] : ["Falta autorizar a MangoPOS a registrar tu certificado."]),
   ];
-  if (errors.length > 0 || !data.ok || !contact.ok || (details && !details.ok)) {
+  if (errors.length > 0 || !data.ok || !contact.ok || !cert.ok || (details && !details.ok)) {
     throw new HttpError(422, "invalid_request", errors.join(" "), errors);
   }
 
-  // Sin la llave no se guarda nada: mejor fallar antes que perder la clave o
-  // registrar la empresa sin ella.
+  // Las POS antiguas no autorizaban guardar el certificado. Mantienen su
+  // flujo anterior; las nuevas lo conservan para firmar desde el panel.
   const newOfvPassword = details?.value.ofv_password ?? null;
-  const ofvKey = newOfvPassword ? await credentialsKeyOrThrow() : null;
+  const saveCertificate = body.accept_certificate_storage === true;
+  const credentialsKey = newOfvPassword || saveCertificate ? await credentialsKeyOrThrow() : null;
 
   const { data: settings, error: settingsErr } = await service
     .from("business_alanube_settings")
@@ -1656,9 +1821,13 @@ async function actionSubmitRequest(ctx: Ctx): Promise<Response> {
   // en el panel y le da seguimiento.
   const now = new Date().toISOString();
   const d = details?.value ?? null;
+  const savedCertificate = saveCertificate && credentialsKey
+    ? await certificateWrite(credentialsKey, cert.value, businessId)
+    : null;
   const saved = await upsertOnboarding(service, businessId, userId, current, {
     ...data.value,
     ...contact.value,
+    ...(savedCertificate ?? {}),
     already_authorized: body.already_authorized === true,
     ...(d
       ? {
@@ -1669,9 +1838,9 @@ async function actionSubmitRequest(ctx: Ctx): Promise<Response> {
         ofv_user: d.ofv_user,
       }
       : {}),
-    ...(newOfvPassword && ofvKey
+    ...(newOfvPassword && credentialsKey
       ? {
-        ofv_password_enc: await sealSecret(ofvKey, newOfvPassword, businessId),
+        ofv_password_enc: await sealSecret(credentialsKey, newOfvPassword, businessId),
         ofv_password_updated_at: now,
       }
       : {}),
@@ -1683,6 +1852,7 @@ async function actionSubmitRequest(ctx: Ctx): Promise<Response> {
     already_authorized: body.already_authorized === true,
     contact_name: contact.value.contact_name,
     certificate_file: body.certificate?.filename ?? null,
+    certificate_saved: !!savedCertificate,
     legal_rep_name: d?.legal_rep_name ?? null,
     ecf_types: d?.ecf_types ?? null,
     branches: d?.branches.length ?? null,
@@ -1854,7 +2024,7 @@ function credentialsKeyOrThrow(): Promise<CryptoKey> {
     throw new HttpError(
       500,
       "config_error",
-      "El servidor no tiene ECF_CREDENTIALS_KEY para guardar la clave de la Oficina Virtual.",
+      "El servidor no tiene ECF_CREDENTIALS_KEY para guardar las credenciales y el certificado.",
     );
   }
   credentialsKey ??= importSecretKey(raw).catch((e) => {
@@ -1956,7 +2126,7 @@ async function loadOnboarding(service: SupabaseClient, businessId: string): Prom
       throw new HttpError(
         500,
         "migration_missing",
-        "Faltan migraciones de ecf_onboarding (20260917_0003, 20260917_0006, 20261008_0001, 20261008_0003, 20261009_0002 y/o 20261009_0003).",
+        "Faltan migraciones de ecf_onboarding (20260917_0003, 20260917_0006, 20261008_0001, 20261008_0003, 20261009_0002, 20261009_0003 y/o 20261027_0001).",
       );
     }
     throw new HttpError(500, "db_error", "No se pudo leer el alta e-CF", error.message);
@@ -1964,8 +2134,12 @@ async function loadOnboarding(service: SupabaseClient, businessId: string): Prom
   return data as unknown as OnboardingRow | null;
 }
 
-/** Lo que se escribe: la fila mas la clave cifrada, que nunca se lee de vuelta. */
-type OnboardingWrite = Partial<OnboardingRow> & { ofv_password_enc?: string };
+/** Los secretos escritos no forman parte del estado que se lee de vuelta. */
+type OnboardingWrite = Partial<OnboardingRow> & {
+  ofv_password_enc?: string;
+  certificate_enc?: string;
+  dgii_test_token_enc?: string | null;
+};
 
 async function upsertOnboarding(
   service: SupabaseClient,

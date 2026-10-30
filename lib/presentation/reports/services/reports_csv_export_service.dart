@@ -159,6 +159,7 @@ class ReportsCsvExportService {
         'Subtotal',
         ...taxLabels,
         'Total',
+        'Forma de pago',
         'Estado',
         'Fecha',
       ]);
@@ -181,6 +182,7 @@ class ReportsCsvExportService {
             return amount > 0 ? amount.toStringAsFixed(2) : '0.00';
           }),
           ((doc['total'] as num?)?.toDouble() ?? 0).toStringAsFixed(2),
+          doc['payment_method']?.toString() ?? '',
           (doc['status']?.toString() ?? 'active') == 'active'
               ? 'Activo'
               : 'Anulado',

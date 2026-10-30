@@ -1,0 +1,1 @@
+{"nodes": [{"id": "users_cristiangomez_dev_mangospos_sales_module_prd2_rollback_migrations_01_unlink_service_fee_sql", "label": "01_unlink_service_fee.sql", "file_type": "code", "source_file": "Sales-Module-PRD2/rollback/migrations/01_unlink_service_fee.sql", "source_location": null}], "edges": []}

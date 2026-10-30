@@ -1,0 +1,124 @@
+-- ============================================================================
+-- ROLLBACK de IMPORT_COMPLETO.sql — tienda de bebidas
+-- Business 5e5b2fb6-04cf-482c-adbf-4fa6418977c6
+--
+-- ⚠ ARCHIVO GENERADO por build_import_5e5b2fb6.py desde _tpl_rollback.sql.
+-- ============================================================================
+--
+-- Borra los 371 productos del reporte (emparejados por sku), sus insumos,
+-- su existencia inicial y las categorías que queden vacías.
+-- NO toca los productos e insumos que ya existían antes de la carga (EXISTENTES
+-- en el .py, sacados del diagnóstico): esos quedan como la carga los dejó.
+-- NO borra el menú ni la bodega, y NO regresa inventory_mode a 'none'.
+--
+-- ⚠ ABORTA SI YA SE VENDIÓ. order_items.product_id es ON DELETE RESTRICT: un
+--   producto con ventas no se borra sin romper el histórico. Desactívalo.
+-- ⚠ ABORTA si algún insumo ya tiene movimientos que no son la existencia
+--   inicial de esta carga (venta, compra, ajuste, conteo) o si lo usa otro
+--   producto.
+-- ============================================================================
+
+begin;
+
+create temp table _p5e5_skus (sku text primary key) on commit drop;
+
+insert into _p5e5_skus (sku)
+select unnest(string_to_array(
+  '4014086096303,4014086096365,4014086096334,4014086096518,74628711,7468973200200,7468973200194,4054500119324,08787337,071990320003,08784039,4066600303336,4066600060741,7501064199141,08780936,7503044233180,7503034941200,7501064196850,7503034941217,74601325-CUBETAZO,74621774-CUBETAZO,7401000702056,8712000030582,8712000900045,072890004994,5411616004668,7422110104967,01834622,034100005528,034100005696,034100005610,03456217,75031589,75031602,7463172803689,74601127,74601325,4101120015106,7463172803764,74653294,74601561,74604104,7463172803665,74621774,74601554,74621767,7463172803672,8711574550243,BARCELO-QR-2,BARCELO-QR-1,7461323129480,7461323129565,7461323129442,BARCELO-QR-3,BARCELO-QR-5,7461323129350,BARCELO-QR-4,7461323129459,7461323129138,7461281118120,7460855230206,74624201,74620708,7460855238967,7460855233498,7460855234976,7460855234938,7460855234983,7460855234990,7460855208694,7460855233269,7460855238066,7460855235256,7460855235263,7460855235270,7460736960178,7460736960307,7460855233498-OFERTA,7461323129411,7461323129541-B,7461323129800,7461323129824,7461323129565-B,7461323129541,BARCELO-QR-6,5010106111451,5000196005921,50196166,50196135,50196838,5000196002807,50196388,5000196007345,5000196003774,5000196007246,5000196006539,080432400463,5000299225028,WCR08,5000299211243,080432400388,080432400395,5000277000500,5000277001200,7640330384178,7640330381207,5000277005130,080480230036,7640171038308,6L280007,080432100783,080432400661,5000299609354,5000267197630,082184001172,082184000335,082184090466,5000267024608,5000267096261,5000267014609,5000267197845,5000267190136,5000267190150,5000267196237,5000267114279,5000267116419,5000267199467,5000267014203,7460522300553,7460522300782,74698813,7460736910296,5010752001281,7460736910029,7460736910036,5000281078007,5000281004020,5000281003160,5000281033280,5000281033341,5000281082165,080432402771,2SSB1902,5000299280140,5000267022802,5000267165806,5010752000307,5010677800792,080480989347,7312040017010,835229000605,7312040017508,7462324240211,5010103937009,3011938005514,7640175741099,8410414000466,080480280000,080480280031,5010677850100,4750021000102,4750021000041,4750021000157,811751020076,4750021001789,619947000020,674545000858,744607002295-SHOT,7702835003005,7501035013230,7501035010192,856724006015,856724006114,856724006213,7506064300344,674545001084,674545000827,674545000841,744607002301,744607002295,7501035042322,721733005901,721733005888,721733000036,8002230000302,658325189155-B,5011013100132,086767704566,7466527159783,080480002923,088004144739,088004144722,088004146689,1210000105769,8004160660304,5000299618264,5000299618073,7640175745998,3018300000245,3245990250203,3245990901013,3245990269106,7461592130965,7461592130088,7460736905469,7460736905544,089540448992,658325189155,7464518425534,7462324240624,7462324240631,9501007301509,3024482270109,012354009127,085000001868,085000001882,085000022030,085000001875,7804320303178,8427894027753,8427894027746,3500610085338,3500610093708,3185370773017,3185370729960,7460736908408,8427894026756,8427894026503,8427894026497,012354001688,085000032145,085000017746,085000006986,085000006993,085000004852,085000006986-B,085000004623,7804320985633,607054112019,607054110176,7804350008944,7804350008937,7804320559001,7804320508009,7804320706009,7804320628165,7460736980114,7460736980480,7804320975009,8437005373099,8413423111239,051497322618,7460736980107,7460736980206,850035474082,850035474037,850035474068,850035474051,850035474105,850035474006,849806002319,849806001756,849806005334,849806001855,849806005273,849806002746,849806001220,849806001206,849806004962,849806005617,849806005679,7322006112420,082000803317,082000727477,764009800312,764009013118,082000723844,082000789727,7463172803320,7463172803856,07844508,07811102,07811403,7465383000307,049000081411,049000057638,049000057676,049000057669,049000550412,049000057683,7460548000130,7460548000154,7460548000161,070847891727,070847029106,070847897095,7463172803290,9002490212148,9002490204006,9002490266288,9002490206710,7463172803528,7463172803559,7463172803467,7463172803580,7463172803344,049000031577,049000057690,7702354254070,7702354253776,7702354253783,7702354255077,7702354253769,031200342430,041331027878,041331021951,041331027854,7467534020752,041580810009,01484035,031200200006,8410707004041,031200009906,01489438,070491060241,014800000320,014800000344,024474007181,850030882783,7460199590585,049000409772,016571940348,07478341,8002270696831,ENIQUILLO,7462826108040,055000201353,8002270726828,041508221450,607766541213,7406007092315,760573079963,760573079956,7406007091578,7702133445101,7702133445118,760573094133,760573080730,750894671199,760573094126,760573091354,7462810126043,7465603183834,038000846748,038000846731,038000846755,7622201776602,7622201776664,7622202395130,7622202394799,7622202395536,7622201776572,7462810126005,2315027000482,737787949320,7468572211201,7468572211218,7468572211201-B,7468572200014,070330909229,4584156584417', ','))
+except
+select unnest(string_to_array('7462810126043', ','));
+
+do $$
+declare
+  v_business uuid := '5e5b2fb6-04cf-482c-adbf-4fa6418977c6';
+  v_nota     text := 'Existencia inicial del reporte del sistema anterior (28/10/2026)';
+  v_n        int;
+  v_list     text;
+  v_items    int;
+  v_insumos  int;
+begin
+  create temp table _p5e5_ids on commit drop as
+  select mi.id, mi.name
+  from public.menu_items mi
+  join _p5e5_skus s on s.sku = mi.sku
+  where mi.business_id = v_business;
+
+  create temp table _p5e5_insumos on commit drop as
+  select ii.id, ii.name
+  from public.inventory_items ii
+  join _p5e5_skus s on s.sku = ii.sku
+  where ii.business_id = v_business;
+
+  -- 1) Nada vendido.
+  select count(*), string_agg(i.name, ', ')
+    into v_n, v_list
+  from _p5e5_ids i
+  where exists (select 1 from public.order_items oi where oi.product_id = i.id);
+
+  if v_n > 0 then
+    raise exception
+      'ABORTADO: % productos ya tienen ventas (%). Borrarlos rompería el '
+      'histórico. Desactívalos en vez de borrarlos.', v_n, v_list;
+  end if;
+
+  -- 2) Los insumos solo tienen la existencia inicial de esta carga.
+  select count(distinct s.id), string_agg(distinct s.name, ', ')
+    into v_n, v_list
+  from _p5e5_insumos s
+  join public.inventory_movements m on m.item_id = s.id
+  where not (coalesce(m.reference_type, '') = 'initial_stock'
+             and coalesce(m.notes, '') like v_nota || '%');
+
+  if v_n > 0 then
+    raise exception
+      'ABORTADO: % insumos ya tienen movimientos además de la existencia '
+      'inicial (%). Hay historia de inventario que se perdería.', v_n, v_list;
+  end if;
+
+  -- 3) Ningún producto fuera de la carga usa esos insumos.
+  select string_agg(distinct s.name, ', ')
+    into v_list
+  from _p5e5_insumos s
+  join public.menu_items mi on mi.inventory_item_id = s.id
+  where mi.id not in (select id from _p5e5_ids);
+
+  if v_list is not null then
+    raise exception
+      'ABORTADO: otros productos usan los insumos %. Quítaselos primero.', v_list;
+  end if;
+
+  -- 4) Productos, con sus vínculos.
+  delete from public.menu_item_links       x using _p5e5_ids i where x.item_id      = i.id;
+  delete from public.menu_item_print_areas x using _p5e5_ids i where x.menu_item_id = i.id;
+  delete from public.menu_item_taxes       x using _p5e5_ids i where x.item_id      = i.id;
+  delete from public.menu_items           mi using _p5e5_ids i where mi.id          = i.id;
+  get diagnostics v_items = row_count;
+
+  -- 5) Insumos, su existencia y su movimiento inicial.
+  delete from public.inventory_stock     st using _p5e5_insumos s where st.item_id = s.id;
+  delete from public.inventory_movements  m using _p5e5_insumos s
+   where m.item_id = s.id
+     and m.reference_type = 'initial_stock'
+     and m.notes like v_nota || '%';
+  delete from public.inventory_items     ii using _p5e5_insumos s where ii.id      = s.id;
+  get diagnostics v_insumos = row_count;
+
+  -- 6) Categorías de la carga, solo si quedaron vacías.
+  delete from public.categories c
+  where c.business_id = v_business
+    and lower(btrim(c.name)) in ('cervezas', 'ron', 'whisky', 'vodka', 'tequila', 'ginebra, coñac y licores', 'vinos y espumantes', 'premezclados', 'refrescos y energizantes', 'jugos y mezcladores', 'aguas', 'picadera', 'hielo y desechables', 'otros')
+    and not exists (select 1 from public.menu_items m where m.category_id = c.id);
+
+  raise notice 'Rollback: % productos y % insumos borrados.', v_items, v_insumos;
+end $$;
+
+commit;
+
+-- Verificación: lo que queda del negocio (si no tenía nada antes, todo en 0).
+select
+  (select count(*) from public.menu_items
+     where business_id = '5e5b2fb6-04cf-482c-adbf-4fa6418977c6'::uuid) as productos,
+  (select count(*) from public.inventory_items
+     where business_id = '5e5b2fb6-04cf-482c-adbf-4fa6418977c6'::uuid) as insumos,
+  (select count(*) from public.categories
+     where business_id = '5e5b2fb6-04cf-482c-adbf-4fa6418977c6'::uuid) as categorias;

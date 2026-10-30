@@ -1,0 +1,1 @@
+{"nodes": [{"id": "users_cristiangomez_dev_mangospos_supabase_migrations_20260915_0003_compras_f0_orden_atomica_y_suplidor_rollback_sql", "label": "20260915_0003_compras_f0_orden_atomica_y_suplidor_ROLLBACK.sql", "file_type": "code", "source_file": "supabase/migrations/20260915_0003_compras_f0_orden_atomica_y_suplidor_ROLLBACK.sql", "source_location": null}], "edges": []}

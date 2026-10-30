@@ -68,6 +68,9 @@ class _Repository extends SalesRepository {
   final closedIds = <String>[];
   final notes =
       <({String orderId, String reason, String? userName, String? businessId})>[];
+  // 20261020_0004: aprobaciones pedidas y el orden respecto del cierre.
+  final events = <String>[];
+  Object? approvalError;
 
   // closeRetailCart lee el servidor antes de anular en línea (una pantalla
   // vieja puede mostrar abierta una venta ya cobrada): aquí confirma que la
@@ -89,9 +92,22 @@ class _Repository extends SalesRepository {
     required String status,
   }) async {
     expect(status, 'void');
+    events.add('close:$orderId');
     closedIds.add(orderId);
     closeStarted.complete();
     if (deferClose) await closeRelease.future;
+  }
+
+  @override
+  Future<({String? approverName, String? errorCode})> issueOrderVoidApproval({
+    required String orderId,
+    required String approverPin,
+    String? operatorEmployeeId,
+  }) async {
+    events.add('approval:$orderId:$approverPin');
+    final error = approvalError;
+    if (error != null) throw error;
+    return (approverName: 'Luis', errorCode: null);
   }
 
   /// Servidor sin 20261009_0007: el cierre de la pestaña usa closeOrder.
@@ -298,4 +314,41 @@ void main() {
       expect(visible.items.single.productName, 'Producto order-B');
     },
   );
+
+  // 20261020_0004: el PIN del supervisor que autorizó anular va al servidor
+  // ANTES de anular, para que el historial diga quién lo autorizó.
+  test('anular con PIN: la aprobación sale antes de anular', () async {
+    const businessId = 'cancel-with-approver';
+    final repository = _Repository(client)..deferClose = false;
+    final container = await prepare(businessId, repository);
+    await container
+        .read(currentOrderProvider.notifier)
+        .cancelCurrentOrder(reason: 'Se fue el cliente', approverPin: ' 4321 ');
+
+    expect(repository.events, ['approval:order-A:4321', 'close:order-A']);
+  });
+
+  test('si la aprobación falla, se anula igual', () async {
+    const businessId = 'cancel-approval-fails';
+    final repository = _Repository(client)
+      ..deferClose = false
+      ..approvalError = const PostgrestException(message: 'boom', code: '500');
+    final container = await prepare(businessId, repository);
+    await container
+        .read(currentOrderProvider.notifier)
+        .cancelCurrentOrder(reason: 'Se fue el cliente', approverPin: '4321');
+
+    expect(repository.closedIds, ['order-A']);
+  });
+
+  test('sin PIN (dueño o permiso de liberar): no se pide aprobación', () async {
+    const businessId = 'cancel-without-approver';
+    final repository = _Repository(client)..deferClose = false;
+    final container = await prepare(businessId, repository);
+    await container
+        .read(currentOrderProvider.notifier)
+        .cancelCurrentOrder(reason: 'Se fue el cliente');
+
+    expect(repository.events, ['close:order-A']);
+  });
 }

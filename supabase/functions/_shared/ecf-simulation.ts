@@ -47,6 +47,102 @@ export interface SimulationTemplate {
   fields: TestSetField[];
 }
 
+/**
+ * Lo que cuenta el portal de la DGII en la simulacion: cada tipo, con el E32
+ * partido en "32 >= 250Mil" (`32`) y "32 RFCE" (`32rfce`, menores de 250 mil).
+ */
+export const SIMULATION_CATEGORIES = ["31", "32", "32rfce", "33", "34", "41", "43", "44", "45", "46", "47"] as const;
+export type SimulationCategory = typeof SIMULATION_CATEGORIES[number];
+
+function fieldOf(fields: TestSetField[], column: string): string | null {
+  const c = column.toLowerCase();
+  return fields.find(([k]) => k.trim().toLowerCase() === c)?.[1]?.trim() ?? null;
+}
+
+export function simulationCategory(t: { ecf_type: string; fields: TestSetField[] }): SimulationCategory | null {
+  if (t.ecf_type === "32") {
+    const total = Number(fieldOf(t.fields, "MontoTotal"));
+    return Number.isFinite(total) && total < CONSUMPTION_SUMMARY_LIMIT ? "32rfce" : "32";
+  }
+  return (SIMULATION_CATEGORIES as readonly string[]).includes(t.ecf_type) ? t.ecf_type as SimulationCategory : null;
+}
+
+/**
+ * Modelos para las cantidades que pide el portal (cambian entre intentos: la
+ * primera vez fueron 4 E31 y 2 de casi todo, al reiniciar 1 de cada uno).
+ * Facturas: las primeras del set. Notas: primero las que modifican una factura
+ * que tambien va; si la suya no quedo, pasa a modificar otra elegida del mismo
+ * tipo, para que la DGII la encuentre.
+ */
+export function selectSimulationTemplates(
+  templates: SimulationTemplate[],
+  counts: Record<string, unknown>,
+): Validation<SimulationTemplate[]> {
+  const errors: string[] = [];
+  const wanted: Partial<Record<SimulationCategory, number>> = {};
+  for (const [key, raw] of Object.entries(counts)) {
+    if (!(SIMULATION_CATEGORIES as readonly string[]).includes(key)) {
+      errors.push(`Tipo desconocido en las cantidades: ${key}.`);
+      continue;
+    }
+    if (!Number.isInteger(raw) || (raw as number) < 0) {
+      errors.push(`La cantidad del tipo ${key} tiene que ser un entero desde 0.`);
+      continue;
+    }
+    if ((raw as number) > 0) wanted[key as SimulationCategory] = raw as number;
+  }
+  if (errors.length === 0 && Object.keys(wanted).length === 0) errors.push("Indica cuantos e-CF de cada tipo pide el portal.");
+  if (errors.length > 0) return { ok: false, errors };
+
+  const ordered = [...templates].sort((a, b) => a.position - b.position);
+  const byCategory = new Map<SimulationCategory, SimulationTemplate[]>();
+  for (const t of ordered) {
+    const c = simulationCategory(t);
+    if (c) byCategory.set(c, [...(byCategory.get(c) ?? []), t]);
+  }
+  for (const [c, n] of Object.entries(wanted) as Array<[SimulationCategory, number]>) {
+    const available = byCategory.get(c)?.length ?? 0;
+    if (n > available) errors.push(`El set de datos de la DGII solo trae ${available} de "${c}" para usar de modelo (piden ${n}).`);
+  }
+  if (errors.length > 0) return { ok: false, errors };
+
+  const isNoteCategory = (c: SimulationCategory) => isAdjustmentNote(c);
+  const selected: SimulationTemplate[] = [];
+  for (const [c, n] of Object.entries(wanted) as Array<[SimulationCategory, number]>) {
+    if (!isNoteCategory(c)) selected.push(...byCategory.get(c)!.slice(0, n));
+  }
+  const chosen = new Set(selected.map((t) => t.encf));
+  const referenceOf = (t: SimulationTemplate) => fieldOf(t.fields, "NCFModificado")?.toUpperCase() ?? null;
+
+  for (const [c, n] of Object.entries(wanted) as Array<[SimulationCategory, number]>) {
+    if (!isNoteCategory(c)) continue;
+    const candidates = [...byCategory.get(c)!].sort((a, b) =>
+      Number(!chosen.has(referenceOf(a) ?? "")) - Number(!chosen.has(referenceOf(b) ?? "")) || a.position - b.position
+    );
+    for (const note of candidates.slice(0, n)) {
+      const reference = referenceOf(note);
+      const original = reference ? ordered.find((t) => t.encf === reference) : undefined;
+      if (!reference || chosen.has(reference) || !original) {
+        selected.push(note);
+        continue;
+      }
+      // Lo que modificaba no va: otra elegida de la misma categoria.
+      const category = simulationCategory(original);
+      const substitute = selected.find((t) => !isAdjustmentNote(t.ecf_type) && simulationCategory(t) === category);
+      if (!substitute) {
+        errors.push(`La nota ${note.encf} modifica un "${category}" y no se esta generando ninguno.`);
+        continue;
+      }
+      selected.push({
+        ...note,
+        fields: note.fields.map(([k, v]): TestSetField => [k, k.trim().toLowerCase() === "ncfmodificado" ? substitute.encf : v]),
+      });
+    }
+  }
+  if (errors.length > 0) return { ok: false, errors };
+  return { ok: true, value: selected.sort((a, b) => a.position - b.position) };
+}
+
 /** Columnas de relleno del set de la DGII que no van en una operacion real. */
 const DROPPED_COLUMNS = new Set([
   "casoprueba",

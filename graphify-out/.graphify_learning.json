@@ -1,0 +1,70 @@
+{
+  "generated_at": "2026-10-28T21:45:11.597729+00:00",
+  "nodes": {
+    "core_widgets_payment_progress_inline_confirmpaymentprogressbutton": {
+      "code_fingerprint": "234f09688962138a64e9ca36a41f4ebef09de56b8cdf9461ee0a5492509d1f33",
+      "label": "ConfirmPaymentProgressButton",
+      "last": "2026-10-28T21:45:11.510494+00:00",
+      "provenance": [
+        {
+          "date": "2026-10-28T21:45:11.510494+00:00",
+          "outcome": "useful",
+          "q": "Doble toque en el cobro: cómo lo evita la app actual y qué exige la versión nueva"
+        }
+      ],
+      "score": 0.999999977,
+      "source_file": "core/widgets/payment_progress_inline.dart",
+      "status": "tentative",
+      "uses": 1
+    },
+    "presentation_cashier_widgets_open_cash_dialog_opencashdialog": {
+      "code_fingerprint": "66c83b7defd740eaf73bf1b43450f18c505967744403f4a92dbc6654d903819d",
+      "label": "OpenCashDialog",
+      "last": "2026-10-28T21:45:11.510494+00:00",
+      "provenance": [
+        {
+          "date": "2026-10-28T21:45:11.510494+00:00",
+          "outcome": "useful",
+          "q": "Doble toque en el cobro: cómo lo evita la app actual y qué exige la versión nueva"
+        }
+      ],
+      "score": 0.999999977,
+      "source_file": "presentation/cashier/widgets/open_cash_dialog.dart",
+      "status": "tentative",
+      "uses": 1
+    },
+    "presentation_sales_view_payment_split_screen_paymentsplitdialog": {
+      "code_fingerprint": "c9680f0c5c294883d49fbe755b3f802c4ad0c59ee7bf7f581331cb6c9ce4af0c",
+      "label": "PaymentSplitDialog",
+      "last": "2026-10-28T21:45:11.510494+00:00",
+      "provenance": [
+        {
+          "date": "2026-10-28T21:45:11.510494+00:00",
+          "outcome": "useful",
+          "q": "Doble toque en el cobro: cómo lo evita la app actual y qué exige la versión nueva"
+        }
+      ],
+      "score": 0.999999977,
+      "source_file": "presentation/sales/view/payment_split_screen.dart",
+      "status": "tentative",
+      "uses": 1
+    },
+    "presentation_sales_view_table_order_screen_orderscreen": {
+      "code_fingerprint": "a51d17538634c0a3d8db22e24dcf1901e0bbe83bda0a54944467533f49926f4f",
+      "label": "OrderScreen",
+      "last": "2026-10-28T21:45:11.510494+00:00",
+      "provenance": [
+        {
+          "date": "2026-10-28T21:45:11.510494+00:00",
+          "outcome": "useful",
+          "q": "Doble toque en el cobro: cómo lo evita la app actual y qué exige la versión nueva"
+        }
+      ],
+      "score": 0.999999977,
+      "source_file": "presentation/sales/view/table_order_screen.dart",
+      "status": "tentative",
+      "uses": 1
+    }
+  },
+  "version": 1
+}

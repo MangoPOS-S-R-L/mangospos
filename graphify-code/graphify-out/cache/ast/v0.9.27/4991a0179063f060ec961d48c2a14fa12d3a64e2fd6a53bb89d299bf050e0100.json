@@ -1,0 +1,1 @@
+{"nodes": [{"id": "users_cristiangomez_dev_mangospos_supabase_migrations_20260811_0002_purchase_receptions_fiscal_rollback_sql", "label": "20260811_0002_purchase_receptions_fiscal_ROLLBACK.sql", "file_type": "code", "source_file": "supabase/migrations/20260811_0002_purchase_receptions_fiscal_ROLLBACK.sql", "source_location": null}], "edges": []}

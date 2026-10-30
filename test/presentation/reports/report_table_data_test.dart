@@ -305,6 +305,7 @@ void main() {
         ],
         'service_fee': 100,
         'total': 1280,
+        'payment_method': 'Mixto (Efectivo + Tarjeta)',
         'status': 'active',
         'issued_at': '2026-09-10T15:00:00Z',
       },
@@ -368,6 +369,20 @@ void main() {
       expect(definition.column(ReportColumnIds.serviceFee)!.label, fee);
       expect(definition.defaultConfig.columns,
           contains(ReportColumnIds.serviceFee));
+    });
+
+    test('forma de pago: visible por defecto, guion si no hay pago', () {
+      expect(definition.defaultConfig.columns,
+          contains(ReportColumnIds.paymentMethod));
+      final table = _build(
+        definition,
+        records,
+        definition.preset('full')!.config,
+      );
+      final col = _col(table, ReportColumnIds.paymentMethod);
+      expect(table.dataRows.first.cells[col].text,
+          'Mixto (Efectivo + Tarjeta)');
+      expect(table.dataRows.last.cells[col].text, ReportFormats.missing);
     });
 
     test('vista para el contador empieza por RNC, ordenada por fecha', () {

@@ -217,6 +217,7 @@ class FiscalDocumentsDetailCard extends StatelessWidget {
                             DataColumn(label: Text(label), numeric: true),
                       ),
                       const DataColumn(label: Text('Total'), numeric: true),
+                      const DataColumn(label: Text('Forma de pago')),
                       const DataColumn(label: Text('Estado')),
                       const DataColumn(label: Text('Fecha')),
                     ],
@@ -231,6 +232,8 @@ class FiscalDocumentsDetailCard extends StatelessWidget {
                       final subtotal =
                           (doc['subtotal'] as num?)?.toDouble() ?? 0;
                       final total = (doc['total'] as num?)?.toDouble() ?? 0;
+                      final paymentMethod =
+                          doc['payment_method']?.toString().trim() ?? '';
                       final status = doc['status']?.toString() ?? 'active';
                       final issuedAt =
                           DateTime.tryParse(
@@ -294,6 +297,15 @@ class FiscalDocumentsDetailCard extends StatelessWidget {
                                     ? TextDecoration.lineThrough
                                     : null,
                                 color: isVoid ? AppColors.destructive : null,
+                              ),
+                            ),
+                          ),
+                          DataCell(
+                            ConstrainedBox(
+                              constraints: const BoxConstraints(maxWidth: 200),
+                              child: Text(
+                                paymentMethod.isEmpty ? '-' : paymentMethod,
+                                overflow: TextOverflow.ellipsis,
                               ),
                             ),
                           ),

@@ -7,8 +7,9 @@ import 'package:mangopos/app/theme/mango_colors.dart';
 import 'package:mangopos/data/repositories/ecf_request_repository.dart';
 
 /// Formulario con que el dueño pide la facturación electrónica. Al enviar, el
-/// servidor guarda la solicitud y registra la empresa con el proveedor usando
-/// el certificado. Devuelve el resultado, o null si se cerró sin enviar.
+/// servidor guarda la solicitud y conserva cifrados el certificado y su contraseña
+/// para tramitar la certificación y firmar comprobantes y pruebas. También registra
+/// la empresa con el proveedor. Devuelve el resultado, o null si se cerró sin enviar.
 ///
 /// Pide los requisitos del alta e-CF: datos de la empresa (RNC, razón social,
 /// nombre comercial, dirección fiscal, teléfono, correo, representante legal),
@@ -355,8 +356,10 @@ class _EcfRequestDialogState extends ConsumerState<_EcfRequestDialog> {
               ),
               const _Note(
                 'Emitido por una entidad autorizada por INDOTEL, a nombre de tu empresa '
-                'o de su representante legal. MangoPOS no guarda el certificado ni su '
-                'contraseña: van directo al proveedor de facturación electrónica.',
+                'o de su representante legal. MangoPOS guarda cifrados el certificado y '
+                'su contraseña en el servidor para tramitar tu certificación y firmar '
+                'comprobantes y pruebas. También los envía al proveedor de facturación '
+                'electrónica.',
               ),
               const SizedBox(height: 16),
               const _Group('Persona de contacto'),
@@ -387,9 +390,11 @@ class _EcfRequestDialogState extends ConsumerState<_EcfRequestDialog> {
                 onChanged: _sending ? null : (v) => setState(() => _accept = v ?? false),
                 activeColor: MangoColors.primaryOrange,
                 title: const Text(
-                  'Autorizo a MangoPOS a registrar mi empresa con su proveedor de '
-                  'facturación electrónica usando este certificado, y a entrar a mi '
-                  'Oficina Virtual de la DGII para la certificación.',
+                  'Autorizo a MangoPOS a guardar cifrados mi certificado y su contraseña '
+                  'en el servidor y a usarlos para registrar mi empresa con su proveedor '
+                  'de facturación electrónica, tramitar mi certificación y firmar '
+                  'comprobantes y pruebas, y a entrar a mi Oficina Virtual de la DGII '
+                  'para la certificación.',
                   style: TextStyle(fontSize: 12.5),
                 ),
               ),

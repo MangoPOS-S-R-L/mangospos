@@ -1,0 +1,1 @@
+{"nodes": [{"id": "users_cristiangomez_dev_mangospos_supabase_migrations_20260814_0001_release_empty_table_atomic_rollback_sql", "label": "20260814_0001_release_empty_table_atomic_ROLLBACK.sql", "file_type": "code", "source_file": "supabase/migrations/20260814_0001_release_empty_table_atomic_ROLLBACK.sql", "source_location": null}], "edges": []}

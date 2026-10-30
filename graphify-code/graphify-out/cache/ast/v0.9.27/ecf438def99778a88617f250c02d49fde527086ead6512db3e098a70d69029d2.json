@@ -1,0 +1,1 @@
+{"nodes": [{"id": "users_cristiangomez_dev_mangospos_supabase_migrations_20260828_0001_goods_receipt_conduce_rollback_sql", "label": "20260828_0001_goods_receipt_conduce_ROLLBACK.sql", "file_type": "code", "source_file": "supabase/migrations/20260828_0001_goods_receipt_conduce_ROLLBACK.sql", "source_location": null}], "edges": []}

@@ -27,6 +27,37 @@ Future<bool> showPinVerificationModal(
   return result == true;
 }
 
+/// Igual que [showPinVerificationModal] (mismas reglas para aceptar el PIN),
+/// pero devuelve el PIN aceptado (o null si canceló). Para cuando el servidor
+/// además deja constancia de quién autorizó, como anular o liberar una mesa
+/// (fn_issue_order_void_approval, 20261020_0004). El PIN no se guarda.
+Future<String?> showPinVerificationCaptureModal(
+  BuildContext context,
+  WidgetRef ref, {
+  required PinAccessLevel level,
+  String title = 'Verificación de PIN',
+  String subtitle = 'Ingrese un PIN autorizado para continuar',
+}) async {
+  String? captured;
+  await showDialog<bool>(
+    context: context,
+    barrierDismissible: false,
+    builder: (ctx) => _PinVerificationDialog(
+      title: title,
+      subtitle: subtitle,
+      onVerify: (pin) async {
+        final ok = await ref
+            .read(sessionProvider.notifier)
+            .verifyPin(pin: pin, level: level);
+        if (ok) captured = pin.trim();
+        return ok;
+      },
+      invalidMessage: 'PIN inválido o sin jerarquía requerida.',
+    ),
+  );
+  return captured;
+}
+
 /// Igual que [showPinVerificationModal] con nivel supervisor, pero devuelve
 /// el `user_id` del empleado que autorizó (o null si canceló / PIN
 /// inválido). Útil cuando la operación persiste `approved_by` para
