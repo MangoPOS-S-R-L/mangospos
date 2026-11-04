@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import '../../core/network/resilient_http_client.dart';
 import '../../presentation/purchases/state/goods_receipt.dart';
 import '../../presentation/purchases/state/purchases_state.dart';
 import '../datasources/queries/purchases_queries.dart';
@@ -10,6 +11,39 @@ class PurchasesRepository {
   final SupabaseClient _client;
 
   PurchasesRepository(this._client);
+
+  /// Esperas antes de cada reintento de [_retryLostResponse].
+  @visibleForTesting
+  static List<Duration> lostResponseRetryDelays = const [
+    Duration(seconds: 1),
+    Duration(seconds: 3),
+  ];
+
+  /// Repite [op] cuando se pierde la RESPUESTA (timeout, socket caído), nunca
+  /// cuando el servidor contestó un error.
+  ///
+  /// En prod la base registra y recibe una compra en menos de 1.5 s
+  /// (pg_stat_statements, 04-nov-2026), pero la respuesta a veces no vuelve
+  /// en 30 s: la compra quedaba guardada y la pantalla decía
+  /// «TimeoutException». Un reintento sale por otra petición y encuentra hecho
+  /// lo que la primera hizo.
+  ///
+  /// SOLO para operaciones idempotentes en el servidor: la creación con llave
+  /// y la recepción (que con 20261104_0003 bloquea la orden, así que dos
+  /// llamadas a la vez no postean el stock dos veces).
+  Future<T> _retryLostResponse<T>(Future<T> Function() op) async {
+    for (var attempt = 0; ; attempt++) {
+      try {
+        return await op();
+      } catch (e) {
+        final retryable = attempt < lostResponseRetryDelays.length &&
+            e is! OfflineShortCircuitException &&
+            ResilientHttpClient.isTransportFailure(e);
+        if (!retryable) rethrow;
+        await Future<void>.delayed(lostResponseRetryDelays[attempt]);
+      }
+    }
+  }
 
   double _toDouble(dynamic value) {
     if (value is num) return value.toDouble();
@@ -467,23 +501,29 @@ class PurchasesRepository {
     final String insertStatus =
         (status == 'received') ? 'sent' : status;
 
-    final atomic = await _createPurchaseOrderAtomic(
-      businessId: businessId,
-      supplierId: supplierId,
-      warehouseId: warehouseId,
-      orderNumber: orderNumber,
-      status: insertStatus,
-      expectedDate: expectedDate,
-      items: items,
-      subtotal: subtotal,
-      tax: tax,
-      discount: orderDiscount,
-      total: total,
-      notes: notes,
-      invoiceNumber: invoiceNumber,
-      ncf: ncf,
-      idempotencyKey: idempotencyKey,
-    );
+    Future<CreatedPurchaseOrder?> createAtomic() => _createPurchaseOrderAtomic(
+          businessId: businessId,
+          supplierId: supplierId,
+          warehouseId: warehouseId,
+          orderNumber: orderNumber,
+          status: insertStatus,
+          expectedDate: expectedDate,
+          items: items,
+          subtotal: subtotal,
+          tax: tax,
+          discount: orderDiscount,
+          total: total,
+          notes: notes,
+          invoiceNumber: invoiceNumber,
+          ncf: ncf,
+          idempotencyKey: idempotencyKey,
+        );
+
+    // Con llave, repetir devuelve la MISMA orden: se puede reintentar si se
+    // pierde la respuesta. Sin llave, un reintento podría crear otra.
+    final atomic = (idempotencyKey ?? '').trim().isEmpty
+        ? await createAtomic()
+        : await _retryLostResponse(createAtomic);
 
     final CreatedPurchaseOrder created;
     if (atomic != null) {
@@ -581,7 +621,10 @@ class PurchasesRepository {
     // eso se reintentó: se recibe solo si sigue pendiente.
     if (receiveNow &&
         (!created.reused || await _isAwaitingReceipt(created.id))) {
-      await receivePurchaseOrder(created.id, notes: notes);
+      // Una recepción repetida sale como 'already_received' sin postear.
+      await _retryLostResponse(
+        () => receivePurchaseOrder(created.id, notes: notes),
+      );
     }
 
     return created;

@@ -149,9 +149,16 @@ class OfferDetailLine {
   final DateTime? dateTime;
   final String offerName;
   final String productName;
+
+  /// Ofertas aplicadas en la línea (2x1 con 4 cervezas = 2), contadas por la
+  /// regla de la oferta y no por la cantidad de la fila.
+  final double offers;
+
+  /// Productos que entraron en esas ofertas (incluye los pagados del paquete).
   final double quantity;
 
-  /// Valor a precio de menú de la línea = cantidad × precio unitario.
+  /// Valor a precio de menú de la línea = productos en oferta × precio
+  /// unitario.
   final double valorMenu;
 
   /// Descuento otorgado por la oferta en la línea (lo que se regaló).
@@ -165,6 +172,7 @@ class OfferDetailLine {
     required this.dateTime,
     required this.offerName,
     required this.productName,
+    required this.offers,
     required this.quantity,
     required this.valorMenu,
     required this.descuento,
@@ -935,6 +943,8 @@ class ReportsViewModel extends StateNotifier<ReportsState> {
             (state.offersSummary?['total_net'] as num?)?.toDouble() ?? 0;
         final totalQty =
             (state.offersSummary?['total_quantity'] as num?)?.toDouble() ?? 0;
+        final totalOffers =
+            (state.offersSummary?['total_offers'] as num?)?.toDouble() ?? 0;
         final totalDiscounts =
             (state.offersSummary?['total_discounts'] as num?)?.toDouble() ?? 0;
         final currency = state.currency.formatter;
@@ -943,7 +953,7 @@ class ReportsViewModel extends StateNotifier<ReportsState> {
           ReportItem(
             title: 'Ventas por oferta',
             description:
-                'Ofertas con ventas: ${numberFormat.format(offersCount)} | Ventas netas: ${currency.format(totalNet)}',
+                'Ofertas con ventas: ${numberFormat.format(offersCount)} | Ofertas aplicadas: ${NumberFormat('#,##0.##', 'en_US').format(totalOffers)} | Ventas netas: ${currency.format(totalNet)}',
           ),
           ReportItem(
             title: 'Productos y descuentos',
@@ -1481,6 +1491,7 @@ class ReportsViewModel extends StateNotifier<ReportsState> {
             dateTime: AppTime.tryParseServerToAst(row['created_at']),
             offerName: row['offer_name']?.toString() ?? 'Oferta',
             productName: row['product_name']?.toString() ?? 'Producto',
+            offers: (row['offers'] as num?)?.toDouble() ?? 0,
             quantity: (row['quantity'] as num?)?.toDouble() ?? 0,
             valorMenu: (row['valor_menu'] as num?)?.toDouble() ?? 0,
             descuento: (row['descuento'] as num?)?.toDouble() ?? 0,
@@ -1665,6 +1676,10 @@ class ReportsViewModel extends StateNotifier<ReportsState> {
 
   double get offersTotalQuantity =>
       getOfferDetailRows().fold<double>(0, (s, l) => s + l.quantity);
+
+  /// Ofertas aplicadas en lo filtrado (no filas ni productos).
+  double get offersTotalOffers =>
+      getOfferDetailRows().fold<double>(0, (s, l) => s + l.offers);
 
   String breakdownFilterLabel(SalesBreakdownFilter filter) {
     switch (filter) {

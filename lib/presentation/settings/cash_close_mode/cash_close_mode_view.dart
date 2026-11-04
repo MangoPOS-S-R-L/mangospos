@@ -22,6 +22,7 @@ class CashCloseModeView extends ConsumerStatefulWidget {
 class _CashCloseModeViewState extends ConsumerState<CashCloseModeView> {
   String? _resolvedBusinessId;
   String? _selected;
+  bool _showComparison = true;
   bool _allowRecount = false;
   bool _printSalesByArea = false;
   bool _printProductsByArea = false;
@@ -39,14 +40,24 @@ class _CashCloseModeViewState extends ConsumerState<CashCloseModeView> {
     try {
       final id = await BusinessResolver.ensure(widget.businessId);
       final repo = ref.read(posSettingsRepositoryProvider);
-      final mode = await repo.getCashCloseMode(id);
-      final allowRecount = await repo.getAllowRecount(id);
-      final printSalesByArea = await repo.getCashClosePrintSalesByArea(id);
-      final printProductsByArea = await repo.getCashClosePrintProductsByArea(id);
+      final (
+        mode,
+        showComparison,
+        allowRecount,
+        printSalesByArea,
+        printProductsByArea,
+      ) = await (
+        repo.getCashCloseMode(id),
+        repo.getCashCloseShowComparison(id),
+        repo.getAllowRecount(id),
+        repo.getCashClosePrintSalesByArea(id),
+        repo.getCashClosePrintProductsByArea(id),
+      ).wait;
       if (!mounted) return;
       setState(() {
         _resolvedBusinessId = id;
         _selected = mode;
+        _showComparison = showComparison;
         _allowRecount = allowRecount;
         _printSalesByArea = printSalesByArea;
         _printProductsByArea = printProductsByArea;
@@ -61,111 +72,85 @@ class _CashCloseModeViewState extends ConsumerState<CashCloseModeView> {
     }
   }
 
-  Future<void> _setAllowRecount(bool enabled) async {
-    if (_saving || _resolvedBusinessId == null || enabled == _allowRecount) {
-      return;
-    }
-    final previous = _allowRecount;
+  /// Guarda un interruptor de esta pantalla. La vista cambia al instante y
+  /// vuelve al valor anterior si el guardado falla.
+  Future<void> _saveToggle({
+    required bool enabled,
+    required bool current,
+    required void Function(bool value) apply,
+    required Future<void> Function(String businessId, bool enabled) persist,
+    required String onMessage,
+    required String offMessage,
+  }) async {
+    if (_saving || _resolvedBusinessId == null || enabled == current) return;
     setState(() {
-      _allowRecount = enabled;
+      apply(enabled);
       _saving = true;
       _error = null;
     });
     try {
-      await ref
-          .read(posSettingsRepositoryProvider)
-          .setAllowRecount(businessId: _resolvedBusinessId!, enabled: enabled);
+      await persist(_resolvedBusinessId!, enabled);
       if (!mounted) return;
       setState(() => _saving = false);
-      AppToast.info(
-        context,
-        enabled
-            ? 'Reconteo habilitado: el cajero verá el botón «Volver a contar».'
-            : 'Reconteo deshabilitado.',
-      );
+      AppToast.info(context, enabled ? onMessage : offMessage);
     } catch (e) {
       if (!mounted) return;
       setState(() {
-        _allowRecount = previous;
+        apply(current);
         _saving = false;
         _error = FriendlyError.humanize('No se pudo guardar el cambio: $e');
       });
     }
   }
 
-  Future<void> _setPrintSalesByArea(bool enabled) async {
-    if (_saving ||
-        _resolvedBusinessId == null ||
-        enabled == _printSalesByArea) {
-      return;
-    }
-    final previous = _printSalesByArea;
-    setState(() {
-      _printSalesByArea = enabled;
-      _saving = true;
-      _error = null;
-    });
-    try {
-      await ref
-          .read(posSettingsRepositoryProvider)
-          .setCashClosePrintSalesByArea(
-            businessId: _resolvedBusinessId!,
-            enabled: enabled,
-          );
-      if (!mounted) return;
-      setState(() => _saving = false);
-      AppToast.info(
-        context,
-        enabled
-            ? 'El cierre de caja incluirá el desglose por área de producción.'
-            : 'Desglose por área de producción desactivado en el cierre.',
-      );
-    } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _printSalesByArea = previous;
-        _saving = false;
-        _error = FriendlyError.humanize('No se pudo guardar el cambio: $e');
-      });
-    }
-  }
+  Future<void> _setShowComparison(bool enabled) => _saveToggle(
+    enabled: enabled,
+    current: _showComparison,
+    apply: (v) => _showComparison = v,
+    persist: (id, v) => ref
+        .read(posSettingsRepositoryProvider)
+        .setCashCloseShowComparison(businessId: id, enabled: v),
+    onMessage:
+        'Comparación visible: al cerrar se verá el esperado y la diferencia.',
+    offMessage:
+        'Comparación oculta: al cerrar solo se verá e imprimirá lo contado.',
+  );
 
-  Future<void> _setPrintProductsByArea(bool enabled) async {
-    if (_saving ||
-        _resolvedBusinessId == null ||
-        enabled == _printProductsByArea) {
-      return;
-    }
-    final previous = _printProductsByArea;
-    setState(() {
-      _printProductsByArea = enabled;
-      _saving = true;
-      _error = null;
-    });
-    try {
-      await ref
-          .read(posSettingsRepositoryProvider)
-          .setCashClosePrintProductsByArea(
-            businessId: _resolvedBusinessId!,
-            enabled: enabled,
-          );
-      if (!mounted) return;
-      setState(() => _saving = false);
-      AppToast.info(
-        context,
-        enabled
-            ? 'El cierre de caja incluirá el desglose de productos por área.'
-            : 'Desglose de productos por área desactivado en el cierre.',
-      );
-    } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _printProductsByArea = previous;
-        _saving = false;
-        _error = FriendlyError.humanize('No se pudo guardar el cambio: $e');
-      });
-    }
-  }
+  Future<void> _setAllowRecount(bool enabled) => _saveToggle(
+    enabled: enabled,
+    current: _allowRecount,
+    apply: (v) => _allowRecount = v,
+    persist: (id, v) => ref
+        .read(posSettingsRepositoryProvider)
+        .setAllowRecount(businessId: id, enabled: v),
+    onMessage:
+        'Reconteo habilitado: el cajero verá el botón «Volver a contar».',
+    offMessage: 'Reconteo deshabilitado.',
+  );
+
+  Future<void> _setPrintSalesByArea(bool enabled) => _saveToggle(
+    enabled: enabled,
+    current: _printSalesByArea,
+    apply: (v) => _printSalesByArea = v,
+    persist: (id, v) => ref
+        .read(posSettingsRepositoryProvider)
+        .setCashClosePrintSalesByArea(businessId: id, enabled: v),
+    onMessage:
+        'El cierre de caja incluirá el desglose por área de producción.',
+    offMessage: 'Desglose por área de producción desactivado en el cierre.',
+  );
+
+  Future<void> _setPrintProductsByArea(bool enabled) => _saveToggle(
+    enabled: enabled,
+    current: _printProductsByArea,
+    apply: (v) => _printProductsByArea = v,
+    persist: (id, v) => ref
+        .read(posSettingsRepositoryProvider)
+        .setCashClosePrintProductsByArea(businessId: id, enabled: v),
+    onMessage:
+        'El cierre de caja incluirá el desglose de productos por área.',
+    offMessage: 'Desglose de productos por área desactivado en el cierre.',
+  );
 
   Future<void> _select(String mode) async {
     if (_saving || _selected == mode || _resolvedBusinessId == null) return;
@@ -257,21 +242,56 @@ class _CashCloseModeViewState extends ConsumerState<CashCloseModeView> {
           onChanged: _saving ? null : _select,
         ),
         const SizedBox(height: 24),
+        const _SectionLabel('Comparación con el sistema'),
+        const SizedBox(height: 8),
+        _ToggleCard(
+          icon: Icons.compare_arrows_rounded,
+          title: 'Mostrar la comparación al cerrar',
+          description:
+              'Si está activado, al confirmar el conteo se ve e imprime el '
+              'esperado, la diferencia y si sobró o faltó. Si lo apagas, '
+              'quien cierre solo ve e imprime lo que contó: sin esperado, '
+              'sobrante o faltante, total de ventas ni ventas por área, y '
+              'sin el aviso de diferencia alta. La diferencia la ves en '
+              'Gestión de Cierres.',
+          value: _showComparison,
+          onChanged: _saving ? null : _setShowComparison,
+        ),
+        const SizedBox(height: 24),
         const _SectionLabel('Reconteo'),
         const SizedBox(height: 8),
-        _RecountSwitch(
+        _ToggleCard(
+          icon: Icons.replay_rounded,
+          title: 'Permitir recontar antes de firmar',
+          description:
+              'Si está activado, el cajero verá un botón «Volver a '
+              'contar» en el flujo de cierre que limpia los montos y '
+              'reinicia el conteo. Solo aplica antes de firmar; una '
+              'vez confirmado el cierre, no se puede revertir.',
           value: _allowRecount,
           onChanged: _saving ? null : _setAllowRecount,
         ),
         const SizedBox(height: 24),
         const _SectionLabel('Reporte de cierre'),
         const SizedBox(height: 8),
-        _SalesByAreaSwitch(
+        _ToggleCard(
+          icon: Icons.pie_chart_outline_rounded,
+          title: 'Incluir ventas por área de producción',
+          description:
+              'Si está activado, el papel del cierre de caja agrega un '
+              'desglose de ventas por área (cocina, bar, etc.) con monto, '
+              'unidades y órdenes, para el periodo de la sesión.',
           value: _printSalesByArea,
           onChanged: _saving ? null : _setPrintSalesByArea,
         ),
         const SizedBox(height: 12),
-        _ProductsByAreaSwitch(
+        _ToggleCard(
+          icon: Icons.format_list_bulleted_rounded,
+          title: 'Incluir desglose de ventas por productos',
+          description:
+              'Si está activado, debajo del resumen por área el cierre '
+              'lista cada producto con su cantidad (unidades), agrupado '
+              'por área de producción (Bar, Cocina, etc.).',
           value: _printProductsByArea,
           onChanged: _saving ? null : _setPrintProductsByArea,
         ),
@@ -373,9 +393,20 @@ class _SectionLabel extends StatelessWidget {
   }
 }
 
-class _RecountSwitch extends StatelessWidget {
-  const _RecountSwitch({required this.value, required this.onChanged});
+/// Interruptor con ícono, título y explicación. Lo usan todas las opciones
+/// de esta pantalla; el borde naranja marca las encendidas.
+class _ToggleCard extends StatelessWidget {
+  const _ToggleCard({
+    required this.icon,
+    required this.title,
+    required this.description,
+    required this.value,
+    required this.onChanged,
+  });
 
+  final IconData icon;
+  final String title;
+  final String description;
   final bool value;
   final ValueChanged<bool>? onChanged;
 
@@ -403,7 +434,7 @@ class _RecountSwitch extends StatelessWidget {
               borderRadius: BorderRadius.circular(8),
             ),
             child: Icon(
-              Icons.replay_rounded,
+              icon,
               color: value ? MangoColors.primaryOrange : MangoColors.muted,
               size: 20,
             ),
@@ -412,170 +443,19 @@ class _RecountSwitch extends StatelessWidget {
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
-              children: const [
+              children: [
                 Text(
-                  'Permitir recontar antes de firmar',
-                  style: TextStyle(
+                  title,
+                  style: const TextStyle(
                     fontSize: 14,
                     fontWeight: FontWeight.w700,
                     color: Colors.black87,
                   ),
                 ),
-                SizedBox(height: 4),
+                const SizedBox(height: 4),
                 Text(
-                  'Si está activado, el cajero verá un botón «Volver a '
-                  'contar» en el flujo de cierre que limpia los montos y '
-                  'reinicia el conteo. Solo aplica antes de firmar; una '
-                  'vez confirmado el cierre, no se puede revertir.',
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: Colors.black54,
-                    height: 1.35,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(width: 8),
-          Switch.adaptive(
-            value: value,
-            activeTrackColor: MangoColors.primaryOrange,
-            onChanged: onChanged,
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _SalesByAreaSwitch extends StatelessWidget {
-  const _SalesByAreaSwitch({required this.value, required this.onChanged});
-
-  final bool value;
-  final ValueChanged<bool>? onChanged;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(
-          color: value ? MangoColors.primaryOrange : MangoColors.cardBorder,
-          width: value ? 1.5 : 1,
-        ),
-      ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Container(
-            padding: const EdgeInsets.all(8),
-            decoration: BoxDecoration(
-              color: value
-                  ? const Color(0xFFFFEDD5)
-                  : const Color(0xFFF3F4F6),
-              borderRadius: BorderRadius.circular(8),
-            ),
-            child: Icon(
-              Icons.pie_chart_outline_rounded,
-              color: value ? MangoColors.primaryOrange : MangoColors.muted,
-              size: 20,
-            ),
-          ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: const [
-                Text(
-                  'Incluir ventas por área de producción',
-                  style: TextStyle(
-                    fontSize: 14,
-                    fontWeight: FontWeight.w700,
-                    color: Colors.black87,
-                  ),
-                ),
-                SizedBox(height: 4),
-                Text(
-                  'Si está activado, el papel del cierre de caja agrega un '
-                  'desglose de ventas por área (cocina, bar, etc.) con monto, '
-                  'unidades y órdenes, para el periodo de la sesión.',
-                  style: TextStyle(
-                    fontSize: 12,
-                    color: Colors.black54,
-                    height: 1.35,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(width: 8),
-          Switch.adaptive(
-            value: value,
-            activeTrackColor: MangoColors.primaryOrange,
-            onChanged: onChanged,
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _ProductsByAreaSwitch extends StatelessWidget {
-  const _ProductsByAreaSwitch({required this.value, required this.onChanged});
-
-  final bool value;
-  final ValueChanged<bool>? onChanged;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(
-          color: value ? MangoColors.primaryOrange : MangoColors.cardBorder,
-          width: value ? 1.5 : 1,
-        ),
-      ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Container(
-            padding: const EdgeInsets.all(8),
-            decoration: BoxDecoration(
-              color: value
-                  ? const Color(0xFFFFEDD5)
-                  : const Color(0xFFF3F4F6),
-              borderRadius: BorderRadius.circular(8),
-            ),
-            child: Icon(
-              Icons.format_list_bulleted_rounded,
-              color: value ? MangoColors.primaryOrange : MangoColors.muted,
-              size: 20,
-            ),
-          ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: const [
-                Text(
-                  'Incluir desglose de ventas por productos',
-                  style: TextStyle(
-                    fontSize: 14,
-                    fontWeight: FontWeight.w700,
-                    color: Colors.black87,
-                  ),
-                ),
-                SizedBox(height: 4),
-                Text(
-                  'Si está activado, debajo del resumen por área el cierre '
-                  'lista cada producto con su cantidad (unidades), agrupado '
-                  'por área de producción (Bar, Cocina, etc.).',
-                  style: TextStyle(
+                  description,
+                  style: const TextStyle(
                     fontSize: 12,
                     color: Colors.black54,
                     height: 1.35,

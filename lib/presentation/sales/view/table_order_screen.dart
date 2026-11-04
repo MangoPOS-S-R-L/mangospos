@@ -12,6 +12,7 @@ import 'package:mangopos/app/theme/breakpoints.dart';
 import 'package:mangopos/app/widgets/mouse_drag_scroll.dart';
 import 'package:mangopos/presentation/sales/logic/removal_authorization.dart';
 import 'package:mangopos/app/theme/sizes.dart';
+import 'package:mangopos/core/fiscal/ncf_types.dart';
 import 'package:mangopos/core/network/connectivity_service.dart';
 import 'package:mangopos/core/offline/hub/hub_client.dart';
 import 'package:mangopos/core/offline/hub/hub_config.dart';
@@ -274,15 +275,13 @@ Future<({bool allowed, String? approverPin})> _requestRemovalAuthorization(
   // El chequeo de permiso faltaba acá aunque el mismo gate en cuentas
   // divididas (split_bill_modal.dart) sí lo hacía: borrar un item desde la
   // mesa pedía PIN y borrarlo desde la subcuenta no.
-  final session = ref.read(sessionProvider);
   if (!removalNeedsSupervisorPin(
     operatorIsOwner: operatorIsOwner(ref),
     operatorCan: operatorHasPermission(ref, 'ventas.orden.eliminar_item'),
-    accountCan:
-        session.isOwner ||
-        ref
-            .read(sessionProvider.notifier)
-            .hasPermission('ventas.orden.eliminar_item'),
+    accountCan: accountCanRemoveSent(
+      ref.read(sessionProvider),
+      ref.read(sessionProvider.notifier),
+    ),
   )) {
     return noPin;
   }
@@ -3462,15 +3461,9 @@ class _CartView extends ConsumerWidget {
     // Decisión de "requiere RNC" sobre el tipo EFECTIVO (override de la
     // sub-cuenta si lo hay), no el de la orden: si un check es Crédito Fiscal
     // aunque la orden sea Consumidor Final, debe exigir cliente con RNC.
-    final isFiscal =
-        finalFiscalType == 'B01' ||
-        finalFiscalType == '01' ||
-        finalFiscalType == 'B14' ||
-        finalFiscalType == '14' ||
-        finalFiscalType == 'B15' ||
-        finalFiscalType == '15' ||
-        finalFiscalType == 'E31' ||
-        finalFiscalType == '31';
+    // Misma regla que el cobro (ncfRequiresBuyerRnc): también E44/E45, que
+    // la DGII rechaza sin RNC del comprador.
+    final isFiscal = ncfRequiresBuyerRnc(finalFiscalType);
 
     if (isFiscal) {
       // Validamos contra el cliente/RNC EFECTIVO (de la sub-cuenta si aplica).

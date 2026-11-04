@@ -85,6 +85,27 @@ export function isCreditNoteType(ncfType: string): boolean {
   return ncfType === "E34" || ncfType === "B04";
 }
 
+/** Recorta un texto al largo maximo que admite su campo en el e-CF. */
+function clip(value: string, max: number): string {
+  return value.trim().slice(0, max).trim();
+}
+
+/**
+ * Sucursal del emisor (DGII `Sucursal`, max 20). Sale de `branch_name`, que
+ * muchos negocios llenan con la misma razon social o nombre comercial: eso no
+ * identifica ninguna sucursal, asi que no se manda (el campo es opcional). Si
+ * es un nombre de sucursal de verdad, se recorta a 20 en vez de dejar que
+ * Alanube rechace el comprobante.
+ */
+export function branchOfficeFor(sender: Sender): string | undefined {
+  const branch = (sender.branchOffice ?? "").trim();
+  if (!branch) return undefined;
+  const same = (other: string | undefined) =>
+    (other ?? "").trim().toLowerCase() === branch.toLowerCase();
+  if (same(sender.companyName) || same(sender.tradename)) return undefined;
+  return clip(branch, 20);
+}
+
 export interface Sender {
   rnc: string;
   companyName: string;
@@ -235,21 +256,27 @@ export function buildAlanubePayload(
     }
   }
 
+  // Los textos van recortados al largo maximo del esquema e-CF. Alanube valida
+  // ese largo ANTES de mandar a la DGII y responde 400: el documento muere
+  // como rechazado y el e-NCF queda sin usar. Paso con 007 BAR & SNACK
+  // (2026-11-03): `businesses.branch_name` = "007 BAR & SNACK, S.R.L" (22) en
+  // `branchOffice` (max 20) tumbo 27 comprobantes seguidos.
   const senderPayload: Record<string, unknown> = {
     rnc: sender.rnc,
-    companyName: sender.companyName,
-    address: sender.address,
+    companyName: clip(sender.companyName, 150),
+    address: clip(sender.address, 100),
     stampDate,
   };
-  if (sender.tradename) senderPayload.tradename = sender.tradename;
-  if (sender.branchOffice) senderPayload.branchOffice = sender.branchOffice;
+  if (sender.tradename) senderPayload.tradename = clip(sender.tradename, 150);
+  const branchOffice = branchOfficeFor(sender);
+  if (branchOffice) senderPayload.branchOffice = branchOffice;
   if (sender.mail) senderPayload.mail = sender.mail;
 
   let buyer: Record<string, unknown> | undefined;
   if (buyerRequired || doc.customer_rnc || (doc.customer_name && doc.customer_name !== "Consumidor Final")) {
-    buyer = { companyName: doc.customer_name || "Consumidor Final" };
+    buyer = { companyName: clip(doc.customer_name || "Consumidor Final", 150) };
     if (doc.customer_rnc) buyer.rnc = doc.customer_rnc;
-    if (doc.customer_address) buyer.address = doc.customer_address;
+    if (doc.customer_address) buyer.address = clip(doc.customer_address, 100);
   }
 
   const amountOf = (it: OrderItem): number =>

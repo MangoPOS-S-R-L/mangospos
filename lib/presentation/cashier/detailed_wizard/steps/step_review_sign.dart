@@ -83,7 +83,7 @@ class _StepReviewSignState extends ConsumerState<StepReviewSign> {
             charCount: state.supervisorNote.length,
           ),
           const SizedBox(height: 16),
-          const _ImmutabilityNotice(),
+          _ImmutabilityNotice(showComparison: widget.input.showComparison),
         ],
       ),
     );
@@ -299,7 +299,11 @@ class _SupervisorNote extends StatelessWidget {
 }
 
 class _ImmutabilityNotice extends StatelessWidget {
-  const _ImmutabilityNotice();
+  const _ImmutabilityNotice({required this.showComparison});
+
+  /// Con la comparación encendida, el resultado se le muestra al que cierra
+  /// apenas firma; decir que "solo la ve el supervisor" sería falso.
+  final bool showComparison;
 
   @override
   Widget build(BuildContext context) {
@@ -310,16 +314,24 @@ class _ImmutabilityNotice extends StatelessWidget {
         borderRadius: BorderRadius.circular(8),
         border: Border.all(color: const Color(0xFFFCD34D)),
       ),
-      child: const Row(
+      child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Icon(Icons.warning_amber_rounded, color: Color(0xFF92400E), size: 18),
-          SizedBox(width: 8),
+          const Icon(
+            Icons.warning_amber_rounded,
+            color: Color(0xFF92400E),
+            size: 18,
+          ),
+          const SizedBox(width: 8),
           Expanded(
             child: Text(
-              'Una vez firmado, el conteo no se puede modificar. La diferencia '
-              'contra el sistema la verá únicamente el supervisor.',
-              style: TextStyle(
+              showComparison
+                  ? 'Una vez firmado, el conteo no se puede modificar. Al '
+                        'firmar verás la diferencia contra el sistema.'
+                  : 'Una vez firmado, el conteo no se puede modificar. La '
+                        'diferencia contra el sistema la verá únicamente el '
+                        'supervisor.',
+              style: const TextStyle(
                 color: Color(0xFF92400E),
                 fontSize: 12,
                 height: 1.4,

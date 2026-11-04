@@ -40,6 +40,24 @@ class _FakePosSettingsRepository extends PosSettingsRepository {
   @override
   Future<bool> getCashClosePrintProductsByArea(String businessId) async => false;
 
+  // Quinto ajuste (20261104_0004): mostrar la comparación al cerrar.
+  bool showComparison = true;
+  bool? lastSetShowComparison;
+
+  @override
+  Future<bool> getCashCloseShowComparison(String businessId) async =>
+      showComparison;
+
+  @override
+  Future<void> setCashCloseShowComparison({
+    required String businessId,
+    required bool enabled,
+  }) async {
+    lastBusinessId = businessId;
+    lastSetShowComparison = enabled;
+    showComparison = enabled;
+  }
+
   @override
   Future<void> setCashCloseMode({
     required String businessId,
@@ -133,5 +151,32 @@ void main() {
 
     expect(fake.lastSetMode, equals(PosSettingsRepository.cashCloseCompact));
     expect(find.text('Modo de cierre: compacto (1 paso)'), findsOneWidget);
+  });
+
+  testWidgets('apagar «Mostrar la comparación» lo guarda', (tester) async {
+    final fake = await pumpView(tester);
+
+    final toggle = find.ancestor(
+      of: find.text('Mostrar la comparación al cerrar'),
+      matching: find.byType(Row),
+    );
+    final comparisonSwitch = find.descendant(
+      of: toggle.first,
+      matching: find.byType(Switch),
+    );
+    expect(tester.widget<Switch>(comparisonSwitch).value, isTrue);
+
+    await tester.ensureVisible(comparisonSwitch);
+    await tester.tap(comparisonSwitch);
+    await tester.pumpAndSettle();
+
+    expect(fake.lastSetShowComparison, isFalse);
+    expect(fake.lastBusinessId, equals('biz-1'));
+    expect(
+      find.text(
+        'Comparación oculta: al cerrar solo se verá e imprimirá lo contado.',
+      ),
+      findsOneWidget,
+    );
   });
 }

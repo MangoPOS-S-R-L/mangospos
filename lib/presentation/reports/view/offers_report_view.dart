@@ -56,7 +56,11 @@ class _OffersReportBody extends StatelessWidget {
           accentColor: _kOffersAccent,
           trailing: [
             ReportHeroStat(
-              label: 'Productos despachados',
+              label: 'Ofertas aplicadas',
+              value: qtyFormat.format(viewModel.offersTotalOffers),
+            ),
+            ReportHeroStat(
+              label: 'Productos en oferta',
               value: qtyFormat.format(viewModel.offersTotalQuantity),
             ),
             ReportHeroStat(
@@ -110,7 +114,8 @@ class _OffersReportBody extends StatelessWidget {
             const SizedBox(height: AppSpacing.sectionGap),
             const ReportSectionLabel(
               title: 'Productos en oferta',
-              subtitle: 'Cantidad total despachada por cada producto.',
+              subtitle: 'Productos que entraron en una oferta, por producto '
+                  '(un 2x1 cuenta 2).',
             ),
             const SizedBox(height: AppSpacing.itemGap),
             _ProductTotalsCard(
@@ -469,6 +474,7 @@ class _OffersDetailTable extends StatelessWidget {
     final isMobile = ResponsiveHelper.isMobile(context);
     final dateFormat =
         DateFormat(isMobile ? 'dd/MM HH:mm' : 'dd/MM/yyyy HH:mm:ss');
+    final totalOffers = rows.fold<double>(0, (s, r) => s + r.offers);
     final totalQty = rows.fold<double>(0, (s, r) => s + r.quantity);
     final totalValorMenu = rows.fold<double>(0, (s, r) => s + r.valorMenu);
     final totalDescuento = rows.fold<double>(0, (s, r) => s + r.descuento);
@@ -488,7 +494,8 @@ class _OffersDetailTable extends StatelessWidget {
                   'Fecha',
                   row.dateTime != null ? dateFormat.format(row.dateTime!) : '—',
                 ),
-                ReportRecordField('Cantidad', qtyFormat.format(row.quantity)),
+                ReportRecordField('Ofertas', qtyFormat.format(row.offers)),
+                ReportRecordField('Productos', qtyFormat.format(row.quantity)),
                 ReportRecordField('Valor', currency.format(row.valorMenu)),
                 ReportRecordField(
                   'Descuento',
@@ -502,7 +509,8 @@ class _OffersDetailTable extends StatelessWidget {
             title: 'Total',
             highlight: true,
             fields: [
-              ReportRecordField('Cantidad', qtyFormat.format(totalQty)),
+              ReportRecordField('Ofertas', qtyFormat.format(totalOffers)),
+              ReportRecordField('Productos', qtyFormat.format(totalQty)),
               ReportRecordField('Valor', currency.format(totalValorMenu)),
               ReportRecordField(
                 'Descuento',
@@ -526,7 +534,8 @@ class _OffersDetailTable extends StatelessWidget {
                 _headerCell('Fecha', flex: 3),
                 _headerCell('Oferta', flex: 2),
                 _headerCell('Producto', flex: 3),
-                _headerCell('Cant.', flex: 1, end: true),
+                _headerCell('Ofertas', flex: 1, end: true),
+                _headerCell('Prod.', flex: 1, end: true),
                 _headerCell('Valor', flex: 2, end: true),
                 _headerCell('Desc.', flex: 2, end: true),
               ],
@@ -553,6 +562,12 @@ class _OffersDetailTable extends StatelessWidget {
                     ),
                     _textCell(row.offerName, flex: 2, bold: true),
                     _textCell(row.productName, flex: 3),
+                    _textCell(
+                      qtyFormat.format(row.offers),
+                      flex: 1,
+                      end: true,
+                      bold: true,
+                    ),
                     _textCell(
                       qtyFormat.format(row.quantity),
                       flex: 1,
@@ -590,6 +605,7 @@ class _OffersDetailTable extends StatelessWidget {
                     ),
                   ),
                 ),
+                _totalCell(qtyFormat.format(totalOffers), flex: 1),
                 _totalCell(qtyFormat.format(totalQty), flex: 1),
                 _totalCell(currency.format(totalValorMenu), flex: 2),
                 _totalCell(currency.format(totalDescuento), flex: 2),

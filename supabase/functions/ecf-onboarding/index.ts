@@ -4,6 +4,15 @@
 //
 // POST /functions/v1/ecf-onboarding
 //   { action, business_id, ...params }
+//   { action, external_request_id, ...params }
+//
+// Dueño del alta: un negocio de MangoPOS (`business_id`) o una empresa de otra
+// app que comparte la cuenta de Alanube (`external_request_id`, la fila de
+// `external_ecf_requests` que mandó Busi Pos Web). Las empresas externas pasan
+// por la misma certificación ante la DGII, pero sus secuencias y su activación
+// las hace el cliente en su app: aquí no hay `fiscal_settings`, `ncf_sequences`
+// ni `business_alanube_settings` que tocar, y MangoPOS no escribe en esa base.
+// Solo operadores.
 //
 // Acciones:
 //   status            → todo lo que pinta la seccion del panel
@@ -12,7 +21,10 @@
 //   find_company      → empresas asociadas en Alanube con el RNC del negocio
 //   link_company      { alanube_company_id } — vincula una que ya existe
 //   register_company  { certificate?: { filename, content_base64, password } }
-//   save_certificate  { certificate } — guarda o reemplaza el .p12 cifrado
+//   save_certificate  { certificate, accept_certificate_storage? } — guarda o
+//                     reemplaza el .p12 cifrado. En una empresa externa exige
+//                     accept_certificate_storage: su app no pidió autorización
+//                     para guardarlo y el operador confirma que el cliente la dio.
 //   save_sequence     { sequence: SequenceInput } — desde el PDF de la DGII
 //   set_ecf_enabled   { enabled } — el mismo switch "Modalidad e-CF" de la POS
 //
@@ -178,6 +190,7 @@ const CLIENT_ROLES = new Set(["owner", "admin"]);
 interface RequestBody {
   action?: string;
   business_id?: string;
+  external_request_id?: string;
   data?: TaxpayerInput;
   details?: RequestDetailsInput;
   alanube_company_id?: string;
@@ -248,11 +261,69 @@ interface TestCaseRow {
   checked_at: string | null;
 }
 
+/** De quien es el alta: un negocio de MangoPOS o una solicitud de otra app. */
+type Owner = { kind: "business"; id: string } | { kind: "external"; id: string };
+
+/** Columna de `ecf_onboarding` y `ecf_test_set_cases` que guarda el dueño. */
+function ownerColumn(owner: Owner): "business_id" | "external_request_id" {
+  return owner.kind === "business" ? "business_id" : "external_request_id";
+}
+
+function sameOwner(a: Owner, b: Owner): boolean {
+  return a.kind === b.kind && a.id === b.id;
+}
+
+/** Parametros de las funciones de reemplazo del set (20261101_0002). */
+function ownerRpcArgs(owner: Owner): Record<string, string | null> {
+  // Sin p_external_request_id para un negocio: sigue sirviendo la firma vieja.
+  return owner.kind === "business"
+    ? { p_business_id: owner.id }
+    : { p_business_id: null, p_external_request_id: owner.id };
+}
+
+const EXTERNAL_REQUEST_COLUMNS =
+  "id, source, external_id, status, company_name, rnc, legal_name, trade_name, email, " +
+  "phone, legal_rep_name, branches, ecf_types, ofv_user, contact_name, contact_phone, " +
+  "already_authorized, alanube_company_id, company_registered, requested_at, received_at";
+
+/** Fila de `external_ecf_requests`: lo que mandó la otra app. */
+interface ExternalRequest {
+  id: string;
+  source: string;
+  external_id: string;
+  company_name: string | null;
+  rnc: string | null;
+  legal_name: string | null;
+  trade_name: string | null;
+  email: string | null;
+  phone: string | null;
+  contact_phone: string | null;
+  alanube_company_id: string | null;
+  [column: string]: unknown;
+}
+
 interface Ctx {
   service: SupabaseClient;
   userId: string;
-  businessId: string;
+  owner: Owner;
+  /** La solicitud, cuando el dueño es externo. */
+  external: ExternalRequest | null;
   body: RequestBody;
+}
+
+/** Pasos que viven en la base del negocio de MangoPOS (fiscal, secuencias, POS). */
+function businessIdOf(ctx: Ctx): string {
+  if (ctx.owner.kind === "business") return ctx.owner.id;
+  throw new HttpError(
+    409,
+    "external_company",
+    "Ese paso lo hace el cliente en su app (Busi Pos Web): MangoPOS no escribe en su base.",
+  );
+}
+
+/** "este negocio" / "esta empresa", para los mensajes. */
+function ownerNoun(owner: Owner): string {
+  return owner.kind === "business" ? "este negocio" : "esta empresa";
 }
 
 Deno.serve(async (req: Request) => {
@@ -275,11 +346,26 @@ Deno.serve(async (req: Request) => {
     return errorResponse(400, "invalid_request", "El body debe ser JSON");
   }
 
-  // list_requests es la unica accion que no es de un negocio.
-  const needsBusiness = body.action !== "list_requests";
+  // list_requests es la unica accion sin dueño.
+  const needsOwner = body.action !== "list_requests";
   const businessId = body.business_id?.trim() ?? "";
-  if (needsBusiness && !UUID_RE.test(businessId)) {
-    return errorResponse(400, "invalid_request", "business_id debe ser un UUID");
+  const externalRequestId = body.external_request_id?.trim() ?? "";
+  let owner: Owner | null = null;
+  if (needsOwner) {
+    if (businessId && externalRequestId) {
+      return errorResponse(400, "invalid_request", "Manda business_id o external_request_id, no los dos.");
+    }
+    if (externalRequestId) {
+      if (!UUID_RE.test(externalRequestId)) {
+        return errorResponse(400, "invalid_request", "external_request_id debe ser un UUID");
+      }
+      owner = { kind: "external", id: externalRequestId };
+    } else {
+      if (!UUID_RE.test(businessId)) {
+        return errorResponse(400, "invalid_request", "business_id debe ser un UUID");
+      }
+      owner = { kind: "business", id: businessId };
+    }
   }
 
   // ── Autorizacion ────────────────────────────────────────────────────────
@@ -299,7 +385,8 @@ Deno.serve(async (req: Request) => {
     return errorResponse(500, "rpc_error", "No se pudo verificar el operador", opErr.message);
   }
   if (isOperator !== true) {
-    if (!CLIENT_ACTIONS.has(body.action ?? "")) {
+    // Las empresas de otras apps no tienen dueño en este auth.users.
+    if (!CLIENT_ACTIONS.has(body.action ?? "") || owner?.kind !== "business") {
       return errorResponse(403, "forbidden", "Solo un operador de MangoPOS puede hacer el alta e-CF.");
     }
     const { data: role, error: roleErr } = await userClient.rpc("user_business_role", {
@@ -322,7 +409,7 @@ Deno.serve(async (req: Request) => {
     auth: { persistSession: false, autoRefreshToken: false },
   });
 
-  if (!needsBusiness) {
+  if (!owner) {
     try {
       return await actionListRequests(service);
     } catch (e) {
@@ -331,15 +418,27 @@ Deno.serve(async (req: Request) => {
     }
   }
 
-  const { data: biz, error: bizErr } = await service
-    .from("businesses")
-    .select("id")
-    .eq("id", businessId)
-    .maybeSingle();
-  if (bizErr) return errorResponse(500, "db_error", "No se pudo leer el negocio", bizErr.message);
-  if (!biz) return errorResponse(404, "business_not_found", "El negocio no existe");
+  let external: ExternalRequest | null = null;
+  if (owner.kind === "business") {
+    const { data: biz, error: bizErr } = await service
+      .from("businesses")
+      .select("id")
+      .eq("id", owner.id)
+      .maybeSingle();
+    if (bizErr) return errorResponse(500, "db_error", "No se pudo leer el negocio", bizErr.message);
+    if (!biz) return errorResponse(404, "business_not_found", "El negocio no existe");
+  } else {
+    const { data, error } = await service
+      .from("external_ecf_requests")
+      .select(EXTERNAL_REQUEST_COLUMNS)
+      .eq("id", owner.id)
+      .maybeSingle();
+    if (error) return errorResponse(500, "db_error", "No se pudo leer la solicitud", error.message);
+    if (!data) return errorResponse(404, "request_not_found", "La solicitud no existe");
+    external = data as unknown as ExternalRequest;
+  }
 
-  const ctx: Ctx = { service, userId: userData.user.id, businessId, body };
+  const ctx: Ctx = { service, userId: userData.user.id, owner, external, body };
 
   try {
     switch (body.action) {
@@ -395,31 +494,43 @@ Deno.serve(async (req: Request) => {
 
 // ── Acciones ─────────────────────────────────────────────────────────────
 
+/** Lo que una empresa externa no tiene en esta base (negocio, fiscal, secuencias, activacion). */
+const NOT_HERE = Promise.resolve({ data: null, error: null });
+
 async function actionStatus(ctx: Ctx): Promise<Response> {
-  const { service, businessId } = ctx;
+  const { service, owner, external } = ctx;
+  const businessId = owner.kind === "business" ? owner.id : null;
   const [bizRes, onboarding, fsRes, seqRes, settingsRes] = await Promise.all([
-    service
-      .from("businesses")
-      .select("id, business_name, branch_name, address")
-      .eq("id", businessId)
-      .maybeSingle(),
-    loadOnboarding(service, businessId),
-    service
-      .from("fiscal_settings")
-      .select("rnc, business_legal_name, ecf_enabled, default_ncf_type")
-      .eq("business_id", businessId)
-      .maybeSingle(),
-    service
-      .from("ncf_sequences")
-      .select("id, ncf_type, range_start, range_end, current_number, expiration_date, is_active, authorized_by")
-      .eq("business_id", businessId)
-      .in("ncf_type", ONBOARDING_SEQUENCE_TYPES)
-      .order("ncf_type"),
-    service
-      .from("business_alanube_settings")
-      .select("id, alanube_company_id, environment, mode, certification_status, webhooks_configured, updated_at")
-      .eq("business_id", businessId)
-      .maybeSingle(),
+    businessId
+      ? service
+        .from("businesses")
+        .select("id, business_name, branch_name, address")
+        .eq("id", businessId)
+        .maybeSingle()
+      : NOT_HERE,
+    loadOnboarding(service, owner),
+    businessId
+      ? service
+        .from("fiscal_settings")
+        .select("rnc, business_legal_name, ecf_enabled, default_ncf_type")
+        .eq("business_id", businessId)
+        .maybeSingle()
+      : NOT_HERE,
+    businessId
+      ? service
+        .from("ncf_sequences")
+        .select("id, ncf_type, range_start, range_end, current_number, expiration_date, is_active, authorized_by")
+        .eq("business_id", businessId)
+        .in("ncf_type", ONBOARDING_SEQUENCE_TYPES)
+        .order("ncf_type")
+      : NOT_HERE,
+    businessId
+      ? service
+        .from("business_alanube_settings")
+        .select("id, alanube_company_id, environment, mode, certification_status, webhooks_configured, updated_at")
+        .eq("business_id", businessId)
+        .maybeSingle()
+      : NOT_HERE,
   ]);
   for (const r of [bizRes, fsRes, seqRes, settingsRes]) {
     if (r.error) throw new HttpError(500, "db_error", "No se pudo leer el estado", r.error.message);
@@ -431,8 +542,9 @@ async function actionStatus(ctx: Ctx): Promise<Response> {
   const settings = settingsRes.data as { alanube_company_id: string } | null;
 
   // Tropella se activo antes de que existiera esta tabla: su ULID solo esta
-  // en business_alanube_settings.
-  const companyId = onboarding?.alanube_company_id ?? settings?.alanube_company_id ?? null;
+  // en business_alanube_settings. Una empresa externa la registra su app.
+  const companyId = onboarding?.alanube_company_id ?? settings?.alanube_company_id ??
+    external?.alanube_company_id ?? null;
   let company: ReturnType<typeof summarizeCompany> & { webhooks_ok: boolean } | null = null;
   let companyError: string | null = null;
   // Los sets solo interesan mientras la certificacion esta en curso.
@@ -451,21 +563,22 @@ async function actionStatus(ctx: Ctx): Promise<Response> {
       }
     })(),
     certifying && onboarding?.test_set_loaded_at
-      ? testSetSummary(service, businessId, onboarding, "ecf")
+      ? testSetSummary(service, owner, onboarding, "ecf")
       : Promise.resolve(null),
     certifying && onboarding?.approval_set_loaded_at
-      ? testSetSummary(service, businessId, onboarding, "acecf")
+      ? testSetSummary(service, owner, onboarding, "acecf")
       : Promise.resolve(null),
     certifying && onboarding?.simulation_set_generated_at
-      ? testSetSummary(service, businessId, onboarding, "sim")
+      ? testSetSummary(service, owner, onboarding, "sim")
       : Promise.resolve(null),
   ]);
 
   return jsonResponse({
     business: bizRes.data,
+    external_request: external,
     onboarding,
     fiscal,
-    fiscal_sync: onboarding
+    fiscal_sync: onboarding && businessId
       ? {
         rnc_matches: normalizeRnc(onboarding.rnc) === normalizeRnc(fiscal?.rnc),
         legal_name_matches: normalizeText(onboarding.legal_name) === normalizeText(fiscal?.business_legal_name),
@@ -483,26 +596,27 @@ async function actionStatus(ctx: Ctx): Promise<Response> {
 }
 
 async function actionSaveData(ctx: Ctx): Promise<Response> {
-  const { service, businessId, userId, body } = ctx;
+  const { service, owner, userId, body } = ctx;
   const v = validateTaxpayer(body.data ?? {});
   if (!v.ok) throw new HttpError(422, "invalid_data", v.errors.join(" "), v.errors);
 
-  const current = await loadOnboarding(service, businessId);
-  await assertRncMatchesLinkedCompany(service, businessId, current, v.value.rnc);
+  const current = await loadOnboarding(service, owner);
+  await assertRncMatchesLinkedCompany(ctx, current, v.value.rnc);
 
-  const saved = await upsertOnboarding(service, businessId, userId, current, { ...v.value });
-  await audit(service, userId, businessId, "save_data", { before: current, after: v.value });
+  const saved = await upsertOnboarding(service, owner, userId, current, { ...v.value });
+  await audit(service, userId, owner, "save_data", { before: current, after: v.value });
   return jsonResponse({ ok: true, onboarding: saved });
 }
 
 async function actionSyncFiscal(ctx: Ctx): Promise<Response> {
-  const { service, businessId, userId } = ctx;
-  const onboarding = await loadOnboarding(service, businessId);
+  const { service, owner, userId } = ctx;
+  const businessId = businessIdOf(ctx);
+  const onboarding = await loadOnboarding(service, owner);
   if (!onboarding?.rnc || !onboarding.legal_name) {
     throw new HttpError(409, "incomplete_data", "Guarda primero el RNC y la razon social.");
   }
   // Este RNC se imprime en todos los comprobantes de la POS, electronicos o no.
-  await assertRncMatchesLinkedCompany(service, businessId, onboarding, onboarding.rnc);
+  await assertRncMatchesLinkedCompany(ctx, onboarding, onboarding.rnc);
 
   const { data: before, error: readErr } = await service
     .from("fiscal_settings")
@@ -524,7 +638,7 @@ async function actionSyncFiscal(ctx: Ctx): Promise<Response> {
   const { error } = await write;
   if (error) throw new HttpError(500, "db_error", "No se pudo actualizar fiscal_settings", error.message);
 
-  await audit(service, userId, businessId, "sync_fiscal", {
+  await audit(service, userId, owner, "sync_fiscal", {
     before,
     after: { rnc: onboarding.rnc, business_legal_name: onboarding.legal_name },
   });
@@ -532,60 +646,68 @@ async function actionSyncFiscal(ctx: Ctx): Promise<Response> {
 }
 
 async function actionFindCompany(ctx: Ctx): Promise<Response> {
-  const { service, businessId } = ctx;
-  const rnc = await resolveRnc(service, businessId);
-  if (!rnc) throw new HttpError(409, "incomplete_data", "El negocio no tiene RNC para buscar.");
+  const { service } = ctx;
+  const rnc = await resolveRnc(ctx);
+  if (!rnc) throw new HttpError(409, "incomplete_data", `No hay RNC de ${ownerNoun(ctx.owner)} para buscar.`);
 
   const matches = companiesMatchingRnc(await listAssociated(alanubeOrThrow()), rnc);
-  const assigned = await assignedBusinesses(service, matches.map((m) => m.id));
+  const assigned = await assignedOwners(service, matches.map((m) => m.id));
 
   return jsonResponse({
     rnc,
-    matches: matches.map((m) => ({
-      ...summarizeCompany(m),
-      assigned_to_business_id: assigned.get(m.id) ?? null,
-    })),
+    matches: matches.map((m) => {
+      const taken = assigned.get(m.id);
+      return {
+        ...summarizeCompany(m),
+        assigned_to_business_id: taken?.kind === "business" ? taken.id : null,
+        assigned_to_external_request_id: taken?.kind === "external" ? taken.id : null,
+      };
+    }),
   });
 }
 
 async function actionLinkCompany(ctx: Ctx): Promise<Response> {
-  const { service, businessId, userId, body } = ctx;
+  const { service, owner, userId, body } = ctx;
   const companyId = body.alanube_company_id?.trim() ?? "";
   if (companyId.length === 0) {
     throw new HttpError(400, "invalid_request", "alanube_company_id es obligatorio");
   }
 
-  const current = await loadOnboarding(service, businessId);
+  const current = await loadOnboarding(service, owner);
   if (current?.alanube_company_id && current.alanube_company_id !== companyId) {
     throw new HttpError(
       409,
       "already_linked",
-      `Este negocio ya esta vinculado a la empresa ${current.alanube_company_id} de Alanube.`,
+      `${capitalize(ownerNoun(owner))} ya tiene vinculada la empresa ${current.alanube_company_id} de Alanube.`,
     );
   }
-  const { data: activeSettings, error: settingsErr } = await service
-    .from("business_alanube_settings")
-    .select("alanube_company_id")
-    .eq("business_id", businessId)
-    .maybeSingle();
-  if (settingsErr) throw new HttpError(500, "db_error", "No se pudo leer la activacion", settingsErr.message);
-  const activeId = (activeSettings as { alanube_company_id: string } | null)?.alanube_company_id;
+  const activeId = await fallbackCompanyId(ctx);
   if (activeId && activeId !== companyId) {
     throw new HttpError(
       409,
       "already_linked",
-      `Este negocio ya esta activado con la empresa ${activeId} de Alanube.`,
+      owner.kind === "business"
+        ? `Este negocio ya esta activado con la empresa ${activeId} de Alanube.`
+        : `Su app ya registro esta empresa en Alanube con el ID ${activeId}.`,
     );
   }
-  const owner = (await assignedBusinesses(service, [companyId])).get(companyId);
-  if (owner && owner !== businessId) {
-    throw new HttpError(409, "company_already_assigned", "Esa empresa de Alanube ya es de otro negocio.", {
-      assigned_to_business_id: owner,
-    });
+  const taken = (await assignedOwners(service, [companyId])).get(companyId);
+  if (taken && !sameOwner(taken, owner)) {
+    throw new HttpError(
+      409,
+      "company_already_assigned",
+      taken.kind === "business"
+        ? "Esa empresa de Alanube ya es de otro negocio."
+        : "Esa empresa de Alanube ya es de una solicitud de otra app.",
+      {
+        assigned_to_business_id: taken.kind === "business" ? taken.id : null,
+        assigned_to_external_request_id: taken.kind === "external" ? taken.id : null,
+      },
+    );
   }
 
-  const rnc = current?.rnc ?? await resolveRnc(service, businessId);
-  if (!rnc) throw new HttpError(409, "incomplete_data", "Guarda primero el RNC del negocio.");
+  const rnc = current?.rnc ?? await resolveRnc(ctx);
+  if (!rnc) throw new HttpError(409, "incomplete_data", `Guarda primero el RNC de ${ownerNoun(owner)}.`);
 
   let company: AssociatedCompany & Record<string, unknown>;
   try {
@@ -618,39 +740,49 @@ async function actionLinkCompany(ctx: Ctx): Promise<Response> {
     municipality: current?.municipality ?? str(company.municipality),
     email: current?.email ?? str(company.email),
   };
-  const saved = await upsertOnboarding(service, businessId, userId, current, {
+  const saved = await upsertOnboarding(service, owner, userId, current, {
     ...merged,
     alanube_company_id: companyId,
     company_linked_via: "existing",
     company_linked_at: new Date().toISOString(),
   });
-  await audit(service, userId, businessId, "link_company", { alanube_company_id: companyId });
+  await audit(service, userId, owner, "link_company", { alanube_company_id: companyId });
   return jsonResponse({ ok: true, onboarding: saved, company: summarizeCompany(company) });
 }
 
 async function actionRegisterCompany(ctx: Ctx): Promise<Response> {
-  const current = await loadOnboarding(ctx.service, ctx.businessId);
+  const current = await loadOnboarding(ctx.service, ctx.owner);
   const { saved, created } = await registerCompany(ctx, current);
   return jsonResponse({ ok: true, onboarding: saved, company: summarizeCompany(created) });
 }
 
 /** La carga manual recupera solicitudes anteriores que no conservaron el .p12. */
 async function actionSaveCertificate(ctx: Ctx): Promise<Response> {
-  const { service, businessId, userId, body } = ctx;
+  const { service, owner, userId, body } = ctx;
+  // La app de una empresa externa no le pidio al cliente permiso para
+  // guardarlo: el operador confirma que lo dio (queda en la auditoria).
+  if (owner.kind === "external" && body.accept_certificate_storage !== true) {
+    throw new HttpError(
+      422,
+      "storage_not_authorized",
+      "Confirma que el cliente autorizó a MangoPOS a guardar su certificado.",
+    );
+  }
   const result = validateCertificate(body.certificate ?? {});
   if (!result.ok) throw new HttpError(422, "invalid_certificate", result.errors.join(" "), result.errors);
   // No reemplazar un certificado utilizable por un archivo o clave erróneos.
   await signerOrThrow(result.value);
   const key = await credentialsKeyOrThrow();
-  const current = await loadOnboarding(service, businessId);
-  const certificate = await certificateWrite(key, result.value, businessId);
-  if (!(await audit(service, userId, businessId, "save_certificate", {
+  const current = await loadOnboarding(service, owner);
+  const certificate = await certificateWrite(key, result.value, owner);
+  if (!(await audit(service, userId, owner, "save_certificate", {
     certificate_file: certificate.certificate_filename,
     replacing: !!current?.certificate_updated_at,
+    ...(owner.kind === "external" ? { client_authorized_storage: true } : {}),
   }))) {
     throw new HttpError(500, "audit_failed", "No se pudo registrar la carga; el certificado no se guardó.");
   }
-  const saved = await upsertOnboarding(service, businessId, userId, current, certificate);
+  const saved = await upsertOnboarding(service, owner, userId, current, certificate);
   return jsonResponse({ ok: true, onboarding: saved });
 }
 
@@ -664,23 +796,24 @@ async function registerCompany(
   ctx: Ctx,
   current: OnboardingRow | null,
 ): Promise<{ saved: OnboardingRow; created: AssociatedCompany & Record<string, unknown> }> {
-  const { service, businessId, userId } = ctx;
+  const { service, owner, userId } = ctx;
 
   const data = validateTaxpayer(current ?? {}, { forRegistration: true });
   if (!data.ok) throw new HttpError(409, "incomplete_data", data.errors.join(" "), data.errors);
 
   if (current?.alanube_company_id) {
-    throw new HttpError(409, "already_linked", "Este negocio ya tiene su empresa en Alanube.");
+    throw new HttpError(409, "already_linked", `${capitalize(ownerNoun(owner))} ya tiene su empresa en Alanube.`);
   }
-  const { data: settings } = await service
-    .from("business_alanube_settings")
-    .select("alanube_company_id")
-    .eq("business_id", businessId)
-    .maybeSingle();
-  if (settings) {
-    throw new HttpError(409, "already_linked", "Este negocio ya esta activado con una empresa de Alanube.", {
-      alanube_company_id: (settings as { alanube_company_id: string }).alanube_company_id,
-    });
+  const activeId = await fallbackCompanyId(ctx);
+  if (activeId) {
+    throw new HttpError(
+      409,
+      "already_linked",
+      owner.kind === "business"
+        ? "Este negocio ya esta activado con una empresa de Alanube."
+        : "Su app ya registro esta empresa en Alanube.",
+      { alanube_company_id: activeId },
+    );
   }
 
   const cert = await certificateFor(ctx);
@@ -726,12 +859,12 @@ async function registerCompany(
   }
 
   try {
-    const saved = await upsertOnboarding(service, businessId, userId, current, {
+    const saved = await upsertOnboarding(service, owner, userId, current, {
       alanube_company_id: created.id,
       company_linked_via: "registered",
       company_linked_at: new Date().toISOString(),
     });
-    await audit(service, userId, businessId, "register_company", {
+    await audit(service, userId, owner, "register_company", {
       alanube_company_id: created.id,
       certificate_file: certificateFilename(cert),
       certificate_issuer: created.certificate?.issuerName ?? null,
@@ -752,7 +885,8 @@ async function registerCompany(
 }
 
 async function actionSaveSequence(ctx: Ctx): Promise<Response> {
-  const { service, businessId, userId, body } = ctx;
+  const { service, owner, userId, body } = ctx;
+  const businessId = businessIdOf(ctx);
   const input = body.sequence ?? {};
   const type = (input.ncf_type ?? "").trim().toUpperCase();
 
@@ -785,7 +919,7 @@ async function actionSaveSequence(ctx: Ctx): Promise<Response> {
     : await service.from("ncf_sequences").update(w.patch).eq("id", w.id);
   if (error) throw new HttpError(500, "db_error", "No se pudo guardar la secuencia", error.message);
 
-  await audit(service, userId, businessId, "save_sequence", {
+  await audit(service, userId, owner, "save_sequence", {
     ncf_type: type,
     before: existing,
     write: w,
@@ -794,7 +928,8 @@ async function actionSaveSequence(ctx: Ctx): Promise<Response> {
 }
 
 async function actionSetEcfEnabled(ctx: Ctx): Promise<Response> {
-  const { service, businessId, userId, body } = ctx;
+  const { service, owner, userId, body } = ctx;
+  const businessId = businessIdOf(ctx);
   if (typeof body.enabled !== "boolean") {
     throw new HttpError(400, "invalid_request", "enabled debe ser true o false");
   }
@@ -853,7 +988,7 @@ async function actionSetEcfEnabled(ctx: Ctx): Promise<Response> {
     .eq("business_id", businessId);
   if (error) throw new HttpError(500, "db_error", "No se pudo cambiar la modalidad", error.message);
 
-  await audit(service, userId, businessId, "set_ecf_enabled", {
+  await audit(service, userId, owner, "set_ecf_enabled", {
     before: { ecf_enabled: fs.ecf_enabled, default_ncf_type: fs.default_ncf_type },
     after: { ecf_enabled: enabled, default_ncf_type: newDefault },
   });
@@ -863,8 +998,7 @@ async function actionSetEcfEnabled(ctx: Ctx): Promise<Response> {
 // ── Certificacion ante la DGII ───────────────────────────────────────────
 
 async function actionPostulationInfo(ctx: Ctx): Promise<Response> {
-  const { service, businessId } = ctx;
-  const companyId = await requireCompanyId(service, businessId);
+  const companyId = await requireCompanyId(ctx);
   const alanube = alanubeOrThrow();
 
   const [providerRes, companyRes] = await Promise.allSettled([
@@ -893,11 +1027,11 @@ async function actionPostulationInfo(ctx: Ctx): Promise<Response> {
 }
 
 async function actionSignDocument(ctx: Ctx): Promise<Response> {
-  const { service, businessId, userId, body } = ctx;
+  const { service, owner, userId, body } = ctx;
   const xml = validateEnablingXml({ ...(body.xml ?? {}), kind: body.kind });
   if (!xml.ok) throw new HttpError(422, "invalid_xml", xml.errors.join(" "), xml.errors);
 
-  const companyId = await requireCompanyId(service, businessId);
+  const companyId = await requireCompanyId(ctx);
 
   const form = new FormData();
   form.append("xml", new Blob([new Uint8Array(xml.value.bytes)], { type: "application/xml" }), xml.value.filename);
@@ -920,12 +1054,12 @@ async function actionSignDocument(ctx: Ctx): Promise<Response> {
     throw new HttpError(502, "alanube_error", "Alanube firmo pero no devolvio el enlace del XML firmado.");
   }
 
-  const current = await loadOnboarding(service, businessId);
+  const current = await loadOnboarding(service, owner);
   const signedAt = new Date().toISOString();
-  await upsertOnboarding(service, businessId, userId, current, {
+  await upsertOnboarding(service, owner, userId, current, {
     [SIGNED_AT_COLUMN[xml.value.kind]]: signedAt,
   } as Partial<OnboardingRow>);
-  await audit(service, userId, businessId, "sign_document", {
+  await audit(service, userId, owner, "sign_document", {
     kind: xml.value.kind,
     filename: xml.value.filename,
     bytes: xml.value.bytes.length,
@@ -965,7 +1099,8 @@ function testSetDbError(error: { code?: string; message: string }, what: string)
     return new HttpError(
       500,
       "migration_missing",
-      "Falta aplicar la migracion 20261009_0006_ecf_test_set_atomic_replace.sql.",
+      "Falta aplicar la migracion 20261009_0006_ecf_test_set_atomic_replace.sql " +
+        "(y 20261101_0002_ecf_onboarding_external_owner.sql para empresas de otras apps).",
     );
   }
   return new HttpError(500, "db_error", what, error.message);
@@ -990,13 +1125,13 @@ interface TestCaseWithData extends TestCaseRow {
 
 async function loadTestCases(
   service: SupabaseClient,
-  businessId: string,
+  owner: Owner,
   kind: TestSetKind,
 ): Promise<TestCaseWithData[]> {
   const { data, error } = await service
     .from("ecf_test_set_cases")
     .select(`${TEST_CASE_COLUMNS}, fields, summary_fields`)
-    .eq("business_id", businessId)
+    .eq(ownerColumn(owner), owner.id)
     .eq("kind", kind)
     .order("position");
   if (error) throw testSetDbError(error, "No se pudo leer el set de pruebas");
@@ -1005,14 +1140,14 @@ async function loadTestCases(
 
 async function testSetSummary(
   service: SupabaseClient,
-  businessId: string,
+  owner: Owner,
   onboarding: OnboardingRow | null,
   kind: TestSetKind,
 ) {
   const { data, error } = await service
     .from("ecf_test_set_cases")
     .select(TEST_CASE_COLUMNS)
-    .eq("business_id", businessId)
+    .eq(ownerColumn(owner), owner.id)
     .eq("kind", kind)
     .order("position");
   if (error) throw testSetDbError(error, "No se pudo leer el set de pruebas");
@@ -1087,7 +1222,7 @@ async function signerOrThrow(cert: { content: string; password: string }): Promi
 
 /** Nunca seleccionar el bundle cifrado al construir status ni request_status. */
 async function certificateFor(ctx: Ctx): Promise<ValidCertificate> {
-  const { service, businessId, userId, body } = ctx;
+  const { service, owner, userId, body } = ctx;
   try {
     const resolved = await resolveCertificate(
       body.certificate,
@@ -1095,15 +1230,16 @@ async function certificateFor(ctx: Ctx): Promise<ValidCertificate> {
         const { data, error } = await service
           .from("ecf_onboarding")
           .select("certificate_enc")
-          .eq("business_id", businessId)
+          .eq(ownerColumn(owner), owner.id)
           .maybeSingle();
         if (error) throw new HttpError(500, "db_error", "No se pudo leer el certificado guardado.", error.message);
         return (data as { certificate_enc: string | null } | null)?.certificate_enc ?? null;
       },
       credentialsKeyOrThrow,
-      businessId,
+      // Dato autenticado del cifrado: el id del dueño (UUID, no choca entre tablas).
+      owner.id,
     );
-    if (resolved.stored && !(await audit(service, userId, businessId, "use_saved_certificate", {
+    if (resolved.stored && !(await audit(service, userId, owner, "use_saved_certificate", {
       for_action: body.action,
       certificate_file: certificateFilename(resolved.certificate),
     }))) {
@@ -1117,19 +1253,19 @@ async function certificateFor(ctx: Ctx): Promise<ValidCertificate> {
   }
 }
 
-async function certificateWrite(key: CryptoKey, cert: ValidCertificate, businessId: string): Promise<OnboardingWrite> {
+async function certificateWrite(key: CryptoKey, cert: ValidCertificate, owner: Owner): Promise<OnboardingWrite> {
   return {
     certificate_filename: certificateFilename(cert),
     certificate_updated_at: new Date().toISOString(),
-    certificate_enc: await sealCertificate(key, cert, businessId),
+    certificate_enc: await sealCertificate(key, cert, owner.id),
     // Una renovación debe autenticarse con el certificado nuevo.
     dgii_test_token_enc: null,
     dgii_test_token_expires_at: null,
   };
 }
 
-function tokenContext(businessId: string): string {
-  return `${businessId}:dgii-test-token`;
+function tokenContext(owner: Owner): string {
+  return `${owner.id}:dgii-test-token`;
 }
 
 /** Semilla firmada → token de CerteCF. Se guarda cifrado para "Consultar". */
@@ -1137,7 +1273,7 @@ async function authenticateDgii(
   dgii: DgiiCertificationClient,
   signer: DgiiSigner,
   service: SupabaseClient,
-  businessId: string,
+  owner: Owner,
 ): Promise<string> {
   let token;
   try {
@@ -1148,11 +1284,11 @@ async function authenticateDgii(
     throw new HttpError(502, "dgii_error", `No se pudo autenticar con la DGII: ${errorText(e)}`, e instanceof DgiiError ? e.body : undefined);
   }
   try {
-    const sealed = await sealSecret(await credentialsKeyOrThrow(), token.token, tokenContext(businessId));
+    const sealed = await sealSecret(await credentialsKeyOrThrow(), token.token, tokenContext(owner));
     const { error } = await service
       .from("ecf_onboarding")
       .update({ dgii_test_token_enc: sealed, dgii_test_token_expires_at: token.expiresAt.toISOString() })
-      .eq("business_id", businessId);
+      .eq(ownerColumn(owner), owner.id);
     if (error) console.error("ecf-onboarding: no se guardo el token de la DGII:", error.message);
   } catch (e) {
     // Sin llave igual se manda; solo que "Consultar" pedira el certificado.
@@ -1162,19 +1298,19 @@ async function authenticateDgii(
 }
 
 /** La DGII ya no acepta el token guardado (401): el proximo envio se autentica de nuevo. */
-async function forgetDgiiTokenOn401(e: unknown, service: SupabaseClient, businessId: string): Promise<void> {
+async function forgetDgiiTokenOn401(e: unknown, service: SupabaseClient, owner: Owner): Promise<void> {
   if (!(e instanceof DgiiError) || e.status !== 401) return;
   await service
     .from("ecf_onboarding")
     .update({ dgii_test_token_enc: null, dgii_test_token_expires_at: null })
-    .eq("business_id", businessId);
+    .eq(ownerColumn(owner), owner.id);
 }
 
-async function storedDgiiToken(service: SupabaseClient, businessId: string): Promise<string | null> {
+async function storedDgiiToken(service: SupabaseClient, owner: Owner): Promise<string | null> {
   const { data, error } = await service
     .from("ecf_onboarding")
     .select("dgii_test_token_enc, dgii_test_token_expires_at")
-    .eq("business_id", businessId)
+    .eq(ownerColumn(owner), owner.id)
     .maybeSingle();
   if (error) return null;
   const row = data as { dgii_test_token_enc: string | null; dgii_test_token_expires_at: string | null } | null;
@@ -1182,7 +1318,7 @@ async function storedDgiiToken(service: SupabaseClient, businessId: string): Pro
   if (!row?.dgii_test_token_enc || !row.dgii_test_token_expires_at) return null;
   if (new Date(row.dgii_test_token_expires_at).getTime() < Date.now() + 60_000) return null;
   try {
-    return await openSecret(await credentialsKeyOrThrow(), row.dgii_test_token_enc, tokenContext(businessId));
+    return await openSecret(await credentialsKeyOrThrow(), row.dgii_test_token_enc, tokenContext(owner));
   } catch {
     return null;
   }
@@ -1195,7 +1331,7 @@ async function sendTestCase(
   dgii: DgiiCertificationClient,
   token: string,
   service: SupabaseClient,
-  businessId: string,
+  owner: Owner,
 ): Promise<string | null> {
   const now = new Date().toISOString();
   let signed: string;
@@ -1214,7 +1350,7 @@ async function sendTestCase(
         : await dgii.sendEcf(token, dgiiFilename(c), signed);
     }
   } catch (e) {
-    await forgetDgiiTokenOn401(e, service, businessId);
+    await forgetDgiiTokenOn401(e, service, owner);
     await updateTestCase(service, c, {
       status: "error",
       messages: dgiiErrorMessages(e),
@@ -1248,7 +1384,7 @@ async function refreshTrackIds(
   dgii: DgiiCertificationClient,
   token: string,
   service: SupabaseClient,
-  businessId: string,
+  owner: Owner,
   outOfTime: () => boolean,
 ): Promise<number> {
   let open = 0;
@@ -1272,7 +1408,7 @@ async function refreshTrackIds(
     } catch (e) {
       console.error(`ecf-onboarding: consulta de ${c.encf} fallo:`, errorText(e));
       if (e instanceof DgiiError && e.status === 401) {
-        await forgetDgiiTokenOn401(e, service, businessId);
+        await forgetDgiiTokenOn401(e, service, owner);
         throw new HttpError(409, "dgii_session_expired", "La sesion con la DGII vencio: elige el certificado otra vez.");
       }
       open++;
@@ -1300,7 +1436,7 @@ function testCaseRows(cases: TestSetCase[]) {
 }
 
 async function actionImportTestSet(ctx: Ctx): Promise<Response> {
-  const { service, businessId, userId, body } = ctx;
+  const { service, owner, userId, body } = ctx;
   const expected = body.set_kind === undefined ? null : setKindOf(body.set_kind);
   const { filename, bytes } = decodeUpload(body.file);
   let file;
@@ -1322,38 +1458,38 @@ async function actionImportTestSet(ctx: Ctx): Promise<Response> {
   const cases = parsed.value;
 
   // La DGII arma el set para un RNC: el de otro contribuyente no sirve.
-  const rnc = await resolveRnc(service, businessId);
+  const rnc = await resolveRnc(ctx);
   if (!rnc) throw new HttpError(409, "incomplete_data", "Guarda primero el RNC del contribuyente.");
   const fileRnc = cases[0].signer_rnc;
   if (normalizeRnc(fileRnc) !== normalizeRnc(rnc)) {
     throw new HttpError(
       409,
       "rnc_mismatch",
-      `El archivo es del RNC ${fileRnc || "(sin RNC)"} y este negocio tiene el ${rnc}.`,
+      `El archivo es del RNC ${fileRnc || "(sin RNC)"} y ${ownerNoun(owner)} tiene el ${rnc}.`,
     );
   }
 
   // Borrar y guardar en una sola transaccion: si el set nuevo no entra, el
   // anterior queda como estaba.
   const { error: replaceErr } = await service.rpc("fn_ecf_replace_test_set_cases", {
-    p_business_id: businessId,
+    ...ownerRpcArgs(owner),
     p_kind: kind,
     p_cases: testCaseRows(cases),
   });
   if (replaceErr) throw testSetDbError(replaceErr, "No se pudo guardar el set de pruebas");
 
-  const current = await loadOnboarding(service, businessId);
+  const current = await loadOnboarding(service, owner);
   const loadedAt = new Date().toISOString();
   const saved = await upsertOnboarding(
     service,
-    businessId,
+    owner,
     userId,
     current,
     kind === "ecf"
       ? { test_set_filename: filename, test_set_loaded_at: loadedAt }
       : { approval_set_filename: filename, approval_set_loaded_at: loadedAt },
   );
-  await audit(service, userId, businessId, "import_test_set", {
+  await audit(service, userId, owner, "import_test_set", {
     kind,
     filename,
     cases: cases.length,
@@ -1361,15 +1497,15 @@ async function actionImportTestSet(ctx: Ctx): Promise<Response> {
     rfce_sheet: file.kind === "ecf" ? file.sheets.rfce !== null : null,
     replaced: (kind === "ecf" ? current?.test_set_filename : current?.approval_set_filename) ?? null,
   });
-  return jsonResponse({ ok: true, kind, test_set: await testSetSummary(service, businessId, saved, kind) });
+  return jsonResponse({ ok: true, kind, test_set: await testSetSummary(service, owner, saved, kind) });
 }
 
 async function actionSendTestSet(ctx: Ctx): Promise<Response> {
-  const { service, businessId, userId, body } = ctx;
+  const { service, owner, userId, body } = ctx;
   const kind = setKindOf(body.set_kind);
   const cert = await certificateFor(ctx);
 
-  const cases = await loadTestCases(service, businessId, kind);
+  const cases = await loadTestCases(service, owner, kind);
   if (cases.length === 0) {
     throw new HttpError(409, "no_test_set", `Primero carga el archivo de ${SET_NAMES[kind]} de la DGII.`);
   }
@@ -1391,8 +1527,8 @@ async function actionSendTestSet(ctx: Ctx): Promise<Response> {
   const signer = await signerOrThrow(cert);
   const dgii = new DgiiCertificationClient();
   // Los lotes siguientes reusan la sesion de la DGII (dura ~1 h).
-  const token = await storedDgiiToken(service, businessId) ??
-    await authenticateDgii(dgii, signer, service, businessId);
+  const token = await storedDgiiToken(service, owner) ??
+    await authenticateDgii(dgii, signer, service, owner);
 
   const byEncf = new Map(cases.map((c) => [c.encf, c]));
   let sent = 0;
@@ -1401,7 +1537,7 @@ async function actionSendTestSet(ctx: Ctx): Promise<Response> {
   const sendAll = async (list: TestCaseWithData[]): Promise<{ stop: string | null; timedOut: boolean }> => {
     for (const c of list) {
       if (outOfTime()) return { stop: null, timedOut: true };
-      const stop = await sendTestCase(c, signer, dgii, token, service, businessId);
+      const stop = await sendTestCase(c, signer, dgii, token, service, owner);
       sent++;
       if (stop) return { stop, timedOut: false };
     }
@@ -1426,7 +1562,7 @@ async function actionSendTestSet(ctx: Ctx): Promise<Response> {
   if (!stopped && !more && notes.length > 0) {
     while (!notes.every(referenceReady) && !notes.some(referenceRejected) && !outOfTime()) {
       await sleep(TEST_SET_POLL_INTERVAL_MS);
-      await refreshTrackIds(cases, dgii, token, service, businessId, outOfTime);
+      await refreshTrackIds(cases, dgii, token, service, owner, outOfTime);
     }
     run = await sendAll(notes.filter(referenceReady));
     stopped = run.stop;
@@ -1442,10 +1578,10 @@ async function actionSendTestSet(ctx: Ctx): Promise<Response> {
   // Lo recien mandado suele quedar listo en segundos.
   while (cases.some((c) => c.status === "sent") && !outOfTime()) {
     await sleep(TEST_SET_POLL_INTERVAL_MS);
-    await refreshTrackIds(cases, dgii, token, service, businessId, outOfTime);
+    await refreshTrackIds(cases, dgii, token, service, owner, outOfTime);
   }
 
-  await audit(service, userId, businessId, "send_test_set", {
+  await audit(service, userId, owner, "send_test_set", {
     kind,
     sent,
     more,
@@ -1453,27 +1589,27 @@ async function actionSendTestSet(ctx: Ctx): Promise<Response> {
     certificate_subject: signer.subject,
     statuses: Object.fromEntries(cases.map((c) => [c.encf, c.status])),
   });
-  const onboarding = await loadOnboarding(service, businessId);
+  const onboarding = await loadOnboarding(service, owner);
   return jsonResponse({
     ok: true,
     sent,
     more: more && !stopped,
     stopped_reason: stopped,
-    test_set: await testSetSummary(service, businessId, onboarding, kind),
+    test_set: await testSetSummary(service, owner, onboarding, kind),
   });
 }
 
 async function actionCheckTestSet(ctx: Ctx): Promise<Response> {
-  const { service, businessId, body } = ctx;
+  const { service, owner, body } = ctx;
   // Solo los e-CF quedan "en proceso": el resumen y la aprobacion comercial responden en el acto.
   const kind = setKindOf(body.set_kind);
   if (kind === "acecf") throw new HttpError(400, "invalid_request", "Las aprobaciones comerciales no se consultan.");
-  const cases = await loadTestCases(service, businessId, kind);
+  const cases = await loadTestCases(service, owner, kind);
   if (cases.some((c) => c.status === "sent" && c.track_id)) {
     const started = Date.now();
     const outOfTime = () => Date.now() - started > TEST_SET_SEND_BUDGET_MS;
     const dgii = new DgiiCertificationClient();
-    let token = await storedDgiiToken(service, businessId);
+    let token = await storedDgiiToken(service, owner);
     if (!token) {
       let cert: ValidCertificate;
       try {
@@ -1489,22 +1625,22 @@ async function actionCheckTestSet(ctx: Ctx): Promise<Response> {
         }
         throw e;
       }
-      token = await authenticateDgii(dgii, await signerOrThrow(cert), service, businessId);
+      token = await authenticateDgii(dgii, await signerOrThrow(cert), service, owner);
     }
-    await refreshTrackIds(cases, dgii, token, service, businessId, outOfTime);
+    await refreshTrackIds(cases, dgii, token, service, owner, outOfTime);
   }
-  const onboarding = await loadOnboarding(service, businessId);
-  return jsonResponse({ ok: true, test_set: await testSetSummary(service, businessId, onboarding, kind) });
+  const onboarding = await loadOnboarding(service, owner);
+  return jsonResponse({ ok: true, test_set: await testSetSummary(service, owner, onboarding, kind) });
 }
 
 async function actionTestCaseXml(ctx: Ctx): Promise<Response> {
-  const { service, businessId, body } = ctx;
+  const { service, owner, body } = ctx;
   const id = body.case_id?.trim() ?? "";
   if (!UUID_RE.test(id)) throw new HttpError(400, "invalid_request", "case_id debe ser un UUID");
   const { data, error } = await service
     .from("ecf_test_set_cases")
     .select("encf, case_id, via, fields, signed_xml")
-    .eq("business_id", businessId)
+    .eq(ownerColumn(owner), owner.id)
     .eq("id", id)
     .maybeSingle();
   if (error) throw testSetDbError(error, "No se pudo leer el comprobante");
@@ -1529,33 +1665,54 @@ async function actionTestCaseXml(ctx: Ctx): Promise<Response> {
 }
 
 interface RncFamily {
-  /** Otros negocios con el mismo RNC (sucursales del mismo contribuyente). */
-  businessIds: string[];
+  /**
+   * Otras altas con el mismo RNC: sucursales del mismo contribuyente, o la
+   * misma empresa en MangoPOS y en otra app.
+   */
+  owners: Owner[];
   /** e-NCF que ya usaron (sets de datos y de simulacion). */
   usedEncf: Array<{ ecf_type: string; encf: string }>;
   sequences: Array<Record<string, number>>;
 }
 
-async function rncFamily(service: SupabaseClient, businessId: string, rnc: string): Promise<RncFamily> {
+/** Filtro PostgREST de los casos de varios dueños (ids de la BD: UUID). */
+function ownersFilter(owners: Owner[]): string {
+  const ids = (kind: Owner["kind"]) => owners.filter((o) => o.kind === kind).map((o) => o.id);
+  return [
+    ids("business").length > 0 ? `business_id.in.(${ids("business").join(",")})` : null,
+    ids("external").length > 0 ? `external_request_id.in.(${ids("external").join(",")})` : null,
+  ].filter(Boolean).join(",");
+}
+
+function rowOwner(row: { business_id: string | null; external_request_id: string | null }): Owner {
+  return row.business_id
+    ? { kind: "business", id: row.business_id }
+    : { kind: "external", id: row.external_request_id ?? "" };
+}
+
+async function rncFamily(service: SupabaseClient, owner: Owner, rnc: string): Promise<RncFamily> {
   const { data, error } = await service
     .from("ecf_onboarding")
-    .select("business_id, simulation_sequences")
-    .eq("rnc", rnc)
-    .neq("business_id", businessId);
-  if (error) throw new HttpError(500, "db_error", "No se pudieron leer los otros negocios del RNC", error.message);
-  const rows = (data ?? []) as Array<{ business_id: string; simulation_sequences: Record<string, number> | null }>;
-  const businessIds = rows.map((r) => r.business_id);
+    .select("business_id, external_request_id, simulation_sequences")
+    .eq("rnc", rnc);
+  if (error) throw new HttpError(500, "db_error", "No se pudieron leer las otras altas del RNC", error.message);
+  const rows = ((data ?? []) as Array<{
+    business_id: string | null;
+    external_request_id: string | null;
+    simulation_sequences: Record<string, number> | null;
+  }>).filter((r) => !sameOwner(rowOwner(r), owner));
+  const owners = rows.map(rowOwner);
   let usedEncf: RncFamily["usedEncf"] = [];
-  if (businessIds.length > 0) {
+  if (owners.length > 0) {
     const { data: used, error: usedErr } = await service
       .from("ecf_test_set_cases")
       .select("ecf_type, encf")
-      .in("business_id", businessIds)
+      .or(ownersFilter(owners))
       .in("kind", ["ecf", "sim"]);
     if (usedErr) throw testSetDbError(usedErr, "No se pudieron leer los e-NCF ya usados del RNC");
     usedEncf = (used ?? []) as RncFamily["usedEncf"];
   }
-  return { businessIds, usedEncf, sequences: rows.map((r) => r.simulation_sequences ?? {}) };
+  return { owners, usedEncf, sequences: rows.map((r) => r.simulation_sequences ?? {}) };
 }
 
 type SimulationModels = SimulationTemplate[] & { source: string };
@@ -1568,29 +1725,34 @@ type SimulationModels = SimulationTemplate[] & { source: string };
  */
 async function simulationTemplates(
   service: SupabaseClient,
-  businessId: string,
+  owner: Owner,
   family: RncFamily,
 ): Promise<SimulationModels> {
   const tag = (list: SimulationTemplate[], source: string) => Object.assign(list, { source }) as SimulationModels;
 
-  const own = await loadTestCases(service, businessId, "ecf");
+  const own = await loadTestCases(service, owner, "ecf");
   if (own.length > 0) return tag(own as unknown as SimulationTemplate[], "own");
 
-  if (family.businessIds.length > 0) {
+  if (family.owners.length > 0) {
     const { data, error } = await service
       .from("ecf_test_set_cases")
-      .select("business_id, position, ecf_type, encf, status, fields")
-      .in("business_id", family.businessIds)
+      .select("business_id, external_request_id, position, ecf_type, encf, status, fields")
+      .or(ownersFilter(family.owners))
       .eq("kind", "ecf")
       .order("position");
     if (error) throw testSetDbError(error, "No se pudo leer el set de datos de las otras sucursales");
-    const rows = (data ?? []) as Array<SimulationTemplate & { business_id: string; status: string }>;
+    const rows = ((data ?? []) as Array<
+      SimulationTemplate & { business_id: string | null; external_request_id: string | null; status: string }
+    >).map((r) => {
+      const o = rowOwner(r);
+      return { ...r, ownerKey: `${o.kind}:${o.id}` };
+    });
     const score = new Map<string, number>();
     for (const r of rows) {
-      score.set(r.business_id, (score.get(r.business_id) ?? 0) + (r.status === "accepted" || r.status === "conditional" ? 1 : 0));
+      score.set(r.ownerKey, (score.get(r.ownerKey) ?? 0) + (r.status === "accepted" || r.status === "conditional" ? 1 : 0));
     }
     const best = [...score.entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
-    if (best) return tag(rows.filter((r) => r.business_id === best), `business:${best}`);
+    if (best) return tag(rows.filter((r) => r.ownerKey === best), best);
   }
 
   return tag(DGII_SIMULATION_TEMPLATES.map((t) => ({ ...t, fields: [...t.fields] })), "dgii");
@@ -1601,15 +1763,15 @@ async function simulationTemplates(
  * generar reemplaza los casos y SIEMPRE usa e-NCF nuevos.
  */
 async function actionGenerateSimulationSet(ctx: Ctx): Promise<Response> {
-  const { service, businessId, userId, body } = ctx;
-  const onboarding = await loadOnboarding(service, businessId);
+  const { service, owner, external, userId, body } = ctx;
+  const onboarding = await loadOnboarding(service, owner);
   if (!onboarding?.rnc || !onboarding.legal_name || !onboarding.fiscal_address) {
     throw new HttpError(409, "incomplete_data", "Faltan el RNC, la razon social o la direccion fiscal del contribuyente.");
   }
   const rnc = normalizeRnc(onboarding.rnc);
-  const family = await rncFamily(service, businessId, rnc);
-  const templates = await simulationTemplates(service, businessId, family);
-  const current = await loadTestCases(service, businessId, "sim");
+  const family = await rncFamily(service, owner, rnc);
+  const templates = await simulationTemplates(service, owner, family);
+  const current = await loadTestCases(service, owner, "sim");
   // Sin cantidades (panel viejo) va el set completo, como antes.
   let models = templates as unknown as SimulationTemplate[];
   if (body.counts && typeof body.counts === "object") {
@@ -1639,7 +1801,8 @@ async function actionGenerateSimulationSet(ctx: Ctx): Promise<Response> {
       address: onboarding.fiscal_address,
       province: onboarding.province ?? null,
       municipality: onboarding.municipality ?? null,
-      phone: onboarding.phone ?? onboarding.contact_phone ?? null,
+      // Una empresa externa no pasa por submit_request: el telefono lo mando su app.
+      phone: onboarding.phone ?? onboarding.contact_phone ?? external?.phone ?? external?.contact_phone ?? null,
       email: onboarding.email ?? null,
     },
     dgiiTimestamp().slice(0, 10),
@@ -1654,7 +1817,7 @@ async function actionGenerateSimulationSet(ctx: Ctx): Promise<Response> {
   const sequences: Record<string, number> = { ...(onboarding.simulation_sequences ?? {}) };
   for (const [type, n] of Object.entries(lastNumbers)) sequences[type] = Math.max(sequences[type] ?? 0, n);
   const { error: replaceErr } = await service.rpc("fn_ecf_replace_simulation_set", {
-    p_business_id: businessId,
+    ...ownerRpcArgs(owner),
     p_user_id: userId,
     p_expected_sequences: onboarding.simulation_sequences ?? {},
     p_sequences: sequences,
@@ -1670,26 +1833,26 @@ async function actionGenerateSimulationSet(ctx: Ctx): Promise<Response> {
     }
     throw testSetDbError(replaceErr, "No se pudo guardar la simulacion");
   }
-  const saved = await loadOnboarding(service, businessId);
+  const saved = await loadOnboarding(service, owner);
 
-  await audit(service, userId, businessId, "generate_simulation_set", {
+  await audit(service, userId, owner, "generate_simulation_set", {
     template_source: templates.source,
     cases: cases.length,
     encf: cases.map((c) => c.encf),
     replaced: current.map((c) => ({ encf: c.encf, status: c.status })),
   });
-  return jsonResponse({ ok: true, kind: "sim", test_set: await testSetSummary(service, businessId, saved, "sim") });
+  return jsonResponse({ ok: true, kind: "sim", test_set: await testSetSummary(service, owner, saved, "sim") });
 }
 
 async function actionSetDgiiAuthorized(ctx: Ctx): Promise<Response> {
-  const { service, businessId, userId, body } = ctx;
+  const { service, owner, userId, body } = ctx;
   if (typeof body.authorized !== "boolean") {
     throw new HttpError(400, "invalid_request", "authorized debe ser true o false");
   }
-  const current = await loadOnboarding(service, businessId);
+  const current = await loadOnboarding(service, owner);
   const value = body.authorized ? new Date().toISOString() : null;
-  const saved = await upsertOnboarding(service, businessId, userId, current, { dgii_authorized_at: value });
-  await audit(service, userId, businessId, "set_dgii_authorized", {
+  const saved = await upsertOnboarding(service, owner, userId, current, { dgii_authorized_at: value });
+  await audit(service, userId, owner, "set_dgii_authorized", {
     before: current?.dgii_authorized_at ?? null,
     after: value,
   });
@@ -1703,9 +1866,10 @@ function todayInSantoDomingo(): string {
 }
 
 async function actionRequestStatus(ctx: Ctx): Promise<Response> {
-  const { service, businessId } = ctx;
+  const { service, owner } = ctx;
+  const businessId = businessIdOf(ctx);
   const [onboarding, settingsRes, fsRes, seqRes, bizRes] = await Promise.all([
-    loadOnboarding(service, businessId),
+    loadOnboarding(service, owner),
     service
       .from("business_alanube_settings")
       .select("alanube_company_id, mode")
@@ -1771,9 +1935,10 @@ async function actionRequestStatus(ctx: Ctx): Promise<Response> {
 }
 
 async function actionSubmitRequest(ctx: Ctx): Promise<Response> {
-  const { service, businessId, userId, body } = ctx;
+  const { service, owner, userId, body } = ctx;
+  const businessId = businessIdOf(ctx);
 
-  const current = await loadOnboarding(service, businessId);
+  const current = await loadOnboarding(service, owner);
   const data = validateTaxpayer(body.data ?? {}, { forRegistration: true });
   const contact = validateRequestContact(body);
   const cert = validateCertificate(body.certificate ?? {});
@@ -1822,9 +1987,9 @@ async function actionSubmitRequest(ctx: Ctx): Promise<Response> {
   const now = new Date().toISOString();
   const d = details?.value ?? null;
   const savedCertificate = saveCertificate && credentialsKey
-    ? await certificateWrite(credentialsKey, cert.value, businessId)
+    ? await certificateWrite(credentialsKey, cert.value, owner)
     : null;
-  const saved = await upsertOnboarding(service, businessId, userId, current, {
+  const saved = await upsertOnboarding(service, owner, userId, current, {
     ...data.value,
     ...contact.value,
     ...(savedCertificate ?? {}),
@@ -1848,7 +2013,7 @@ async function actionSubmitRequest(ctx: Ctx): Promise<Response> {
     // cuando lo pidio.
     ...(current?.requested_at ? {} : { requested_at: now, requested_by: userId }),
   } as OnboardingWrite);
-  await audit(service, userId, businessId, "submit_request", {
+  await audit(service, userId, owner, "submit_request", {
     already_authorized: body.already_authorized === true,
     contact_name: contact.value.contact_name,
     certificate_file: body.certificate?.filename ?? null,
@@ -1889,11 +2054,11 @@ async function actionSubmitRequest(ctx: Ctx): Promise<Response> {
 }
 
 async function actionRevealOfvPassword(ctx: Ctx): Promise<Response> {
-  const { service, businessId, userId } = ctx;
+  const { service, owner, userId } = ctx;
   const { data, error } = await service
     .from("ecf_onboarding")
     .select("ofv_user, ofv_password_enc")
-    .eq("business_id", businessId)
+    .eq(ownerColumn(owner), owner.id)
     .maybeSingle();
   if (error) throw new HttpError(500, "db_error", "No se pudo leer la solicitud", error.message);
   const row = data as { ofv_user: string | null; ofv_password_enc: string | null } | null;
@@ -1904,7 +2069,7 @@ async function actionRevealOfvPassword(ctx: Ctx): Promise<Response> {
   const key = await credentialsKeyOrThrow();
   let password: string;
   try {
-    password = await openSecret(key, row.ofv_password_enc, businessId);
+    password = await openSecret(key, row.ofv_password_enc, owner.id);
   } catch {
     throw new HttpError(
       500,
@@ -1914,7 +2079,7 @@ async function actionRevealOfvPassword(ctx: Ctx): Promise<Response> {
   }
 
   // Ver una clave del cliente siempre deja rastro.
-  if (!(await audit(service, userId, businessId, "reveal_ofv_password", {}))) {
+  if (!(await audit(service, userId, owner, "reveal_ofv_password", {}))) {
     throw new HttpError(500, "audit_failed", "No se pudo registrar la consulta; la clave no se muestra.");
   }
   return jsonResponse({ ofv_user: row.ofv_user, ofv_password: password });
@@ -1927,6 +2092,8 @@ async function actionListRequests(service: SupabaseClient): Promise<Response> {
       "business_id, rnc, legal_name, requested_at, contact_name, contact_phone, already_authorized, " +
         "alanube_company_id, dgii_authorized_at",
     )
+    // Las de otras apps tienen su propia bandeja (external_ecf_requests).
+    .not("business_id", "is", null)
     .not("requested_at", "is", null)
     .order("requested_at", { ascending: false })
     .limit(200);
@@ -2016,6 +2183,10 @@ function str(v: unknown): string | null {
   return typeof v === "string" && v.trim().length > 0 ? v.trim() : null;
 }
 
+function capitalize(s: string): string {
+  return s.charAt(0).toUpperCase() + s.slice(1);
+}
+
 let credentialsKey: Promise<CryptoKey> | null = null;
 
 function credentialsKeyOrThrow(): Promise<CryptoKey> {
@@ -2063,17 +2234,27 @@ async function getCompany(alanube: AlanubeClient, id: string) {
   return unwrapCompany(res);
 }
 
-/** ULID de la empresa del negocio (borrador o activacion previa), o 409. */
-async function requireCompanyId(service: SupabaseClient, businessId: string): Promise<string> {
-  const onboarding = await loadOnboarding(service, businessId);
-  if (onboarding?.alanube_company_id) return onboarding.alanube_company_id;
-  const { data, error } = await service
+/**
+ * ULID que el dueño ya tiene fuera del borrador: el de la activacion de un
+ * negocio (los activados antes del panel, como Tropella) o el que registro la
+ * app de una empresa externa.
+ */
+async function fallbackCompanyId(ctx: Ctx): Promise<string | null> {
+  if (ctx.owner.kind === "external") return str(ctx.external?.alanube_company_id);
+  const { data, error } = await ctx.service
     .from("business_alanube_settings")
     .select("alanube_company_id")
-    .eq("business_id", businessId)
+    .eq("business_id", ctx.owner.id)
     .maybeSingle();
   if (error) throw new HttpError(500, "db_error", "No se pudo leer la activacion", error.message);
-  const id = (data as { alanube_company_id: string } | null)?.alanube_company_id;
+  return (data as { alanube_company_id: string } | null)?.alanube_company_id ?? null;
+}
+
+/** ULID de la empresa del dueño (borrador o el que ya tenia), o 409. */
+async function requireCompanyId(ctx: Ctx): Promise<string> {
+  const onboarding = await loadOnboarding(ctx.service, ctx.owner);
+  if (onboarding?.alanube_company_id) return onboarding.alanube_company_id;
+  const id = await fallbackCompanyId(ctx);
   if (!id) throw new HttpError(409, "no_company", "Primero vincula o da de alta la empresa en Alanube.");
   return id;
 }
@@ -2108,11 +2289,11 @@ function describeAlanubeError(e: unknown, what: string): string {
   return `Alanube respondio ${e.status}${code} al ${what}${text ? `: ${text}` : "."}`;
 }
 
-async function loadOnboarding(service: SupabaseClient, businessId: string): Promise<OnboardingRow | null> {
+async function loadOnboarding(service: SupabaseClient, owner: Owner): Promise<OnboardingRow | null> {
   const { data, error } = await service
     .from("ecf_onboarding")
     .select(ONBOARDING_COLUMNS)
-    .eq("business_id", businessId)
+    .eq(ownerColumn(owner), owner.id)
     .maybeSingle();
   if (error) {
     if (error.code === "42P01" || error.code === "PGRST205") {
@@ -2126,7 +2307,7 @@ async function loadOnboarding(service: SupabaseClient, businessId: string): Prom
       throw new HttpError(
         500,
         "migration_missing",
-        "Faltan migraciones de ecf_onboarding (20260917_0003, 20260917_0006, 20261008_0001, 20261008_0003, 20261009_0002, 20261009_0003 y/o 20261027_0001).",
+        "Faltan migraciones de ecf_onboarding (20260917_0003, 20260917_0006, 20261008_0001, 20261008_0003, 20261009_0002, 20261009_0003, 20261027_0001 y/o 20261101_0002).",
       );
     }
     throw new HttpError(500, "db_error", "No se pudo leer el alta e-CF", error.message);
@@ -2143,23 +2324,31 @@ type OnboardingWrite = Partial<OnboardingRow> & {
 
 async function upsertOnboarding(
   service: SupabaseClient,
-  businessId: string,
+  owner: Owner,
   userId: string,
   current: OnboardingRow | null,
   patch: OnboardingWrite,
 ): Promise<OnboardingRow> {
+  const column = ownerColumn(owner);
   const write = current
     ? service
       .from("ecf_onboarding")
       .update({ ...patch, updated_by: userId })
-      .eq("business_id", businessId)
+      .eq(column, owner.id)
     : service
       .from("ecf_onboarding")
-      .insert({ ...patch, business_id: businessId, created_by: userId, updated_by: userId });
+      .insert({ ...patch, [column]: owner.id, created_by: userId, updated_by: userId });
   const { data, error } = await write.select(ONBOARDING_COLUMNS).single();
   if (error) {
     if (error.code === "23505") {
-      throw new HttpError(409, "company_already_assigned", "Esa empresa de Alanube ya es de otro negocio.");
+      throw new HttpError(409, "company_already_assigned", "Esa empresa de Alanube ya es de otro negocio o de otra solicitud.");
+    }
+    if (error.code === "42703" || error.code === "PGRST204") {
+      throw new HttpError(
+        500,
+        "migration_missing",
+        "Falta aplicar la migracion 20261101_0002_ecf_onboarding_external_owner.sql.",
+      );
     }
     throw new HttpError(500, "db_error", "No se pudo guardar el alta e-CF", error.message);
   }
@@ -2172,24 +2361,14 @@ async function upsertOnboarding(
  * firman con ese certificado.
  */
 async function assertRncMatchesLinkedCompany(
-  service: SupabaseClient,
-  businessId: string,
+  ctx: Ctx,
   current: OnboardingRow | null,
   rnc: string | null,
 ): Promise<void> {
   if (current?.alanube_company_id && current.rnc && normalizeRnc(current.rnc) === normalizeRnc(rnc)) {
     return;
   }
-  let companyId = current?.alanube_company_id ?? null;
-  if (!companyId) {
-    const { data, error } = await service
-      .from("business_alanube_settings")
-      .select("alanube_company_id")
-      .eq("business_id", businessId)
-      .maybeSingle();
-    if (error) throw new HttpError(500, "db_error", "No se pudo leer la activacion", error.message);
-    companyId = (data as { alanube_company_id: string } | null)?.alanube_company_id ?? null;
-  }
+  const companyId = current?.alanube_company_id ?? await fallbackCompanyId(ctx);
   if (!companyId) return;
 
   let company: AssociatedCompany;
@@ -2206,36 +2385,50 @@ async function assertRncMatchesLinkedCompany(
     throw new HttpError(
       409,
       "rnc_locked",
-      `Este negocio esta vinculado a la empresa de Alanube con RNC ${company.identification ?? "(sin RNC)"}. ` +
-        `No se puede poner otro RNC.`,
+      `${capitalize(ownerNoun(ctx.owner))} tiene vinculada la empresa de Alanube con RNC ` +
+        `${company.identification ?? "(sin RNC)"}. No se puede poner otro RNC.`,
     );
   }
 }
 
-async function resolveRnc(service: SupabaseClient, businessId: string): Promise<string | null> {
-  const onboarding = await loadOnboarding(service, businessId);
+/** RNC del borrador o, si no lo hay, el de la POS (negocio) o el que mando su app. */
+async function resolveRnc(ctx: Ctx): Promise<string | null> {
+  const onboarding = await loadOnboarding(ctx.service, ctx.owner);
   if (onboarding?.rnc) return onboarding.rnc;
-  const { data } = await service
-    .from("fiscal_settings")
-    .select("rnc")
-    .eq("business_id", businessId)
-    .maybeSingle();
-  const rnc = normalizeRnc((data as { rnc: string | null } | null)?.rnc);
+  let fallback: string | null | undefined;
+  if (ctx.owner.kind === "external") {
+    fallback = ctx.external?.rnc;
+  } else {
+    const { data } = await ctx.service
+      .from("fiscal_settings")
+      .select("rnc")
+      .eq("business_id", ctx.owner.id)
+      .maybeSingle();
+    fallback = (data as { rnc: string | null } | null)?.rnc;
+  }
+  const rnc = normalizeRnc(fallback);
   return rnc.length > 0 ? rnc : null;
 }
 
-/** ULID → business_id que ya lo usa, mirando las dos tablas que lo guardan. */
-async function assignedBusinesses(service: SupabaseClient, ids: string[]): Promise<Map<string, string>> {
-  const out = new Map<string, string>();
+/** ULID → dueño que ya lo usa, mirando las dos tablas que lo guardan. */
+async function assignedOwners(service: SupabaseClient, ids: string[]): Promise<Map<string, Owner>> {
+  const out = new Map<string, Owner>();
   if (ids.length === 0) return out;
   const [a, b] = await Promise.all([
     service.from("business_alanube_settings").select("business_id, alanube_company_id").in("alanube_company_id", ids),
-    service.from("ecf_onboarding").select("business_id, alanube_company_id").in("alanube_company_id", ids),
+    service
+      .from("ecf_onboarding")
+      .select("business_id, external_request_id, alanube_company_id")
+      .in("alanube_company_id", ids),
   ]);
   for (const r of [a, b]) {
     if (r.error) throw new HttpError(500, "db_error", "No se pudo verificar la empresa", r.error.message);
-    for (const row of (r.data ?? []) as Array<{ business_id: string; alanube_company_id: string }>) {
-      out.set(row.alanube_company_id, row.business_id);
+    for (
+      const row of (r.data ?? []) as Array<
+        { business_id: string | null; external_request_id?: string | null; alanube_company_id: string }
+      >
+    ) {
+      out.set(row.alanube_company_id, rowOwner({ ...row, external_request_id: row.external_request_id ?? null }));
     }
   }
   return out;
@@ -2246,16 +2439,17 @@ async function assignedBusinesses(service: SupabaseClient, ids: string[]): Promi
 async function audit(
   service: SupabaseClient,
   userId: string,
-  businessId: string,
+  owner: Owner,
   action: string,
   payload: unknown,
 ): Promise<boolean> {
   const { error } = await service.from("noc_audit_log").insert({
     user_id: userId,
     action: `ecf.onboarding.${action}`,
-    target_resource: "ecf_onboarding",
-    target_id: businessId,
-    business_id: businessId,
+    // Una empresa externa no es un negocio de esta base: business_id va null.
+    target_resource: owner.kind === "business" ? "ecf_onboarding" : "external_ecf_request",
+    target_id: owner.id,
+    business_id: owner.kind === "business" ? owner.id : null,
     payload,
   });
   if (error) console.error(`ecf-onboarding: auditoria ${action} fallo:`, error.message);

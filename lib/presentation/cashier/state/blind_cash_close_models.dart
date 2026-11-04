@@ -167,6 +167,13 @@ class CashCloseInput extends Equatable {
   /// movimientos manuales (solo ventas y apertura).
   final List<CashMovementEntry> movements;
 
+  /// `business_settings.cash_close_show_comparison`. Si es false, el que
+  /// cierra solo ve e imprime lo que contó: nada del esperado, la
+  /// diferencia, el sobrante/faltante, el total de ventas ni las ventas por
+  /// área. Default true: la reimpresión desde Gestión de Cierres (supervisor)
+  /// sale siempre completa.
+  final bool showComparison;
+
   const CashCloseInput({
     required this.expectedCash,
     required this.expectedCard,
@@ -181,10 +188,30 @@ class CashCloseInput extends Equatable {
     this.totalWithdrawals = 0,
     this.totalExpenses = 0,
     this.movements = const [],
+    this.showComparison = true,
   });
 
   int get expectedTotal => expectedCash + expectedCard + expectedTransfer;
   int get expectedClosureAmount => expectedCash;
+
+  /// El mismo cierre con otra política de comparación (la lee el flujo de
+  /// cierre del negocio después de armar los esperados).
+  CashCloseInput withShowComparison(bool value) => CashCloseInput(
+    expectedCash: expectedCash,
+    expectedCard: expectedCard,
+    expectedTransfer: expectedTransfer,
+    totalSales: totalSales,
+    transactionCount: transactionCount,
+    cashierName: cashierName,
+    businessName: businessName,
+    startAmount: startAmount,
+    cashSalesNet: cashSalesNet,
+    totalDeposits: totalDeposits,
+    totalWithdrawals: totalWithdrawals,
+    totalExpenses: totalExpenses,
+    movements: movements,
+    showComparison: value,
+  );
 
   @override
   List<Object?> get props => [
@@ -201,6 +228,7 @@ class CashCloseInput extends Equatable {
     totalWithdrawals,
     totalExpenses,
     movements,
+    showComparison,
   ];
 }
 

@@ -1,4 +1,5 @@
 import 'package:equatable/equatable.dart';
+import '../../../core/fiscal/ncf_types.dart';
 import '../../../core/fiscal/payment_stage.dart';
 import '../../../core/fiscal/sales_note_policy.dart';
 import '../../../data/models/bank_account.dart';
@@ -201,14 +202,13 @@ class PaymentState extends Equatable {
     );
   }
 
-  /// True si el tipo seleccionado requiere RNC del comprador.
-  /// E31 (Crédito Fiscal) y E33/E34 contra créditos requieren RNC.
+  /// True si el tipo seleccionado requiere RNC del comprador: crédito
+  /// fiscal, regímenes especiales y gubernamental (B01/B14/B15, E31/E44/E45).
+  /// Antes solo B01/E31: un E45 sin RNC salía y la DGII lo rechazaba.
   bool get requiresCustomerRnc {
     // La nota de venta no ampara crédito fiscal: nunca exige RNC.
     if (salesNoteSelected) return false;
-    final t = selectedNcfType;
-    if (t == null) return false;
-    return t == 'E31' || t == 'E33' || t == 'E34' || t == 'B01';
+    return ncfRequiresBuyerRnc(selectedNcfType);
   }
 
   /// True si el RNC del comprador está poblado y bien formateado (9 u 11 dígitos).
@@ -233,7 +233,7 @@ class PaymentState extends Equatable {
       return false;
     }
 
-    // Comprobantes que exigen RNC del comprador (E31, E33, E34, B01).
+    // Comprobantes que exigen RNC del comprador (ver requiresCustomerRnc).
     if (requiresCustomerRnc && !hasValidCustomerRnc) {
       return false;
     }

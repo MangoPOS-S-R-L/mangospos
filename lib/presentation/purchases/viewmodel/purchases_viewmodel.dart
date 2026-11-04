@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_riverpod/legacy.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import '../../../core/network/resilient_http_client.dart';
 import '../../../core/utils/friendly_error.dart';
 import '../../../data/repositories/inventory_repository.dart';
 import '../../../data/repositories/purchases_repository.dart';
@@ -267,7 +268,14 @@ class PurchasesViewModel extends ChangeNotifier {
     } catch (e) {
       _state = _state.copyWith(
         saving: false,
-        error: 'Error registrando compra: $e',
+        // Sin respuesta NO es «no se guardó»: la base pudo terminar después
+        // de que la app dejara de esperar. La pantalla reusa su llave de
+        // idempotencia, así que reintentar devuelve la misma compra.
+        error: ResilientHttpClient.isTransportFailure(e)
+            ? 'No llegó la confirmación del servidor, pero la compra pudo '
+                'haber quedado guardada. Toca guardar otra vez desde esta '
+                'pantalla: si ya se guardó, no se duplica.'
+            : 'Error registrando compra: $e',
       );
       notifyListeners();
       rethrow;

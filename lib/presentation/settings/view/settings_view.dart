@@ -462,9 +462,10 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
           ),
           _SettingsOption(
             title: 'Gestión de Notas de Crédito',
-            subtitle: 'Anulaciones y devoluciones',
+            subtitle: 'Notas de crédito fiscal: emitir, pendientes y reimprimir',
             icon: Icons.note_alt_rounded,
             color: Color(0xFFFFE6E6),
+            route: AppRoutes.settingsCreditNotes,
           ),
           _SettingsOption(
             title: 'Monitor de Ventas',

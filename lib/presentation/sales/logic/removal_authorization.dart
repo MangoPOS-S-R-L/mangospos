@@ -1,3 +1,5 @@
+import 'package:mangopos/services/session/session_controller.dart';
+
 /// ¿Quitar o reducir algo que YA salió a cocina necesita el PIN de un
 /// supervisor/administrador?
 ///
@@ -15,3 +17,10 @@ bool removalNeedsSupervisorPin({
   if (!operatorIsOwner && !operatorCan) return true;
   return !accountCan;
 }
+
+/// ¿La CUENTA conectada puede quitar lo enviado sin PIN? Es lo que revisa el
+/// servidor (fn_delete_item): el permiso `ventas.orden.eliminar_item`, que la
+/// sesión ya da completo al dueño/administrador del negocio (20261101_0001
+/// hizo lo mismo en el servidor).
+bool accountCanRemoveSent(SessionState session, SessionController controller) =>
+    session.isOwner || controller.hasPermission('ventas.orden.eliminar_item');

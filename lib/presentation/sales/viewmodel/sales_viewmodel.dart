@@ -33,6 +33,7 @@ import 'package:mangopos/data/utils/order_pricing_utils.dart';
 import 'package:mangopos/data/utils/offer_deal_pricing.dart';
 import 'package:mangopos/data/utils/grouped_item_edit.dart';
 import 'package:mangopos/core/multimesero/operator_permissions.dart';
+import 'package:mangopos/presentation/sales/logic/removal_authorization.dart';
 import 'package:mangopos/services/session/session_controller.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:uuid/uuid.dart';
@@ -486,11 +487,18 @@ class SalesViewModel extends Notifier<CurrentOrderState> {
   // Supabase en cada tap —incluso para productos sin modificadores— y el item
   // recién aparece cuando la red responde (~200ms). Cacheando, el primer tap
   // de cada producto paga la red una vez y los siguientes son instantáneos.
-  // Vive lo que vive el provider (la sesión de venta). Las definiciones de
-  // modificadores se configuran antes del servicio y casi no cambian en medio,
-  // así que el riesgo de servir data vieja es bajo y aceptable.
+  // Vive lo que vive el provider (la sesión de venta). Cuando se edita el
+  // producto, el catálogo en vivo lo suelta (forgetItemOptions) y el próximo
+  // «agregar» lo vuelve a pedir.
   final Map<String, List<Map<String, dynamic>>> _modifierGroupsCache = {};
   final Map<String, List<Map<String, dynamic>>> _comboGroupsCache = {};
+
+  /// El producto [menuItemId] cambió en el servidor: sus modificadores y
+  /// grupos de combo se vuelven a pedir la próxima vez que se agregue.
+  void forgetItemOptions(String menuItemId) {
+    _modifierGroupsCache.remove(menuItemId);
+    _comboGroupsCache.remove(menuItemId);
+  }
 
   /// Parsed tax definitions from [_cachedBusinessTaxes].
   List<TaxDef> get _taxDefs =>
@@ -8315,11 +8323,29 @@ class SalesViewModel extends Notifier<CurrentOrderState> {
         reducedIds.add(id);
       }
     }
-    if ((deletes.isEmpty && reducedIds.isEmpty) ||
-        orderId.startsWith('local-order-') ||
+    if (deletes.isEmpty && reducedIds.isEmpty) return true;
+    // Sin la aprobación del servidor, quitar lo enviado solo pasa si la
+    // CUENTA conectada tiene el permiso. Si no lo tiene (por eso se pidió el
+    // PIN), el servidor lo iba a rechazar después, en silencio: la línea
+    // volvía a la cuenta y ya se había impreso el comprobante (31-oct, TE0117).
+    // Se avisa ahora y no se manda. Bajar la cantidad no lo necesita.
+    final accountCan = accountCanRemoveSent(
+      ref.read(sessionProvider),
+      ref.read(sessionProvider.notifier),
+    );
+    bool withoutApproval(String why) {
+      if (deletes.isEmpty || accountCan) return true;
+      _applyOrderMutation(mutation, (s) => s, error: '$why No se quitó.');
+      return false;
+    }
+
+    if (orderId.startsWith('local-order-') ||
         _isHubMode ||
         !_connectivity.isConnected) {
-      return true;
+      return withoutApproval(
+        'Sin conexión con el servidor no se puede validar el PIN del '
+        'supervisor.',
+      );
     }
     final ({String? token, String? approverName, String? errorCode}) approval;
     try {
@@ -8336,7 +8362,9 @@ class SalesViewModel extends Notifier<CurrentOrderState> {
           .timeout(const Duration(seconds: 8));
     } catch (e) {
       debugPrint('[SalesVM] aprobación del retiro sin respuesta: $e');
-      return true;
+      return withoutApproval(
+        'El servidor no respondió al validar el PIN del supervisor.',
+      );
     }
     final token = approval.token;
     if (token != null && token.isNotEmpty) {
@@ -8356,7 +8384,10 @@ class SalesViewModel extends Notifier<CurrentOrderState> {
       );
       return false;
     }
-    return true;
+    return withoutApproval(
+      'El servidor no validó el PIN del supervisor '
+      '(${approval.errorCode ?? 'sin respuesta'}).',
+    );
   }
 
   /// Aplica el cambio de grupo en el servidor y espera su respuesta. true:

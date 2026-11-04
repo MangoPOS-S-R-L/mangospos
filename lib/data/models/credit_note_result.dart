@@ -24,7 +24,7 @@ enum CreditNoteStatus {
 
   /// No aplica: el documento no tiene NCF, ya es una nota, es un e-CF que la
   /// DGII rechazó o que nunca le llegó (no existe ante ella, no hay nada que
-  /// reversar), o es papel sin crédito fiscal (solo B01 lleva B04).
+  /// reversar), o no es de crédito fiscal (solo B01/E31 llevan nota).
   notApplicable,
 
   /// El documento no existe.
@@ -55,8 +55,8 @@ class CreditNoteResult {
   final String? originalNcf;
 
   /// Motivo cuando el estado no es `issued`: 'sin_ncf', 'es_nota',
-  /// 'rechazado', 'no_enviado', 'papel_sin_credito_fiscal', o el mensaje del
-  /// error.
+  /// 'rechazado', 'no_enviado', 'sin_credito_fiscal' (solo B01/E31 llevan
+  /// nota; antes 'papel_sin_credito_fiscal'), o el mensaje del error.
   final String? reason;
 
   const CreditNoteResult({
@@ -142,7 +142,10 @@ class CreditNoteResult {
           case 'no_enviado':
             return 'La factura electrónica no llegó a la DGII: no lleva nota '
                 'de crédito.';
+          // 'papel_sin_credito_fiscal' es el motivo del servidor viejo (solo
+          // papel); 'sin_credito_fiscal' el de 20261104_0002 (papel y e-CF).
           case 'papel_sin_credito_fiscal':
+          case 'sin_credito_fiscal':
             return 'Comprobante sin crédito fiscal: no lleva nota de crédito, '
                 'queda como anulado.';
           default:

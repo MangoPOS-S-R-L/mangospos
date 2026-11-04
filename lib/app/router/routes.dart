@@ -101,6 +101,7 @@ class AppRoutes {
   static const settingsPaymentMethods = '$settings/payment-methods';
   static const settingsTaxes = '$settings/taxes';
   static const settingsFiscalReceipts = '$settings/fiscal-receipts';
+  static const settingsCreditNotes = '$settings/credit-notes';
   static const settingsIntegrations = '$settings/integrations';
   static const settingsBranches = '$settings/branches';
   static const settingsCashRegisters = '$settings/cash-registers';

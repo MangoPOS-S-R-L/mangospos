@@ -35,14 +35,21 @@ const _orderId = '0c000000-0000-4000-8000-000000000019';
 const _polloId = '3c000000-0000-4000-8000-0000000000aa';
 
 class _Session extends SessionController {
-  _Session(this.businessId);
+  _Session(this.businessId, {this.extra = const {}});
   final String businessId;
+
+  /// Permisos de más de la cuenta conectada (p. ej. eliminar lo enviado).
+  final Set<String> extra;
   @override
   SessionState build() => SessionState(
     activeBusinessId: businessId,
     activeBusinessName: 'Pai Campo',
     userName: 'Mesera',
-    permissions: {'ventas.orden.agregar_item', 'ventas.orden.editar_item'},
+    permissions: {
+      'ventas.orden.agregar_item',
+      'ventas.orden.editar_item',
+      ...extra,
+    },
   );
 }
 
@@ -90,6 +97,9 @@ class _Server extends SalesRepository {
   String supervisorPin = '1111';
   final approvals = <({List<String> itemIds, String pin})>[];
 
+  /// Lo que lanza el servidor al pedir la aprobación (null = responde).
+  Object? approvalError;
+
   @override
   Future<({String? token, String? approverName, String? errorCode})>
   issueRemovalApproval({
@@ -98,6 +108,8 @@ class _Server extends SalesRepository {
     required String approverPin,
   }) async {
     approvals.add((itemIds: itemIds, pin: approverPin));
+    final error = approvalError;
+    if (error != null) throw error;
     return approverPin == supervisorPin
         ? (token: 'aprobacion-1', approverName: 'Ana', errorCode: null)
         : (token: null, approverName: null, errorCode: 'APPROVAL_DENIED');
@@ -211,13 +223,16 @@ void main() {
 
   Future<(ProviderContainer, SalesViewModel)> table(
     String biz,
-    _Server server,
-  ) async {
+    _Server server, {
+    Set<String> accountPermissions = const {},
+  }) async {
     await PosLookupOfflineCache().saveBusinessTaxes(biz, []);
     await BusinessSettingsOfflineCache().saveRow(businessId: biz, row: {});
     final c = ProviderContainer(
       overrides: [
-        sessionProvider.overrideWith(() => _Session(biz)),
+        sessionProvider.overrideWith(
+          () => _Session(biz, extra: accountPermissions),
+        ),
         currentOrderProvider.overrideWith(
           () => _Sales(
             CurrentOrderState(
@@ -442,6 +457,98 @@ void main() {
     expect(server.approvals, hasLength(1));
     await until(() => server.groups.isNotEmpty);
     expect(server.groups.single.single['kind'], 'details');
+  });
+  // 31-oct (TE0117): sin la aprobación del servidor, un retiro de lo enviado
+  // con una cuenta sin el permiso se encolaba, el servidor lo rechazaba en
+  // silencio y la línea volvía a la cuenta. Ahora se avisa y no se manda.
+  test('sin red, cuenta sin permiso y PIN de supervisor: se avisa y no se '
+      'encola el retiro', () async {
+    final server = _Server(client, liveStatus: 'pending');
+    const biz = 'removal-offline-no-permission';
+    final (c, vm) = await table(biz, server);
+    final sent = _pollo(status: 'pending');
+    ConnectivityService().simulateDisconnect();
+
+    final ok = await vm.saveItemGroup(
+      [sent],
+      sent.copyWith(quantity: 0),
+      reductionReason: 'Error de digitación',
+      removalApproverPin: '1111',
+    );
+
+    expect(ok, isFalse);
+    expect(c.read(currentOrderProvider).error, contains('Sin conexión'));
+    expect(server.approvals, isEmpty);
+    expect(await offline.unsettledActions(biz), isEmpty);
+    expect(polloRows(c), hasLength(1), reason: 'la línea sigue en la cuenta');
+  });
+
+  test('el servidor no responde la aprobación: se avisa y no se quita',
+      () async {
+    final server = _Server(client, liveStatus: 'pending')
+      ..approvalError = TimeoutException('aprobación sin respuesta');
+    const biz = 'removal-approval-timeout';
+    final (c, vm) = await table(biz, server);
+    final sent = _pollo(status: 'pending');
+
+    final ok = await vm.saveItemGroup(
+      [sent],
+      sent.copyWith(quantity: 0),
+      removalApproverPin: '1111',
+    );
+
+    expect(ok, isFalse);
+    expect(c.read(currentOrderProvider).error, contains('no respondió'));
+    expect(server.groups, isEmpty);
+    expect(await offline.unsettledActions(biz), isEmpty);
+  });
+
+  test('sin red, pero la cuenta tiene el permiso: el retiro se encola como '
+      'antes (el servidor lo acepta sin aprobación)', () async {
+    final server = _Server(client, liveStatus: 'pending');
+    const biz = 'removal-offline-with-permission';
+    final (c, vm) = await table(
+      biz,
+      server,
+      accountPermissions: {'ventas.orden.eliminar_item'},
+    );
+    final sent = _pollo(status: 'pending');
+    ConnectivityService().simulateDisconnect();
+
+    final ok = await vm.saveItemGroup(
+      [sent],
+      sent.copyWith(quantity: 0),
+      removalApproverPin: '1111',
+    );
+
+    expect(ok, isTrue);
+    expect(c.read(currentOrderProvider).error, isNull);
+    expect(
+      (await offline.unsettledActions(biz)).map((a) => a['type']),
+      ['edit_item_group'],
+    );
+  });
+
+  test('sin red, bajar la cantidad con PIN sigue igual (el servidor no lo '
+      'frena)', () async {
+    final server = _Server(client, liveStatus: 'pending');
+    const biz = 'reduction-offline';
+    final (_, vm) = await table(biz, server);
+    final sent = _pollo(status: 'pending').copyWith(quantity: 3);
+    ConnectivityService().simulateDisconnect();
+
+    final ok = await vm.saveItemGroup(
+      [sent],
+      sent.copyWith(quantity: 1),
+      reductionReason: 'Cliente no quiso',
+      removalApproverPin: '1111',
+    );
+
+    expect(ok, isTrue);
+    expect(
+      (await offline.unsettledActions(biz)).map((a) => a['type']),
+      ['edit_item_group'],
+    );
   });
 }
 

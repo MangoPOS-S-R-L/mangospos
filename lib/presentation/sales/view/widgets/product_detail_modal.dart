@@ -353,9 +353,24 @@ class _ProductDetailModalState extends State<ProductDetailModal> {
       describeRemoval: widget.describeRemoval,
     );
 
-    if (decision != null) {
+    if (decision == null || !mounted) return;
+    try {
       await widget.onDelete(decision);
       if (mounted) Navigator.of(context).pop();
+    } catch (e) {
+      // Sin este catch el rechazo del servidor (permiso, línea que otro
+      // equipo cambió) se perdía: la excepción salía del handler, el modal
+      // quedaba abierto sin decir nada y el producto seguía en la cuenta.
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showAppSnackBar(
+        SnackBar(
+          // El StateError ya trae el mensaje para el cajero (state.error).
+          content: Text(
+            e is StateError ? e.message : FriendlyError.humanize('$e'),
+          ),
+          backgroundColor: const Color(0xFFEF4444),
+        ),
+      );
     }
   }
 

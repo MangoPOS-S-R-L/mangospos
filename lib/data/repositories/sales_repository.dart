@@ -4156,6 +4156,96 @@ class SalesRepository {
     return List<Map<String, dynamic>>.from(rows as List);
   }
 
+  /// Notas de crédito (B04/E34) del negocio, más recientes primero. Cada fila
+  /// trae `original_ncf` y `original_issued_at`: el comprobante que reversa.
+  Future<List<Map<String, dynamic>>> listCreditNotes(
+    String businessId, {
+    int limit = 200,
+  }) async {
+    final notes = List<Map<String, dynamic>>.from(
+      await _client
+          .from('fiscal_documents')
+          .select(
+            'id, ncf_type, ncf_number, customer_name, customer_rnc, total, '
+            'status, issued_at, is_electronic, ecf_status, last_error, '
+            'related_document_id, modification_reason',
+          )
+          .eq('business_id', businessId)
+          .inFilter('ncf_type', const ['B04', 'E34'])
+          .order('issued_at', ascending: false)
+          .limit(limit),
+    );
+    final originalIds = notes
+        .map((n) => n['related_document_id']?.toString() ?? '')
+        .where((id) => id.isNotEmpty)
+        .toSet()
+        .toList(growable: false);
+    final originals = <String, Map<String, dynamic>>{};
+    // Lotes de 100: un `in` largo revienta el largo de la URL (414).
+    for (var i = 0; i < originalIds.length; i += 100) {
+      final batch = originalIds.sublist(
+        i,
+        i + 100 > originalIds.length ? originalIds.length : i + 100,
+      );
+      final rows = await _client
+          .from('fiscal_documents')
+          .select('id, ncf_number, issued_at')
+          .inFilter('id', batch);
+      for (final row in List<Map<String, dynamic>>.from(rows as List)) {
+        originals[row['id'].toString()] = row;
+      }
+    }
+    return [
+      for (final note in notes)
+        {
+          ...note,
+          'original_ncf':
+              originals[note['related_document_id']?.toString()]?['ncf_number'],
+          'original_issued_at':
+              originals[note['related_document_id']?.toString()]?['issued_at'],
+        },
+    ];
+  }
+
+  /// Comprobante del negocio con ese NCF, con el pago COMPLETADO que lo cobró
+  /// (`payment_id`, `payment_check_id`): lo que hace falta para anular la
+  /// venta y emitirle la nota de crédito. Null si no existe.
+  Future<Map<String, dynamic>?> findFiscalDocumentForCreditNote(
+    String businessId,
+    String ncfNumber,
+  ) async {
+    final ncf = ncfNumber.trim().toUpperCase();
+    if (ncf.isEmpty) return null;
+    final raw = await _client
+        .from('fiscal_documents')
+        .select(
+          'id, order_id, payment_id, ncf_type, ncf_number, customer_name, '
+          'customer_rnc, total, status, issued_at, is_electronic, ecf_status, '
+          'alanube_document_id',
+        )
+        .eq('business_id', businessId)
+        .eq('ncf_number', ncf)
+        .maybeSingle();
+    if (raw == null) return null;
+    final doc = Map<String, dynamic>.from(raw);
+    // Mismo pivote que usa el Historial: cualquier pago completado del NCF
+    // sirve, annulPayment anula juntas todas las piernas del comprobante.
+    final payment = await _client
+        .from('payments')
+        .select('id, order_id, check_id')
+        .eq('fiscal_document_id', doc['id'])
+        .eq('status', 'completed')
+        .limit(1)
+        .maybeSingle();
+    return {
+      ...doc,
+      'payment_id': payment?['id'] ?? doc['payment_id'],
+      'payment_order_id': payment?['order_id'] ?? doc['order_id'],
+      'payment_check_id': payment?['check_id'],
+      'payment_completed': payment != null,
+    };
+  }
+
   // ============================================================
   // 🔐 CERRAR ORDEN
   // ============================================================

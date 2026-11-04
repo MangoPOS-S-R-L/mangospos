@@ -717,6 +717,34 @@ class PosSettingsRepository {
     }, onConflict: 'business_id');
   }
 
+  /// Flag por negocio (20261104_0004): si es false, al cerrar caja no se
+  /// muestra ni se imprime la comparación contra el sistema; solo lo que se
+  /// contó. Solo `false` explícito la apaga: columna ausente (pre-migración),
+  /// null o fila sin cargar = true, el comportamiento de siempre.
+  static bool parseShowComparison(Object? raw) => raw != false;
+
+  Future<bool> getCashCloseShowComparison(String businessId) async {
+    try {
+      return parseShowComparison(
+        (await _fetchAndCacheRow(businessId))?['cash_close_show_comparison'],
+      );
+    } catch (_) {
+      return parseShowComparison(
+        (await _cachedRow(businessId))?['cash_close_show_comparison'],
+      );
+    }
+  }
+
+  Future<void> setCashCloseShowComparison({
+    required String businessId,
+    required bool enabled,
+  }) async {
+    await _client.from('business_settings').upsert({
+      'business_id': businessId,
+      'cash_close_show_comparison': enabled,
+    }, onConflict: 'business_id');
+  }
+
   /// Flag por negocio: si TRUE, el ticket de cierre de caja incluye un
   /// desglose de "Ventas por área de producción" para el periodo de la
   /// sesión. Default `false` (no cambia el ticket sin opt-in). Tolerante a

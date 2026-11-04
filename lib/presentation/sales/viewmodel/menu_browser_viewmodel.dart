@@ -10,6 +10,7 @@ import '../../../core/network/connectivity_service.dart';
 import '../../../core/offline/offline_catalog_service.dart';
 import '../../../data/utils/business_id_resolver.dart';
 import '../../../services/session/session_controller.dart';
+import 'sales_viewmodel.dart' show currentOrderProvider;
 
 @immutable
 class MenuCategory {
@@ -294,6 +295,10 @@ class MenuBrowserViewModel extends StateNotifier<MenuBrowserState> {
   /// Whether a background sync is already running (prevents duplicate syncs).
   bool _backgroundSyncRunning = false;
 
+  /// Llegó un cambio mientras corría la sincronización: se repite al terminar
+  /// para no perderlo.
+  bool _backgroundSyncAgain = false;
+
   /// Realtime: escucha cambios en inventory_stock y menu_items para que
   /// el cajero vea badges y disponibilidad actualizados sin recargar.
   /// Crítico cuando dos tablets venden en paralelo, o cuando auto-86
@@ -301,6 +306,7 @@ class MenuBrowserViewModel extends StateNotifier<MenuBrowserState> {
   RealtimeChannel? _stockChannel;
   Timer? _stockRefreshDebounce;
   Timer? _catalogRefreshDebounce;
+  Timer? _catalogSyncDebounce;
   static const _stockRefreshDelay = Duration(milliseconds: 500);
 
   @override
@@ -311,6 +317,8 @@ class MenuBrowserViewModel extends StateNotifier<MenuBrowserState> {
     _stockRefreshDebounce = null;
     _catalogRefreshDebounce?.cancel();
     _catalogRefreshDebounce = null;
+    _catalogSyncDebounce?.cancel();
+    _catalogSyncDebounce = null;
     super.dispose();
   }
 
@@ -318,6 +326,12 @@ class MenuBrowserViewModel extends StateNotifier<MenuBrowserState> {
   /// - inventory_stock: cualquier cambio → refrescar mapa de stock (badges).
   /// - menu_items UPDATE de is_active: auto-86 activó/desactivó un producto
   ///   → recargar catálogo para que aparezca/desaparezca del grid.
+  /// - menu_items, cualquier otro cambio (precio, nombre, impuesto, foto) o
+  ///   producto nuevo → sincronizar el catálogo en segundo plano, sin tocar
+  ///   la categoría ni la búsqueda en pantalla. Antes solo se veía al volver
+  ///   a abrir Ventas ("modifico un producto y tarda un buen rato").
+  /// - Al volver a conectarse el canal (se cayó la red): una sincronización,
+  ///   por lo que haya cambiado mientras no llegaban eventos.
   ///
   /// PRD 7 Fase 4.1 — channel scoped por businessId + filter explícito en
   /// menu_items (que sí tiene business_id directo). inventory_stock no
@@ -335,7 +349,7 @@ class MenuBrowserViewModel extends StateNotifier<MenuBrowserState> {
           callback: (_) => _scheduleStockRefresh(),
         )
         .onPostgresChanges(
-          event: PostgresChangeEvent.update,
+          event: PostgresChangeEvent.all,
           schema: 'public',
           table: 'menu_items',
           filter: PostgresChangeFilter(
@@ -344,16 +358,42 @@ class MenuBrowserViewModel extends StateNotifier<MenuBrowserState> {
             value: businessId,
           ),
           callback: (payload) {
-            // Solo recargar catálogo cuando is_active cambió (auto-86).
-            // Cambios cosméticos (precio, nombre) los maneja otro flujo.
+            final productId =
+                (payload.newRecord['id'] ?? payload.oldRecord['id'])
+                    ?.toString();
+            if (productId != null && productId.isNotEmpty) {
+              ref.read(currentOrderProvider.notifier).forgetItemOptions(
+                productId,
+              );
+            }
             final oldActive = payload.oldRecord['is_active'];
             final newActive = payload.newRecord['is_active'];
-            if (oldActive != newActive) {
+            if (payload.eventType == PostgresChangeEvent.update &&
+                oldActive != newActive) {
+              // auto-86: aparece/desaparece del grid y cambia el stock.
               _scheduleCatalogRefresh();
+            } else {
+              _scheduleCatalogSync(businessId);
             }
           },
         )
-        .subscribe();
+        .subscribe((status, _) {
+          if (status != RealtimeSubscribeStatus.subscribed) return;
+          // La primera unión ya la cubre la sincronización de loadAll.
+          if (_catalogChannelJoined) _scheduleCatalogSync(businessId);
+          _catalogChannelJoined = true;
+        });
+  }
+
+  bool _catalogChannelJoined = false;
+
+  /// Debounce de los cambios del catálogo: una edición puede tocar el
+  /// producto varias veces seguidas (impuestos, áreas, foto).
+  void _scheduleCatalogSync(String businessId) {
+    _catalogSyncDebounce?.cancel();
+    _catalogSyncDebounce = Timer(_stockRefreshDelay, () {
+      _syncCatalogInBackground(businessId);
+    });
   }
 
   /// Debounce: si llegan muchos eventos seguidos (ej. una orden con 10
@@ -560,7 +600,10 @@ class MenuBrowserViewModel extends StateNotifier<MenuBrowserState> {
   /// Triggers a background sync: checks for changes and refreshes state
   /// only if the catalog has actually changed in the database.
   void _syncCatalogInBackground(String businessId) {
-    if (_backgroundSyncRunning) return;
+    if (_backgroundSyncRunning) {
+      _backgroundSyncAgain = true;
+      return;
+    }
     _backgroundSyncRunning = true;
 
     Future.microtask(() async {
@@ -623,6 +666,10 @@ class MenuBrowserViewModel extends StateNotifier<MenuBrowserState> {
         debugPrint('Background catalog sync failed: $e');
       } finally {
         _backgroundSyncRunning = false;
+        if (_backgroundSyncAgain && mounted) {
+          _backgroundSyncAgain = false;
+          _syncCatalogInBackground(businessId);
+        }
       }
     });
   }

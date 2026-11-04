@@ -805,32 +805,11 @@ class _PaymentModalState extends ConsumerState<PaymentModal> {
     );
   }
 
-  /// Etiqueta amigable en español para cada código DGII.
+  /// Etiqueta en español del código DGII, del catálogo único. Antes un
+  /// switch propio dejaba B16 (Exportaciones) como «B16» pelado.
   String _ncfTypeLabel(String code) {
-    switch (code) {
-      case 'B01':
-        return 'Crédito Fiscal';
-      case 'B02':
-        return 'Consumo';
-      case 'B14':
-        return 'Régimen Especial';
-      case 'B15':
-        return 'Gubernamental';
-      case 'E31':
-        return 'e-Crédito Fiscal';
-      case 'E32':
-        return 'e-Consumo';
-      case 'E33':
-        return 'e-Nota Débito';
-      case 'E34':
-        return 'e-Nota Crédito';
-      case 'E44':
-        return 'e-Régimen Especial';
-      case 'E45':
-        return 'e-Gubernamental';
-      default:
-        return code;
-    }
+    final name = ncfTypeName(code);
+    return isElectronicNcf(code) ? 'e-$name' : name;
   }
 
   Widget _buildPaymentMethods(PaymentState state, PaymentViewModel viewModel) {

@@ -1184,6 +1184,7 @@ const Map<String, String> _fields = {
   'multimesero_enabled': 'Multimesero',
   'cash_session_mode': 'Modo de caja',
   'cash_close_mode': 'Modo de cierre',
+  'cash_close_show_comparison': 'Comparación en el cierre de caja',
   'printerless_mode': 'Sin impresora',
   'open_drawer_on_cash': 'Abrir gaveta al cobrar en efectivo',
   'open_drawer_on_pay_button': 'Abrir gaveta al tocar Pagar',

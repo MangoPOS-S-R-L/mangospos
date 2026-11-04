@@ -48,6 +48,11 @@ class _TransfersViewState extends ConsumerState<TransfersView>
 
   @override
   Widget build(BuildContext context) {
+    // Cambio de sucursal con la pantalla abierta: llega otra instancia (la de
+    // la sucursal nueva) y hay que cargarla.
+    ref.listen<TransfersViewModel>(transfersViewModelProvider, (prev, next) {
+      if (prev != null && !identical(prev, next)) next.init();
+    });
     final vm = ref.watch(transfersViewModelProvider);
     final state = vm.state;
     final pendingApproval =

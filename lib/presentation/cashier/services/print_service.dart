@@ -706,6 +706,125 @@ class CashClosePrintService {
     gen.textRow('Total efectivo', formatRD(result.totalCounted));
     gen.doubleSeparator();
 
+    // Comparación apagada (cash_close_show_comparison = false): el papel
+    // solo dice lo que se contó. Nada del esperado, la diferencia, el
+    // sobrante/faltante ni las ventas, que es con lo que se saca el cuadre.
+    if (input.showComparison) {
+      _renderComparisonSection(
+        gen,
+        input: input,
+        result: result,
+        narrow: narrow,
+        recountCount: recountCount,
+      );
+    } else {
+      _renderReportedOnlySection(
+        gen,
+        input: input,
+        result: result,
+        recountCount: recountCount,
+      );
+    }
+
+    // Sprint Caja Pro — Listado detallado de depósitos / retiros /
+    // gastos del turno. Cada uno con razón y monto para auditoría
+    // (entrega de dinero a contador, banco, etc.).
+    if (input.movements.isNotEmpty) {
+      _renderMovementsSection(
+        gen,
+        title: 'DEPOSITOS DEL TURNO',
+        entries: input.movements.where((m) => m.type == 'deposit').toList(),
+        sign: '+',
+      );
+      _renderMovementsSection(
+        gen,
+        title: 'RETIROS DEL TURNO',
+        entries:
+            input.movements.where((m) => m.type == 'withdrawal').toList(),
+        sign: '-',
+      );
+      _renderMovementsSection(
+        gen,
+        title: 'GASTOS DEL TURNO',
+        entries: input.movements.where((m) => m.type == 'expense').toList(),
+        sign: '-',
+      );
+    }
+
+    // Abonos a crédito del turno. Va pegado a los movimientos porque el
+    // abono en efectivo ES uno de los depósitos que acaban de listarse: acá
+    // se explica cuánto de ese renglón fue cobro de fiao.
+    _renderCreditPaymentsSection(gen, creditPayments);
+
+    // Desglose de ventas por área de producción (toggle por negocio). Va
+    // tras los movimientos y antes de los datos del cajero/firma. Son
+    // montos de venta: con la comparación apagada no se imprimen.
+    if (input.showComparison) {
+      _renderSalesByAreaSection(gen, salesByArea);
+    }
+
+    // Desglose por área → cada producto con su cantidad (toggle aparte).
+    _renderProductsByAreaSection(gen, productsByArea);
+
+    gen.text('Cajero: ${input.cashierName}');
+    gen.text(
+      'Impreso: ${formatDateEsDo(printedAt)} ${formatTimeEsDo(printedAt)}',
+    );
+    gen.lineFeed(3);
+    gen.textCentered('__________________________');
+    gen.textCentered('Firma Cajero');
+    gen.lineFeed(3);
+    gen.textCentered('__________________________');
+    gen.textCentered('Recibe Conforme');
+    gen.lineFeed(2);
+    gen.textCentered('www.mangopos.do');
+    gen.lineFeed(2);
+    gen.cut();
+    return (bytes: gen.getCommands(), plainText: gen.getPlainText());
+  }
+
+  /// Lo que contó el cajero, sin nada del sistema. Es el cuerpo del ticket
+  /// cuando el negocio apagó la comparación.
+  void _renderReportedOnlySection(
+    EscPosGenerator gen, {
+    required CashCloseInput input,
+    required CashCloseResult result,
+    required int recountCount,
+  }) {
+    gen.setBold(true);
+    gen.text('REPORTADO POR EL CAJERO');
+    gen.setBold(false);
+    gen.separator();
+    gen.textRow('Efectivo', formatRD(result.totalCounted));
+    gen.textRow('Tarjetas', formatRD(result.numericCard));
+    gen.textRow('Transferencias', formatRD(result.numericTransfer));
+    gen.separator();
+    gen.setBold(true);
+    gen.textRow('TOTAL REPORTADO', formatRD(result.totalReported));
+    gen.setBold(false);
+    gen.separator();
+    gen.textRow('MONTO INICIAL', formatRD(input.startAmount));
+    final toDeposit = result.totalCounted - input.startAmount;
+    gen.setBold(true);
+    gen.textRow('MONTO A DEPOSITAR', formatRD(toDeposit));
+    gen.setBold(false);
+    // Los reconteos son del cajero, no del sistema: siguen saliendo.
+    if (recountCount > 0) {
+      gen.separator();
+      gen.textRow('Reconteos', recountCount.toString());
+    }
+    gen.doubleSeparator();
+  }
+
+  /// Esperado contra reportado, el cuadre y las estadísticas del turno: el
+  /// cuerpo de siempre del ticket de cierre.
+  void _renderComparisonSection(
+    EscPosGenerator gen, {
+    required CashCloseInput input,
+    required CashCloseResult result,
+    required bool narrow,
+    required int recountCount,
+  }) {
     gen.setBold(true);
     gen.text('COMPARACION');
     gen.setBold(false);
@@ -775,59 +894,6 @@ class CashClosePrintService {
       gen.textRow('Reconteos', recountCount.toString());
     }
     gen.doubleSeparator();
-
-    // Sprint Caja Pro — Listado detallado de depósitos / retiros /
-    // gastos del turno. Cada uno con razón y monto para auditoría
-    // (entrega de dinero a contador, banco, etc.).
-    if (input.movements.isNotEmpty) {
-      _renderMovementsSection(
-        gen,
-        title: 'DEPOSITOS DEL TURNO',
-        entries: input.movements.where((m) => m.type == 'deposit').toList(),
-        sign: '+',
-      );
-      _renderMovementsSection(
-        gen,
-        title: 'RETIROS DEL TURNO',
-        entries:
-            input.movements.where((m) => m.type == 'withdrawal').toList(),
-        sign: '-',
-      );
-      _renderMovementsSection(
-        gen,
-        title: 'GASTOS DEL TURNO',
-        entries: input.movements.where((m) => m.type == 'expense').toList(),
-        sign: '-',
-      );
-    }
-
-    // Abonos a crédito del turno. Va pegado a los movimientos porque el
-    // abono en efectivo ES uno de los depósitos que acaban de listarse: acá
-    // se explica cuánto de ese renglón fue cobro de fiao.
-    _renderCreditPaymentsSection(gen, creditPayments);
-
-    // Desglose de ventas por área de producción (toggle por negocio). Va
-    // tras los movimientos y antes de los datos del cajero/firma.
-    _renderSalesByAreaSection(gen, salesByArea);
-
-    // Desglose por área → cada producto con su cantidad (toggle aparte).
-    _renderProductsByAreaSection(gen, productsByArea);
-
-    gen.text('Cajero: ${input.cashierName}');
-    gen.text(
-      'Impreso: ${formatDateEsDo(printedAt)} ${formatTimeEsDo(printedAt)}',
-    );
-    gen.lineFeed(3);
-    gen.textCentered('__________________________');
-    gen.textCentered('Firma Cajero');
-    gen.lineFeed(3);
-    gen.textCentered('__________________________');
-    gen.textCentered('Recibe Conforme');
-    gen.lineFeed(2);
-    gen.textCentered('www.mangopos.do');
-    gen.lineFeed(2);
-    gen.cut();
-    return (bytes: gen.getCommands(), plainText: gen.getPlainText());
   }
 
   /// [buildTicket] arma el cierre para un ancho de papel dado. Es una función

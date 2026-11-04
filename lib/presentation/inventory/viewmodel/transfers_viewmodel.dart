@@ -5,23 +5,43 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../../data/repositories/inventory_repository.dart';
 import '../../../data/utils/business_id_resolver.dart';
+import '../../../services/session/session_controller.dart';
 import '../state/transfers_state.dart';
 import 'inventory_viewmodel.dart';
 
+/// Una instancia por sucursal activa. Antes era una sola para toda la
+/// sesión y guardaba el negocio de la primera vez: al cambiar de sucursal,
+/// «Nueva transferencia» mandaba la bodega de la sucursal nueva con el
+/// negocio viejo (FROM_WAREHOUSE_NOT_FOUND) y en la sucursal destino la lista
+/// seguía siendo la de la otra, que veía la entrante como enviada por ella y
+/// no dejaba recibirla.
 final transfersViewModelProvider =
     ChangeNotifierProvider<TransfersViewModel>((ref) {
-      return TransfersViewModel(ref.read(inventoryRepositoryProvider));
+      final businessId = ref.watch(
+        sessionProvider.select((s) => s.activeBusinessId),
+      );
+      return TransfersViewModel(
+        ref.read(inventoryRepositoryProvider),
+        businessId: businessId,
+      );
     });
 
 class TransfersViewModel extends ChangeNotifier {
   final InventoryRepository _repository;
-  TransfersState _state = const TransfersState();
+  TransfersState _state;
 
-  TransfersViewModel(this._repository);
+  TransfersViewModel(this._repository, {String? businessId})
+    : _state = TransfersState(
+        businessId: businessId == null || businessId.isEmpty
+            ? null
+            : businessId,
+      );
 
   TransfersState get state => _state;
 
-  /// Negocio activo, resuelto BAJO DEMANDA y cacheado en el estado.
+  /// Negocio activo: el de la sesión al crear la instancia (el provider crea
+  /// otra al cambiar de sucursal) o, si no venía, resuelto BAJO DEMANDA y
+  /// cacheado en el estado.
   ///
   /// [init] solo corre cuando se entra a la pantalla de Transferencias, pero
   /// el diálogo de envío también se abre desde Bodegas y desde el interior de

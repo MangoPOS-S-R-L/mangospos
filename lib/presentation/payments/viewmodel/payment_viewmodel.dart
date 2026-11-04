@@ -10,6 +10,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:decimal/decimal.dart';
 
 import '../../../core/currency/usd_conversion.dart';
+import '../../../core/fiscal/ncf_types.dart';
 import '../../../core/fiscal/sales_note_policy.dart';
 import '../../../core/network/connectivity_service.dart';
 import '../../../core/offline/ncf_offline_allocator.dart' show NcfAssignment;
@@ -395,6 +396,11 @@ class PaymentViewModel extends StateNotifier<PaymentState> {
       final current = (row['current_number'] as num?)?.toInt() ?? 0;
       final end = (row['range_end'] as num?)?.toInt() ?? 0;
       if (type == null || type.isEmpty) continue;
+      // Solo comprobantes de VENTA. Con todos los tipos DGII cargables, una
+      // secuencia B04/E34 (notas de crédito) o B11/B13 (compras, gastos)
+      // saldría como opción del cobro y facturaría la venta con un documento
+      // que no es una factura.
+      if (!isSaleNcfType(type)) continue;
       // Solo incluir si todavía hay rango disponible.
       if (current >= end) continue;
       types.add(type);
@@ -496,7 +502,11 @@ class PaymentViewModel extends StateNotifier<PaymentState> {
       if (raw != null && raw.isNotEmpty) {
         final map = jsonDecode(raw) as Map<String, dynamic>;
         return (
-          types: List<String>.from(map['types'] as List? ?? const []),
+          // Filtrado también aquí: el caché de un build anterior puede traer
+          // una nota de crédito entre los tipos.
+          types: List<String>.from(
+            map['types'] as List? ?? const [],
+          ).where(isSaleNcfType).toList(growable: false),
           defaultType: map['default_type'] as String?,
           ecfEnabled: map['ecf_enabled'] == true,
         );

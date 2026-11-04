@@ -420,9 +420,14 @@ class _CashierViewState extends ConsumerState<CashierView>
     // monta el modo correcto. compact = dialog modal único existente;
     // detailed = wizard fullscreen de 3 pasos.
     final businessId = await BusinessResolver.ensure('auto');
-    final mode = await ref
-        .read(posSettingsRepositoryProvider)
-        .getCashCloseMode(businessId);
+    final settingsRepo = ref.read(posSettingsRepositoryProvider);
+    final (mode, showComparison) = await (
+      settingsRepo.getCashCloseMode(businessId),
+      // Con la comparación apagada, quien cierra solo ve e imprime lo que
+      // contó; la diferencia queda para Gestión de Cierres.
+      settingsRepo.getCashCloseShowComparison(businessId),
+    ).wait;
+    input = input.withShowComparison(showComparison);
 
     if (!mounted) return;
 
@@ -476,6 +481,7 @@ class _CashierViewState extends ConsumerState<CashierView>
               expectedCash: input.expectedCash.toDouble(),
               notes: notes,
               forceWithOpenTables: forceWithOpenTables,
+              showComparison: input.showComparison,
             );
             if (closeResponse == null) {
               // Cancelado por el usuario en el dialog de varianza.
@@ -615,6 +621,7 @@ class _CashierViewState extends ConsumerState<CashierView>
                 expectedCash: input.expectedCash.toDouble(),
                 notes: notes,
                 forceWithOpenTables: forceWithOpenTables,
+                showComparison: input.showComparison,
               );
               if (closeResponse == null) {
                 throw const CashRegisterException(

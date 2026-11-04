@@ -610,3 +610,63 @@ Deno.test("activo o sin status (llamadores viejos): se envia", () => {
   assertEquals(cancelledBeforeSendError({ status: "active", ncf_number: "E320000000430" }), null);
   assertEquals(cancelledBeforeSendError({ status: undefined, ncf_number: "E320000000430" }), null);
 });
+
+// ── Largos maximos del esquema e-CF ──────────────────────────────────────
+// 007 BAR & SNACK 2026-11-03: branch_name "007 BAR & SNACK, S.R.L" (22) en
+// branchOffice (max 20) -> Alanube 400 "instance.sender.branchOffice does not
+// meet maximum length of 20" en 27 comprobantes seguidos (E31 y E32).
+
+const sender007: Sender = {
+  rnc: "131831151",
+  companyName: "007 BAR & SNACK, S.R.L",
+  tradename: "007 BAR & SNACK, S.R.L",
+  address: "Autopista Duarte Km 10 1/2, Punal, Santiago",
+  branchOffice: "007 BAR & SNACK, S.R.L",
+};
+
+function senderOf(payload: Record<string, unknown>): Record<string, unknown> {
+  return payload.sender as Record<string, unknown>;
+}
+
+Deno.test("007: sucursal igual a la razon social no se manda", () => {
+  const s = senderOf(buildAlanubePayload(doc(), sender007, [itemLocal], null));
+  assertEquals("branchOffice" in s, false);
+  assertEquals(s.companyName, "007 BAR & SNACK, S.R.L");
+});
+
+Deno.test("sucursal igual al nombre comercial (sin importar mayusculas) no se manda", () => {
+  const s = senderOf(
+    buildAlanubePayload(doc(), { ...sender, branchOffice: " tropella coffee " }, [itemLocal], null),
+  );
+  assertEquals("branchOffice" in s, false);
+});
+
+Deno.test("sucursal de verdad mas larga que 20 se recorta, no se rechaza", () => {
+  const s = senderOf(
+    buildAlanubePayload(doc(), { ...sender, branchOffice: "Sucursal Autopista Duarte Km 10" }, [itemLocal], null),
+  );
+  assertEquals(s.branchOffice, "Sucursal Autopista D");
+  assertEquals((s.branchOffice as string).length <= 20, true);
+});
+
+Deno.test("sucursal corta se manda tal cual", () => {
+  const s = senderOf(buildAlanubePayload(doc(), { ...sender, branchOffice: "Real Food Park" }, [itemLocal], null));
+  assertEquals(s.branchOffice, "Real Food Park");
+});
+
+Deno.test("direcciones y nombres largos se recortan al maximo del esquema", () => {
+  const larga = "X".repeat(180);
+  const payload = buildAlanubePayload(
+    doc({ ncf_type: "E31", customer_rnc: "132634731", customer_name: larga, customer_address: larga }),
+    { ...sender, companyName: larga, tradename: larga, address: larga },
+    [itemLocal],
+    null,
+  );
+  const s = senderOf(payload);
+  const b = payload.buyer as Record<string, unknown>;
+  assertEquals((s.companyName as string).length, 150);
+  assertEquals((s.tradename as string).length, 150);
+  assertEquals((s.address as string).length, 100);
+  assertEquals((b.companyName as string).length, 150);
+  assertEquals((b.address as string).length, 100);
+});

@@ -27,6 +27,14 @@ void main() {
     expect(r.message, contains('sin crédito fiscal'));
   });
 
+  test('e-CF sin crédito fiscal (E32): no aplica, queda como anulado', () {
+    // 20261104_0002: solo B01/E31 llevan nota, también en electrónico.
+    final r = _rpc({'status': 'not_applicable', 'reason': 'sin_credito_fiscal'});
+    expect(r.status, CreditNoteStatus.notApplicable);
+    expect(r.needsAttention, isFalse);
+    expect(r.message, contains('sin crédito fiscal'));
+  });
+
   test('sin NCF conserva su mensaje', () {
     final r = _rpc({'status': 'not_applicable', 'reason': 'sin_ncf'});
     expect(r.message, contains('no tenía comprobante fiscal'));

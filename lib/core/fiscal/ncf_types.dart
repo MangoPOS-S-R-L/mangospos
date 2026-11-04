@@ -26,6 +26,8 @@ const Map<String, String> _ncfTypeNames = {
   // Compras (B11 / E41)
   'B11': 'Compras',
   'E41': 'Compras',
+  // Registro único de ingresos (solo papel)
+  'B12': 'Registro Único de Ingresos',
   // Gastos menores (B13 / E43)
   'B13': 'Gastos Menores',
   'E43': 'Gastos Menores',
@@ -38,6 +40,9 @@ const Map<String, String> _ncfTypeNames = {
   // Exportaciones (B16 / E46)
   'B16': 'Exportaciones',
   'E46': 'Exportaciones',
+  // Pagos al exterior (B17 / E47)
+  'B17': 'Pagos al Exterior',
+  'E47': 'Pagos al Exterior',
   // 'NV' NO es un código DGII: es la marca interna de la NOTA DE VENTA, el
   // documento de venta no fiscal del POS. Vive aquí porque este catálogo es el
   // único traductor código→nombre de la app, y tenerlo fuera devolvería "NV"
@@ -70,13 +75,93 @@ List<String> get allKnownNcfCodes =>
 
 /// Sufijos numericos de la serie ELECTRONICA (e-CF).
 const Set<String> _electronicSuffixes = {
-  '31', '32', '33', '34', '41', '43', '44', '45', '46',
+  '31', '32', '33', '34', '41', '43', '44', '45', '46', '47',
 };
 
 /// Sufijos numericos de la serie de PAPEL (NCF tradicional).
 const Set<String> _paperSuffixes = {
-  '01', '02', '03', '04', '11', '13', '14', '15', '16',
+  '01', '02', '03', '04', '11', '12', '13', '14', '15', '16', '17',
 };
+
+/// Todos los tipos DGII de una serie ('B' papel, 'E' electrónica), por
+/// código. Es lo que se puede cargar como secuencia.
+List<String> ncfCodesForSerie(String serie) {
+  final s = serie.trim().toUpperCase();
+  final suffixes = s == 'E' ? _electronicSuffixes : _paperSuffixes;
+  return [for (final suffix in suffixes) '$s$suffix']..sort();
+}
+
+// ---------------------------------------------------------------------------
+// Para qué sirve cada tipo
+// ---------------------------------------------------------------------------
+
+/// Tipos con los que se FACTURA una venta en el cobro.
+///
+/// Fuera quedan las notas (03/04/33/34: siempre modifican otro comprobante;
+/// la de crédito sale sola al anular), los que emite el negocio cuando
+/// COMPRA o gasta (11/13/17/41/43/47), el registro único de ingresos (12) y
+/// la exportación electrónica (46), que la app todavía no envía a la DGII.
+const Set<String> _saleCodes = {
+  'B01', 'B02', 'B14', 'B15', 'B16',
+  'E31', 'E32', 'E44', 'E45',
+};
+
+/// True si [code] puede elegirse al cobrar. Acepta el código pelado ('15').
+bool isSaleNcfType(String? code) => _saleCodes.contains(fullNcfCode(code));
+
+/// e-CF que la app sabe enviar a la DGII. Espejo de
+/// `alanubeEndpointForNcfType` en `supabase/functions/_shared/ecf-payload.ts`:
+/// si se agrega un tipo allá, se agrega aquí.
+const Set<String> _emittableElectronicCodes = {
+  'E31', 'E32', 'E34', 'E44', 'E45',
+};
+
+/// True si el tipo se puede usar: todo el papel, y de los e-CF solo los que
+/// la app envía a la DGII. Una secuencia E46 cargada hoy no podría emitirse.
+bool canUseNcfType(String? code) {
+  final full = fullNcfCode(code);
+  if (full == null) return false;
+  if (!isElectronicNcf(full)) return _paperSuffixes.contains(full.substring(1));
+  return _emittableElectronicCodes.contains(full);
+}
+
+/// Notas de débito/crédito: modifican otro comprobante, no son una venta.
+bool isNcfNote(String? code) {
+  final suffix = fullNcfCode(code)?.substring(1);
+  return suffix == '03' || suffix == '04' || suffix == '33' || suffix == '34';
+}
+
+/// True si la secuencia necesita la fecha de vencimiento de la DGII para
+/// emitir. Espejo de `needsDueDate` en `emit-document`: todos los e-CF menos
+/// E32 y la nota de crédito E34 (su esquema no lleva el campo).
+bool ncfRequiresSequenceDueDate(String? code) {
+  final full = fullNcfCode(code);
+  if (full == null || !isElectronicNcf(full)) return false;
+  return full != 'E32' && full != 'E34';
+}
+
+/// True si el comprobante exige el RNC del comprador: crédito fiscal,
+/// regímenes especiales y gubernamental. Sin él la DGII rechaza el e-CF.
+bool ncfRequiresBuyerRnc(String? code) {
+  final suffix = fullNcfCode(code)?.substring(1);
+  return const {'01', '14', '15', '31', '44', '45'}.contains(suffix);
+}
+
+/// Para qué se usa un tipo que NO sale en el cobro, para explicarlo en la
+/// pantalla de secuencias. Null si es un tipo de venta.
+String? ncfTypeUsageHint(String? code) {
+  if (isSaleNcfType(code)) return null;
+  if (!canUseNcfType(code)) {
+    return 'La app todavía no envía este e-CF a la DGII.';
+  }
+  final suffix = fullNcfCode(code)?.substring(1);
+  if (suffix == '04' || suffix == '34') {
+    return 'Se usa en las notas de crédito: salen solas al anular una '
+        'factura de crédito fiscal y desde Gestión de Notas de Crédito.';
+  }
+  return 'No sale en el cobro: es un comprobante que no se usa para '
+      'facturar ventas.';
+}
 
 /// True si el comprobante es electronico (e-CF).
 ///

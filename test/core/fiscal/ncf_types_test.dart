@@ -61,4 +61,82 @@ void main() {
       expect(fullNcfCode('  '), isNull);
     });
   });
+
+  group('catálogo completo DGII', () {
+    test('cada serie trae todos sus tipos, con nombre', () {
+      expect(ncfCodesForSerie('B'), [
+        'B01', 'B02', 'B03', 'B04', 'B11', 'B12', 'B13', 'B14', 'B15', 'B16',
+        'B17',
+      ]);
+      expect(ncfCodesForSerie('E'), [
+        'E31', 'E32', 'E33', 'E34', 'E41', 'E43', 'E44', 'E45', 'E46', 'E47',
+      ]);
+      for (final code in [...ncfCodesForSerie('B'), ...ncfCodesForSerie('E')]) {
+        expect(ncfTypeName(code), isNot(code), reason: code);
+      }
+    });
+
+    test('pelados nuevos reponen su serie', () {
+      expect(fullNcfCode('12'), 'B12');
+      expect(fullNcfCode('17'), 'B17');
+      expect(fullNcfCode('47'), 'E47');
+    });
+  });
+
+  group('tipos del cobro', () {
+    test('notas y comprobantes de compra no facturan una venta', () {
+      for (final code in ['B03', 'B04', 'E33', 'E34', 'B11', 'B13', 'E41',
+          'E43', 'B17', 'E47', 'B12', 'E46']) {
+        expect(isSaleNcfType(code), isFalse, reason: code);
+      }
+    });
+
+    test('venta: consumo, crédito fiscal, especiales, gubernamental', () {
+      for (final code in ['B01', 'B02', 'B14', 'B15', 'B16', 'E31', 'E32',
+          'E44', 'E45', '15', '45']) {
+        expect(isSaleNcfType(code), isTrue, reason: code);
+      }
+    });
+
+    test('e-CF sin envío a la DGII no se pueden usar; el papel sí', () {
+      expect(canUseNcfType('E46'), isFalse);
+      expect(canUseNcfType('E33'), isFalse);
+      expect(canUseNcfType('E34'), isTrue);
+      expect(canUseNcfType('E45'), isTrue);
+      expect(canUseNcfType('B13'), isTrue);
+      expect(canUseNcfType('B04'), isTrue);
+    });
+
+    test('RNC del comprador: crédito fiscal, especiales y gubernamental', () {
+      for (final code in ['B01', 'B14', 'B15', 'E31', 'E44', 'E45', '15']) {
+        expect(ncfRequiresBuyerRnc(code), isTrue, reason: code);
+      }
+      for (final code in ['B02', 'E32', 'B16', null]) {
+        expect(ncfRequiresBuyerRnc(code), isFalse, reason: '$code');
+      }
+    });
+
+    test('vencimiento de secuencia: e-CF menos E32 y E34', () {
+      expect(ncfRequiresSequenceDueDate('E31'), isTrue);
+      expect(ncfRequiresSequenceDueDate('E45'), isTrue);
+      expect(ncfRequiresSequenceDueDate('E32'), isFalse);
+      expect(ncfRequiresSequenceDueDate('E34'), isFalse);
+      expect(ncfRequiresSequenceDueDate('B01'), isFalse);
+    });
+
+    test('notas de crédito/débito', () {
+      expect(isNcfNote('B04'), isTrue);
+      expect(isNcfNote('E34'), isTrue);
+      expect(isNcfNote('E33'), isTrue);
+      expect(isNcfNote('E31'), isFalse);
+      expect(isNcfNote(null), isFalse);
+    });
+
+    test('pista en la pantalla de secuencias', () {
+      expect(ncfTypeUsageHint('B02'), isNull);
+      expect(ncfTypeUsageHint('E34'), contains('notas de crédito'));
+      expect(ncfTypeUsageHint('E46'), contains('todavía no'));
+      expect(ncfTypeUsageHint('B11'), contains('No sale en el cobro'));
+    });
+  });
 }

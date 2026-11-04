@@ -192,6 +192,11 @@ Future<VarianceConfirmResult> showVarianceConfirmDialog(
 ///
 /// El caller decide qué hacer ante `null` (típicamente: no avanzar
 /// con el flujo posterior).
+///
+/// [showComparison] = `business_settings.cash_close_show_comparison`. En
+/// false el modal NO sale: pedir la nota le diría al que cierra que hay
+/// sobrante o faltante, y cuánto. La sesión igual queda marcada
+/// (`variance_flagged`) para que el supervisor la vea en Gestión de Cierres.
 Future<Map<String, dynamic>?> closeSessionWithVarianceCheck({
   required BuildContext context,
   required WidgetRef ref,
@@ -201,6 +206,7 @@ Future<Map<String, dynamic>?> closeSessionWithVarianceCheck({
   required double expectedCash,
   String? notes,
   bool forceWithOpenTables = false,
+  bool showComparison = true,
 }) async {
   final repo = ref.read(cashierRepositoryProvider);
   final threshold = await repo.getVarianceAlertThreshold(businessId);
@@ -208,7 +214,7 @@ Future<Map<String, dynamic>?> closeSessionWithVarianceCheck({
 
   var finalNotes = notes;
 
-  if (threshold > 0 && difference.abs() > threshold) {
+  if (showComparison && threshold > 0 && difference.abs() > threshold) {
     if (!context.mounted) return null;
     final res = await showVarianceConfirmDialog(
       context,
@@ -264,7 +270,8 @@ Future<Map<String, dynamic>?> closeSessionWithVarianceCheck({
     };
   }
 
-  // Flag de varianza en la sesión (post-close, fire-and-forget).
+  // Flag de varianza en la sesión (post-close, fire-and-forget). También
+  // con la comparación oculta: el que cierra no se entera, el supervisor sí.
   if (threshold > 0 && difference.abs() > threshold) {
     unawaited(
       repo.markSessionVarianceFlagged(sessionId).catchError((_) {}),

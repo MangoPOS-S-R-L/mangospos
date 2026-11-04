@@ -358,15 +358,16 @@ class _FiscalReceiptsViewState extends ConsumerState<FiscalReceiptsView> {
     );
   }
 
-  /// Selector del comprobante predefinido. Opciones = tipos con secuencia
-  /// ACTIVA (solo esos pueden emitirse); si el guardado actual no tiene
+  /// Selector del comprobante predefinido. Opciones = tipos de VENTA con
+  /// secuencia ACTIVA (solo esos pueden emitirse al cobrar; una nota de
+  /// crédito no es un predefinido posible); si el guardado actual no tiene
   /// secuencia activa, se incluye igual para que el valor sea visible.
   Widget _defaultNcfDropdown(FiscalState vm) {
     final codes = <String>{};
     for (final s in vm.sequences) {
       if (!s.activo) continue;
       final code = '${s.serie}${s.tipo}'.toUpperCase();
-      if (code.length >= 3) codes.add(code);
+      if (code.length >= 3 && isSaleNcfType(code)) codes.add(code);
     }
     codes.add(vm.defaultNcfType.toUpperCase());
     final sorted = codes.toList()..sort();
@@ -599,7 +600,7 @@ class _FiscalReceiptsViewState extends ConsumerState<FiscalReceiptsView> {
               mainAxisSize: MainAxisSize.min,
               children: [
                 Text(
-                  _getTipoNombre(s.tipo),
+                  ncfTypeName(s.ncfType),
                   style: const TextStyle(fontWeight: FontWeight.w500),
                 ),
                 // Sin la fecha de la autorización, la DGII rechaza el e-CF con
@@ -680,25 +681,6 @@ class _FiscalReceiptsViewState extends ConsumerState<FiscalReceiptsView> {
       '${d.day.toString().padLeft(2, '0')}/'
       '${d.month.toString().padLeft(2, '0')}/${d.year}';
 
-  String _getTipoNombre(String tipo) {
-    final map = {
-      '01': 'Factura de Crédito Fiscal',
-      '02': 'Factura de Consumo',
-      '03': 'Nota de Débito',
-      '04': 'Nota de Crédito',
-      '14': 'Regímenes Especiales',
-      '15': 'Gubernamental',
-      '16': 'Exportación',
-      '31': 'e-Crédito Fiscal',
-      '32': 'e-Consumo',
-      '33': 'e-Nota de Débito',
-      '34': 'e-Nota de Crédito',
-      '44': 'e-Regímenes Especiales',
-      '45': 'e-Gubernamental',
-    };
-    return map[tipo] ?? 'Tipo $tipo';
-  }
-
   Future<void> _showFormDialog({FiscalNcfSequence? editing}) async {
     final ok = await showDialog<bool>(
       context: context,
@@ -730,9 +712,10 @@ class _FiscalFormDialogState extends ConsumerState<_FiscalFormDialog> {
   DateTime? _expiration;
   String? _formError;
 
-  /// e-CF distinto de E32: la DGII exige la fecha de vencimiento de la
+  /// e-CF distinto de E32 y E34: la DGII exige la fecha de vencimiento de la
   /// secuencia en el comprobante y la valida contra la autorización del rango.
-  bool get _expirationRequired => selectedSerie == 'E' && selectedTipo != '32';
+  bool get _expirationRequired =>
+      ncfRequiresSequenceDueDate('$selectedSerie$selectedTipo');
 
   @override
   void initState() {
@@ -816,36 +799,31 @@ class _FiscalFormDialogState extends ConsumerState<_FiscalFormDialog> {
                   child: _buildLabelField(
                     'Tipo',
                     DropdownButtonFormField<String>(
+                      // La serie cambia la lista: sin la key el campo
+                      // conservaría un tipo de la otra serie.
+                      key: ValueKey('tipo-$selectedSerie'),
                       initialValue: selectedTipo,
+                      isExpanded: true,
                       decoration: _inputDeco(),
-                      items:
-                          (selectedSerie == 'B'
-                                  ? {
-                                      '01': '01 - Crédito Fiscal',
-                                      '02': '02 - Consumo',
-                                      // La nota de crédito es la que anula una
-                                      // factura de papel ya entregada.
-                                      '04': '04 - Nota de Crédito',
-                                      '14': '14 - Reg. Especial',
-                                      '15': '15 - Gubernamental',
-                                      '16': '16 - Exportación',
-                                    }
-                                  : {
-                                      '31': '31 - e-Crédito Fiscal',
-                                      '32': '32 - e-Consumo',
-                                      '33': '33 - e-Nota Débito',
-                                      '34': '34 - e-Nota Crédito',
-                                      '44': '44 - e-Reg. Especial',
-                                      '45': '45 - e-Gubernamental',
-                                    })
-                              .entries
-                              .map(
-                                (e) => DropdownMenuItem(
-                                  value: e.key,
-                                  child: Text(e.value),
-                                ),
-                              )
-                              .toList(),
+                      // Todos los tipos DGII de la serie. Los e-CF que la app
+                      // todavía no envía a la DGII se ven pero no se eligen.
+                      items: ncfCodesForSerie(selectedSerie)
+                          .map((code) {
+                            final usable = canUseNcfType(code);
+                            return DropdownMenuItem(
+                              value: code.substring(1),
+                              enabled: usable,
+                              child: Text(
+                                '${code.substring(1)} - ${ncfTypeName(code)}'
+                                '${usable ? '' : ' (no disponible)'}',
+                                overflow: TextOverflow.ellipsis,
+                                style: usable
+                                    ? null
+                                    : const TextStyle(color: MangoColors.muted),
+                              ),
+                            );
+                          })
+                          .toList(),
                       onChanged: isEdit
                           ? null
                           : (v) => setState(() => selectedTipo = v!),
@@ -854,6 +832,18 @@ class _FiscalFormDialogState extends ConsumerState<_FiscalFormDialog> {
                 ),
               ],
             ),
+            if (ncfTypeUsageHint('$selectedSerie$selectedTipo')
+                case final hint?) ...[
+              const SizedBox(height: 8),
+              Text(
+                hint,
+                style: const TextStyle(
+                  fontSize: 12,
+                  color: MangoColors.muted,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
             const SizedBox(height: 20),
             Row(
               children: [

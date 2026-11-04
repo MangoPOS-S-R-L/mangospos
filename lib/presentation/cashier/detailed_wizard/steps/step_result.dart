@@ -171,10 +171,16 @@ class _StepResultState extends State<StepResult> {
   Widget build(BuildContext context) {
     final result = widget.result;
     final input = widget.input;
+    // Comparación apagada: el que cierra no se entera de si cuadró.
+    final showComparison = input.showComparison;
     final Color statusColor;
     final String statusText;
     final IconData statusIcon;
-    if (result.isBalanced) {
+    if (!showComparison) {
+      statusColor = MangoColors.darkGray;
+      statusText = 'Cierre registrado';
+      statusIcon = Icons.task_alt_rounded;
+    } else if (result.isBalanced) {
       statusColor = MangoColors.successGreen;
       statusText = 'Caja cuadrada';
       statusIcon = Icons.check_circle_outline;
@@ -187,7 +193,9 @@ class _StepResultState extends State<StepResult> {
       statusText = 'Faltante detectado';
       statusIcon = Icons.error_outline;
     }
-    final statusDetail = result.isBalanced
+    final statusDetail = !showComparison
+        ? 'Tu conteo quedó guardado. El cuadre lo revisa el supervisor.'
+        : result.isBalanced
         ? 'Efectivo, tarjetas y transferencias coinciden con lo esperado.'
         : '${result.hasSurplus ? 'A favor' : 'En contra'}: ${formatRD(result.totalDifference.abs())}';
 
@@ -280,14 +288,18 @@ class _StepResultState extends State<StepResult> {
           LayoutBuilder(
             builder: (context, constraints) {
               final cards = [
-                _StatCard(
-                  title: 'Total ventas',
-                  value: formatRD(input.totalSales),
-                ),
-                _StatCard(
-                  title: 'Transacciones',
-                  value: input.transactionCount.toString(),
-                ),
+                // Ventas y transacciones son del sistema: con ellas se saca
+                // la diferencia, así que se ocultan junto con la comparación.
+                if (showComparison) ...[
+                  _StatCard(
+                    title: 'Total ventas',
+                    value: formatRD(input.totalSales),
+                  ),
+                  _StatCard(
+                    title: 'Transacciones',
+                    value: input.transactionCount.toString(),
+                  ),
+                ],
                 _StatCard(
                   title: 'Monto inicial',
                   value: formatRD(input.startAmount),

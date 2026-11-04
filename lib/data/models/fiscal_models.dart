@@ -1,3 +1,5 @@
+import '../../core/fiscal/ncf_types.dart';
+
 class FiscalNcfSequence {
   final String? id;
   final String? businessId;
@@ -98,8 +100,8 @@ class FiscalNcfSequence {
   int get remaining => maximoSeq - ultimoSeq;
 
   /// e-CF sin fecha de vencimiento cargada: `emit-document` bloquea la emisión
-  /// de estos tipos porque la DGII los rechazaría con el código 145. E32 es la
-  /// excepción — la DGII no le asigna vencimiento.
+  /// de estos tipos porque la DGII los rechazaría con el código 145. E32 y la
+  /// nota de crédito E34 son la excepción — no llevan vencimiento.
   bool get needsExpirationDate =>
-      serie == 'E' && tipo != '32' && expirationDate == null;
+      ncfRequiresSequenceDueDate(ncfType) && expirationDate == null;
 }

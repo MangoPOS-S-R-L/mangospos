@@ -629,13 +629,21 @@ class _BlindCashCloseDialogState extends ConsumerState<BlindCashCloseDialog> {
 
   Widget _buildResultStep(BuildContext context, BlindCashCloseState state) {
     final result = state.result;
-    final statusColor = result.isBalanced
+    // Comparación apagada: el que cierra no se entera de si cuadró.
+    final showComparison = state.input.showComparison;
+    final statusColor = !showComparison
+        ? MangoColors.darkGray
+        : result.isBalanced
         ? MangoColors.successGreen
         : (result.hasSurplus ? MangoColors.successGreen : Colors.red.shade700);
-    final statusText = result.isBalanced
+    final statusText = !showComparison
+        ? 'Cierre registrado'
+        : result.isBalanced
         ? 'Caja cuadrada'
         : (result.hasSurplus ? 'Sobrante detectado' : 'Faltante detectado');
-    final statusDetail = result.isBalanced
+    final statusDetail = !showComparison
+        ? 'Tu conteo quedó guardado. El cuadre lo revisa el supervisor.'
+        : result.isBalanced
         ? 'Efectivo, tarjetas y transferencias coinciden exactamente.'
         : '${result.hasSurplus ? 'A favor' : 'En contra'}: ${formatRDigital(result.totalDifference.abs())}';
 
@@ -685,11 +693,18 @@ class _BlindCashCloseDialogState extends ConsumerState<BlindCashCloseDialog> {
             spacing: 12,
             runSpacing: 12,
             children: [
-              _statCard('Total ventas', formatRDigital(state.input.totalSales)),
-              _statCard(
-                'Transacciones',
-                state.input.transactionCount.toString(),
-              ),
+              // Ventas y transacciones son del sistema: con ellas se saca
+              // la diferencia, así que se ocultan junto con la comparación.
+              if (showComparison) ...[
+                _statCard(
+                  'Total ventas',
+                  formatRDigital(state.input.totalSales),
+                ),
+                _statCard(
+                  'Transacciones',
+                  state.input.transactionCount.toString(),
+                ),
+              ],
               _statCard('Monto Inicial', formatRD(state.input.startAmount)),
               _statCard(
                 'Monto a Depositar',

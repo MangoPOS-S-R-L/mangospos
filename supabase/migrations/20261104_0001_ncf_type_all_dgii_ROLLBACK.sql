@@ -1,0 +1,21 @@
+-- =============================================================================
+-- ROLLBACK 20261104_0001 — sin cambios (a proposito)
+-- =============================================================================
+--
+-- Postgres no permite quitar un valor de un enum: habria que recrear el tipo
+-- public.ncf_type completo y reescribir todas las columnas y funciones que lo
+-- usan (ncf_sequences, fiscal_documents, order_checks, generate_ncf, los RPC
+-- de cobro...). Ese riesgo no vale la pena.
+--
+-- Los valores agregados (B11 B12 B13 B17 E41 E43 E46 E47, y B03/B04 si no
+-- estaban) son inofensivos si nadie los usa: no cambian ningun dato ni ninguna
+-- funcion. Para "deshacer" en la practica basta con desactivar o borrar las
+-- secuencias de esos tipos en Configuracion fiscal.
+--
+-- Si de verdad hiciera falta quitarlos, primero confirmar que no hay filas:
+--   select ncf_type, count(*) from public.ncf_sequences
+--   where ncf_type::text in ('B11','B12','B13','B17','E41','E43','E46','E47')
+--   group by 1;
+-- =============================================================================
+
+select 1;

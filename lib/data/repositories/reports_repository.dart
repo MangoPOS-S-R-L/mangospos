@@ -5,6 +5,7 @@ import '../../core/offline/reports_offline_cache.dart';
 import '../../core/utils/app_time.dart';
 import '../datasources/queries/reports_queries.dart';
 import '../utils/payment_amount_utils.dart';
+import '../utils/offer_report_counts.dart';
 import '../utils/order_pricing_utils.dart';
 import '../models/sales_models.dart';
 import '../../core/tax/tax_engine.dart';
@@ -104,6 +105,7 @@ class ReportsRepository {
 
   Map<String, dynamic> _emptyOffersSummary() => <String, dynamic>{
         'offers_count': 0,
+        'total_offers': 0.0,
         'total_quantity': 0.0,
         'total_gross': 0.0,
         'total_discounts': 0.0,
@@ -162,8 +164,8 @@ class ReportsRepository {
     //    Dos queries `ilike` separadas (más confiables que un `.or` con
     //    corchetes). business_id + created_at acotan antes del filtro de texto.
     const itemSelect =
-        'id,order_id,notes,qty,quantity,unit_price,subtotal,discounts,status,'
-        'product_name,created_at';
+        'id,order_id,notes,qty,quantity,unit_price,subtotal,tax,discounts,'
+        'status,product_name,created_at';
     Future<List<Map<String, dynamic>>> fetchMarked(String pattern) async {
       return List<Map<String, dynamic>>.from(
         await _client
@@ -191,16 +193,15 @@ class ReportsRepository {
     final dealMarker = RegExp(r'\[DEAL:([^\]]*)\]');
     final autoMarker = RegExp(r'\[PROMO_AUTO:([^\]]*)\]');
 
-    // 3. Agregación por oferta, solo sobre líneas de órdenes pagadas.
-    final agg = <String, Map<String, dynamic>>{};
-    final paidTicketIds = <String>{};
+    // 3. Líneas de órdenes pagadas, con su oferta identificada.
+    final paidLines = <({
+      Map<String, dynamic> row,
+      String orderId,
+      String notes,
+      String key,
+      bool isDeal,
+    })>[];
     final promotionIds = <String>{};
-    // Detalle línea por línea (una fila por cada vez que se aplicó una oferta)
-    // para el listado tipo planilla. El nombre de la oferta se resuelve más
-    // abajo, cuando ya tenemos la metadata de las promociones.
-    final lineRecords = <Map<String, dynamic>>[];
-    // Cantidad total despachada por producto (pivote del listado).
-    final productTotals = <String, double>{};
     for (final row in itemRows.values) {
       final orderId = row['order_id']?.toString();
       if (orderId == null || !paidOrderIds.contains(orderId)) continue;
@@ -222,68 +223,24 @@ class ReportsRepository {
       // agrupamos los combos sin registrar bajo una clave sintética.
       final key = hasId ? promoId : (isDeal ? '__deal__' : '__promo__');
       if (hasId) promotionIds.add(promoId);
-
-      final qtyRaw = _toDouble(row['qty']);
-      final qty = qtyRaw != 0 ? qtyRaw : _toDouble(row['quantity']);
-      final subtotal = _toDouble(row['subtotal']);
-      final disc = _toDouble(row['discounts']);
-      // Contrato de fn_compute_item_totals: base antes del descuento,
-      // también para las ofertas vendidas como paquete.
-      final gross = subtotal;
-      final net = subtotal - disc;
-
-      // Dos métricas por línea, ambas confiables:
-      //   - valor a precio de menú = cantidad × precio unitario (lo que valía a
-      //     precio normal lo que salió en oferta).
-      //   - descuento otorgado = lo que la oferta regaló (`discounts`).
-      // NO usamos subtotal/tax: en esta base quedan en 0 o negativos en las
-      // líneas con oferta (las promos automáticas guardan la unidad GRATIS con
-      // discounts = precio completo, dejando subtotal/tax/total negativos). El
-      // "monto pagado" no se puede reconstruir desde la línea marcada porque la
-      // unidad pagada vive en otra línea sin marca de oferta.
-      final unitPrice = _toDouble(row['unit_price']);
-      final valorMenu = qty * unitPrice;
-      final productName =
-          (row['product_name']?.toString().trim().isNotEmpty ?? false)
-              ? row['product_name'].toString().trim()
-              : 'Producto';
-      lineRecords.add(<String, dynamic>{
-        'created_at': row['created_at']?.toString(),
-        'key': key,
-        'is_deal': isDeal,
-        'product_name': productName,
-        'quantity': qty,
-        'valor_menu': valorMenu < 0 ? 0.0 : valorMenu,
-        'descuento': disc,
-      });
-      productTotals[productName] = (productTotals[productName] ?? 0) + qty;
-
-      final bucket = agg.putIfAbsent(
-        key,
-        () => <String, dynamic>{
-          'is_deal': isDeal,
-          'quantity': 0.0,
-          'gross_sales': 0.0,
-          'discounts': 0.0,
-          'net_sales': 0.0,
-          'orders': <String>{},
-        },
-      );
-      bucket['quantity'] = (bucket['quantity'] as double) + qty;
-      bucket['gross_sales'] = (bucket['gross_sales'] as double) + gross;
-      bucket['discounts'] = (bucket['discounts'] as double) + disc;
-      bucket['net_sales'] = (bucket['net_sales'] as double) + net;
-      (bucket['orders'] as Set<String>).add(orderId);
-      paidTicketIds.add(orderId);
+      paidLines.add((
+        row: row,
+        orderId: orderId,
+        notes: notes,
+        key: key,
+        isDeal: isDeal,
+      ));
     }
-    if (agg.isEmpty) return _emptyOffersSummary();
+    if (paidLines.isEmpty) return _emptyOffersSummary();
 
-    // 4. Metadatos (nombre/tipo) de las promociones con id.
+    // 4. Metadatos de las promociones con id: nombre/tipo y la regla
+    //    "lleva X paga Y", que hace falta para contar las ofertas de cada línea.
     final promoMeta = <String, Map<String, dynamic>>{};
     if (promotionIds.isNotEmpty) {
       final promoRows = await _selectInBatches(
         table: 'promotions',
-        select: 'id,name,promo_type,discount_type',
+        select: 'id,name,promo_type,discount_type,buy_quantity,pay_quantity,'
+            'reward_quantity',
         column: 'id',
         values: promotionIds.toList(growable: false),
       );
@@ -293,19 +250,111 @@ class ReportsRepository {
       }
     }
 
+    // 5. Agregación por oferta.
+    final agg = <String, Map<String, dynamic>>{};
+    final paidTicketIds = <String>{};
+    // Detalle línea por línea (una fila por cada vez que se aplicó una oferta)
+    // para el listado tipo planilla.
+    final lineRecords = <Map<String, dynamic>>[];
+    // Productos en oferta por producto (pivote del listado).
+    final productTotals = <String, double>{};
+    for (final line in paidLines) {
+      final row = line.row;
+      final key = line.key;
+      final isDeal = line.isDeal;
+      final orderId = line.orderId;
+      final meta = promoMeta[key];
+
+      final qtyRaw = _toDouble(row['qty']);
+      final qty = qtyRaw != 0 ? qtyRaw : _toDouble(row['quantity']);
+      final subtotal = _toDouble(row['subtotal']);
+      final disc = _toDouble(row['discounts']);
+      // Contrato de fn_compute_item_totals: base antes del descuento,
+      // también para las ofertas vendidas como paquete.
+      final gross = subtotal;
+      final net = subtotal - disc;
+      final productName =
+          (row['product_name']?.toString().trim().isNotEmpty ?? false)
+              ? row['product_name'].toString().trim()
+              : 'Producto';
+
+      // Ofertas aplicadas y productos que entraron en ellas, por la regla de
+      // la oferta y no por la cantidad de la fila (ver offer_report_counts).
+      final count = countOfferLine(
+        isDeal: isDeal,
+        notes: line.notes,
+        productName: productName,
+        quantity: qty,
+        subtotal: subtotal,
+        tax: _toDouble(row['tax']),
+        discounts: disc,
+        promoType: (meta?['promo_type'] ?? meta?['discount_type'])?.toString(),
+        buyQuantity: (meta?['buy_quantity'] as num?)?.toInt(),
+        payQuantity: (meta?['pay_quantity'] as num?)?.toInt(),
+        rewardQuantity: (meta?['reward_quantity'] as num?)?.toInt(),
+      );
+      final units = count.units;
+
+      // Métricas por línea:
+      //   - valor a precio de menú = productos en oferta × precio unitario (lo
+      //     que valía a precio normal lo que salió en oferta).
+      //   - descuento otorgado = lo que la oferta regaló (`discounts`).
+      // NO usamos subtotal/tax para el valor: en líneas viejas quedan en 0 o
+      // negativos (las promos automáticas guardaban la unidad GRATIS aparte
+      // con subtotal/tax/total negativos). El "monto pagado" no se puede
+      // reconstruir desde la línea marcada porque la unidad pagada puede vivir
+      // en otra línea sin marca de oferta.
+      final unitPrice = _toDouble(row['unit_price']);
+      final valorMenu = units * unitPrice;
+      lineRecords.add(<String, dynamic>{
+        'created_at': row['created_at']?.toString(),
+        'key': key,
+        'is_deal': isDeal,
+        'product_name': productName,
+        'offers': count.offers,
+        'quantity': units,
+        'valor_menu': valorMenu < 0 ? 0.0 : valorMenu,
+        'descuento': disc,
+      });
+      productTotals[productName] = (productTotals[productName] ?? 0) + units;
+
+      final bucket = agg.putIfAbsent(
+        key,
+        () => <String, dynamic>{
+          'is_deal': isDeal,
+          'offers': 0.0,
+          'quantity': 0.0,
+          'gross_sales': 0.0,
+          'discounts': 0.0,
+          'net_sales': 0.0,
+          'orders': <String>{},
+        },
+      );
+      bucket['offers'] = (bucket['offers'] as double) + count.offers;
+      bucket['quantity'] = (bucket['quantity'] as double) + units;
+      bucket['gross_sales'] = (bucket['gross_sales'] as double) + gross;
+      bucket['discounts'] = (bucket['discounts'] as double) + disc;
+      bucket['net_sales'] = (bucket['net_sales'] as double) + net;
+      (bucket['orders'] as Set<String>).add(orderId);
+      paidTicketIds.add(orderId);
+    }
+
     final offers = <Map<String, dynamic>>[];
+    var totalOffers = 0.0;
     var totalQuantity = 0.0;
     var totalGross = 0.0;
     var totalDiscounts = 0.0;
     var totalNet = 0.0;
     agg.forEach((key, bucket) {
       final meta = promoMeta[key];
+      final offersApplied = bucket['offers'] as double;
       final qty = bucket['quantity'] as double;
       final gross = bucket['gross_sales'] as double;
       final disc = bucket['discounts'] as double;
       final net = bucket['net_sales'] as double;
       final tickets = (bucket['orders'] as Set<String>).length;
       final isDeal = bucket['is_deal'] as bool;
+      totalOffers += offersApplied;
       totalQuantity += qty;
       totalGross += gross;
       totalDiscounts += disc;
@@ -322,6 +371,7 @@ class ReportsRepository {
         'promo_type':
             meta?['promo_type']?.toString() ?? (isDeal ? 'bundle_price' : ''),
         'discount_type': meta?['discount_type']?.toString() ?? '',
+        'offers': offersApplied,
         'quantity': qty,
         'gross_sales': gross,
         'discounts': disc,
@@ -355,6 +405,7 @@ class ReportsRepository {
         'offer_name':
             resolveOfferName(rec['key'] as String?, rec['is_deal'] as bool),
         'product_name': rec['product_name'],
+        'offers': rec['offers'],
         'quantity': rec['quantity'],
         'valor_menu': valorMenu,
         'descuento': descuento,
@@ -376,6 +427,7 @@ class ReportsRepository {
 
     return <String, dynamic>{
       'offers_count': offers.length,
+      'total_offers': totalOffers,
       'total_quantity': totalQuantity,
       'total_gross': totalGross,
       'total_discounts': totalDiscounts,
@@ -1665,8 +1717,12 @@ class ReportsRepository {
     }
 
     // --- Collect order IDs from active fiscal docs ---
+    // Las notas de crédito/débito no son ventas: reversan un comprobante que
+    // ya está anulado (fn_issue_credit_note). Fuera de aquí y de los totales.
     final activeRows = rows.where(
-      (d) => (d['status']?.toString() ?? 'active') == 'active',
+      (d) =>
+          (d['status']?.toString() ?? 'active') == 'active' &&
+          !isNcfNote(d['ncf_type']?.toString()),
     );
     final orderIds = activeRows
         .map((d) => d['order_id']?.toString())
@@ -1826,6 +1882,9 @@ class ReportsRepository {
     double totalAmount = 0;
     int activeCount = 0;
     int voidCount = 0;
+    // Notas de crédito emitidas en el rango: se informan aparte.
+    int creditNoteCount = 0;
+    double creditNoteAmount = 0;
     final byType = <String, Map<String, dynamic>>{};
 
     // Cuántos comprobantes tiene cada orden. Si una orden tiene MÁS DE UNO es
@@ -1959,12 +2018,22 @@ class ReportsRepository {
       final taxableBase =
           (total - pureItbis - serviceFee).clamp(0.0, double.infinity);
 
-      if (status == 'active') {
+      // La nota de crédito sale ACTIVA y con el total POSITIVO del original,
+      // que ya quedó anulado (no suma). Sumarla como venta hacía reaparecer la
+      // venta anulada en el reporte.
+      final isNote = isNcfNote(ncfType);
+      final countsAsSale = status == 'active' && !isNote;
+      if (countsAsSale) {
         activeCount += 1;
         totalSubtotal += taxableBase;
         totalItbis += pureItbis;
         totalServiceFee += serviceFee;
         totalAmount += total;
+      } else if (isNote) {
+        if (status == 'active') {
+          creditNoteCount += 1;
+          creditNoteAmount += total;
+        }
       } else {
         voidCount += 1;
       }
@@ -1980,7 +2049,7 @@ class ReportsRepository {
           'count': 0,
         },
       );
-      if (status == 'active') {
+      if (countsAsSale) {
         bucket['amount'] = _toDouble(bucket['amount']) + total;
         bucket['subtotal'] = _toDouble(bucket['subtotal']) + taxableBase;
         bucket['itbis'] = _toDouble(bucket['itbis']) + pureItbis;
@@ -2042,6 +2111,8 @@ class ReportsRepository {
       'documents_count': rows.length,
       'active_count': activeCount,
       'void_count': voidCount,
+      'credit_note_count': creditNoteCount,
+      'credit_note_amount': creditNoteAmount,
       'total_subtotal': totalSubtotal,
       'total_itbis': totalItbis,
       'total_amount': totalAmount,

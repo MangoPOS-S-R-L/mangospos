@@ -15,6 +15,20 @@ class CloseSummaryTable extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    // Comparación apagada (cash_close_show_comparison = false): sin el
+    // desglose del esperado ni la columna de diferencia; solo lo contado.
+    if (!input.showComparison) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (input.movements.isNotEmpty) ...[
+            _MovementsListCard(movements: input.movements),
+            const SizedBox(height: 14),
+          ],
+          _buildReportedOnly(),
+        ],
+      );
+    }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -26,6 +40,39 @@ class CloseSummaryTable extends StatelessWidget {
         const SizedBox(height: 14),
         _buildExpectedVsReported(),
       ],
+    );
+  }
+
+  Widget _buildReportedOnly() {
+    final rows = <(String, String, bool)>[
+      ('Efectivo', formatRD(result.totalCounted), false),
+      ('Tarjetas', formatRDigital(result.numericCard), false),
+      ('Transferencias', formatRDigital(result.numericTransfer), false),
+      ('TOTAL REPORTADO', formatRDigital(result.totalReported), true),
+    ];
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(14),
+      child: Table(
+        border: TableBorder.all(color: MangoColors.cardBorder),
+        columnWidths: const {
+          0: FlexColumnWidth(2.2),
+          1: FlexColumnWidth(1.6),
+        },
+        children: [
+          const TableRow(
+            decoration: BoxDecoration(color: MangoColors.bgLight),
+            children: [_HeaderCell('Concepto'), _HeaderCell('Reportado')],
+          ),
+          for (final (concept, amount, isTotal) in rows)
+            TableRow(
+              decoration: const BoxDecoration(color: Colors.white),
+              children: [
+                _BodyCell(concept, isBold: isTotal),
+                _BodyCell(amount, alignEnd: true, isBold: isTotal),
+              ],
+            ),
+        ],
+      ),
     );
   }
 
