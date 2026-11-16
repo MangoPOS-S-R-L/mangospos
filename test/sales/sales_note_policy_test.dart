@@ -64,23 +64,7 @@ void main() {
     }
   });
 
-  test('three notes then invoice, with configurable limits', () {
-    for (final limit in [1, 3, 5]) {
-      for (var count = 0; count <= limit + 1; count++) {
-        final policy = SalesNotePolicy(
-          enabled: true,
-          notesBeforeInvoice: limit,
-          currentCount: count,
-        );
-        expect(
-          policy.shouldSelectNote(
-            fiscalType: 'E32',
-            paymentMethodCodes: ['cash', 'cash'],
-          ),
-          count < limit,
-        );
-      }
-    }
+  test('disabled business never offers a note', () {
     expect(
       const SalesNotePolicy(
         enabled: false,
@@ -100,6 +84,10 @@ void main() {
     final vm = container.read(provider);
     vm.seed(const PaymentState(totalToPay: 100, selectedNcfType: 'B02'));
     vm.selectPaymentMethod(method('cash'));
+    // Nunca se elige sola: el cobro arranca con comprobante.
+    expect(vm.snapshot.salesNoteAvailable, isTrue);
+    expect(vm.snapshot.salesNoteSelected, isFalse);
+    vm.selectSalesNote();
     expect(vm.snapshot.salesNoteSelected, isTrue);
     expect(vm.snapshot.selectedNcfType, 'B02');
 
@@ -109,7 +97,11 @@ void main() {
       expect(vm.snapshot.salesNoteSelected, isFalse);
       vm.selectSalesNote();
       expect(vm.snapshot.salesNoteSelected, isFalse);
+      // Volver a efectivo no la vuelve a elegir.
       vm.selectPaymentMethod(method('cash'));
+      expect(vm.snapshot.salesNoteAvailable, isTrue);
+      expect(vm.snapshot.salesNoteSelected, isFalse);
+      vm.selectSalesNote();
       expect(vm.snapshot.salesNoteSelected, isTrue);
     }
     vm.selectNcfType('E31');
@@ -120,14 +112,11 @@ void main() {
     expect(vm.snapshot.salesNoteSelected, isFalse);
   });
 
-  test('cash payment chooses invoice after the quota', () {
+  test('cash payment starts as invoice; the note stays an option', () {
     final container = ProviderContainer();
     addTearDown(container.dispose);
     final provider = Provider<_PaymentViewModel>((ref) {
-      final vm = _PaymentViewModel(
-        ref,
-        const SalesNotePolicy(enabled: true, currentCount: 3),
-      );
+      final vm = _PaymentViewModel(ref, const SalesNotePolicy(enabled: true));
       ref.onDispose(vm.dispose);
       return vm;
     });
@@ -135,7 +124,7 @@ void main() {
     vm.seed(const PaymentState(totalToPay: 100, selectedNcfType: 'E32'));
     vm.selectPaymentMethod(method('cash'));
     vm.setExactAmount();
-    expect(vm.snapshot.salesNoteAvailable, isFalse);
+    expect(vm.snapshot.salesNoteAvailable, isTrue);
     expect(vm.snapshot.salesNoteSelected, isFalse);
     expect(vm.snapshot.selectedNcfType, 'E32');
     expect(vm.snapshot.canProcessPayment, isTrue);

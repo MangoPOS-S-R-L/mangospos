@@ -148,10 +148,18 @@ async function processWebhook(
   // T07 (20261010_0009): el envío quedó incierto (se perdió la respuesta y no
   // tenemos su id). El webhook trae el e-NCF: si coincide con UN solo
   // documento incierto, es ese — se adopta su id y sigue el camino normal.
+  // Con el RNC del emisor (20261105_0001): cada empresa numera desde
+  // E310000000001, y el aviso de otra empresa con el mismo número no se pega
+  // a un documento de aquí.
   if (!docRow && typeof data.documentNumber === "string") {
+    const companyRnc = typeof data.companyIdentification === "string" ? data.companyIdentification : null;
     const { data: adoptedId, error: adoptErr } = await supabase.rpc(
       "fn_alanube_adopt_uncertain",
-      { p_ncf_number: data.documentNumber, p_alanube_document_id: alanubeDocId },
+      {
+        p_ncf_number: data.documentNumber,
+        p_alanube_document_id: alanubeDocId,
+        p_company_rnc: companyRnc,
+      },
     );
     if (adoptErr) {
       console.error(`adopt uncertain failed for ${data.documentNumber}:`, adoptErr);

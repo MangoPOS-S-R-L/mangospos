@@ -4,6 +4,23 @@ Acceso permanente de **solo lectura** para que un cliente consulte y analice sus
 en vivo, restringido a **un** negocio. Primer consumidor: **Penda Express**
 (`35c5076a-bd85-4a1b-8d1c-ce719c4f9ae6`).
 
+| Cliente | Negocio | Usuario analítico | Runbook |
+|---|---|---|---|
+| Penda Express | `35c5076a-…` | `lectura.penda@mangopos.do` | `supabase/ACTIVAR_API_LECTURA_PENDA.sql` |
+| Estancia Nueva · Cafetería | `85924083-…` | `lectura.estancia.cafeteria@mangopos.do` | `supabase/ACTIVAR_API_LECTURA_ESTANCIA.sql` |
+| Estancia Nueva · Tienda | `40b0fa9d-…` | `lectura.estancia.tienda@mangopos.do` | `supabase/ACTIVAR_API_LECTURA_ESTANCIA.sql` |
+
+**Un cliente con varios negocios recibe una key por negocio.** El pin escalar
+(`analytics.allowed_business_id()`, PK de `api_clients` por `user_id`) es lo que deja usar el
+índice; volver a un conjunto de negocios reintroduce el Seq Scan de 20260830_0001. Además, el
+enlace en `user_businesses` NO debe tener `shared_across_branches = true`: abriría a
+`current_user_business_ids()` todas las hermanas del mismo `owner_id`, y las vistas sobre tablas
+sin `business_id` se acotan solo por esa RLS.
+
+Alta de un cliente nuevo: copiar `ACTIVAR_API_LECTURA_ESTANCIA.sql` y
+`VERIFICAR_API_LECTURA_ESTANCIA.sql` (los negocios y correos están en un solo `values` por
+bloque), sin migraciones.
+
 ## Por qué está construido así
 
 La opción obvia —crear un usuario de Supabase para el cliente— **no sirve**: las policies del POS

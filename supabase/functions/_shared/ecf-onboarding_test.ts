@@ -3,6 +3,7 @@ import {
   buildCompanyPayload,
   buildWebhooks,
   companiesMatchingRnc,
+  companyShareConflict,
   defaultNcfTypeFor,
   hasUsableEcfSequence,
   MAX_CERTIFICATE_BYTES,
@@ -535,4 +536,22 @@ Deno.test("missingForClientRequest: provincia, municipio y correo", () => {
     missingForClientRequest({ ...base.value, province: "Santiago", municipality: "Santiago", email: "a@b.do" }),
     [],
   );
+});
+
+Deno.test("companyShareConflict: las sucursales de MangoPOS comparten la empresa; otra app no", () => {
+  const a = { kind: "business" as const, id: "a" };
+  const b = { kind: "business" as const, id: "b" };
+  const ext = { kind: "external" as const, id: "x" };
+  // Nadie la usa, o solo el mismo dueño.
+  assertEquals(companyShareConflict([], b), null);
+  assertEquals(companyShareConflict([b], b), null);
+  // Otra sucursal (negocio) la usa: se comparte.
+  assertEquals(companyShareConflict([a], b), null);
+  assertEquals(companyShareConflict([a, b], b), null);
+  // La usa la solicitud de otra app: no.
+  assertEquals(companyShareConflict([ext], b), ext);
+  assertEquals(companyShareConflict([a, ext], b), ext);
+  // Una solicitud de otra app no comparte con nadie.
+  assertEquals(companyShareConflict([a], ext), a);
+  assertEquals(companyShareConflict([ext], ext), null);
 });

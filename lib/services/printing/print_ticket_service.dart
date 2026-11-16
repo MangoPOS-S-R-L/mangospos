@@ -2163,6 +2163,7 @@ class PrintTicketService {
       gen.text('DOCUMENTO SIN VALOR FISCAL');
       gen.setBold(false);
       gen.text('No válido para crédito fiscal');
+      gen.text('Pendiente de emisión de la DGII');
       gen.setAlignment(Alignment.left);
     }
 

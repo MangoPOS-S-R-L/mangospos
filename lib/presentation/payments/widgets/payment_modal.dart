@@ -16,7 +16,6 @@ import '../../../data/models/bank_account.dart';
 import '../../../data/models/payment_models.dart';
 import '../../../data/models/sales_models.dart';
 import '../../../data/models/sales_note.dart';
-import '../../../core/fiscal/sales_note_policy.dart';
 import '../../../core/fiscal/ncf_types.dart';
 import '../../../data/repositories/credits_repository.dart';
 import '../../../data/utils/business_id_resolver.dart';
@@ -658,19 +657,6 @@ class _PaymentModalState extends ConsumerState<PaymentModal> {
               ),
           ],
         ),
-        if (state.salesNoteEnabled &&
-            state.isCashPayment &&
-            SalesNotePolicy.isConsumerFinal(state.selectedNcfType)) ...[
-          const SizedBox(height: AppSpacing.sm),
-          Text(
-            state.salesNoteCount >= state.salesNoteLimit
-                ? 'Límite de ${state.salesNoteLimit} notas alcanzado. '
-                      'Esta venta corresponde a factura con comprobante.'
-                : 'Notas de venta utilizadas: ${state.salesNoteCount} de '
-                      '${state.salesNoteLimit}. Después corresponde una factura.',
-            style: TextStyle(fontSize: 12, color: AppColors.mutedForeground),
-          ),
-        ],
         if (state.salesNoteSelected) ...[
           const SizedBox(height: AppSpacing.sm),
           Row(
@@ -683,8 +669,8 @@ class _PaymentModalState extends ConsumerState<PaymentModal> {
               const SizedBox(width: 4),
               Expanded(
                 child: Text(
-                  'Documento sin valor fiscal: no consume NCF y no se '
-                  'declara. La venta sí entra a caja e inventario.',
+                  'Documento sin valor fiscal: no consume NCF ni va al 607. '
+                  'La venta sí entra a caja e inventario.',
                   style: TextStyle(
                     fontSize: 11,
                     color: AppColors.mutedForeground,

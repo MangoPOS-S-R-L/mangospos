@@ -1,0 +1,81 @@
+                                                                                                                                                                 10/11/2026
+Consultar ofertas
+         Código                       Descripción                                          Tipo                                               Fecha inicio               Fecha fin
+2X900             2 Pzza Grandes 8 Pedazos                                                                                                       Pack                   29/11/2024
+COMB2REF125       Combo 1 1 Ref 1 Litro                                                                                                          Pack                   17/09/2017
+COM12R            Combo 1 2 Ref. 355                                                                                                             Pack                   01/05/2016
+
+COM22R            Combo 2 2 Ref. 355                                                                                                             Pack                   01/05/2016
+COMBO2            COMBO 2 REF 2 LT                                                                                                               Pack                   02/05/2020
+COMB3REF125       Combo 3 1 Ref 2                                                                                                                Pack                   17/09/2017
+COM32R            Combo 3 2 Ref. 355                                                                                                             Pack                   01/05/2016
+COMBO4            COMBO 4 1 REF 355                                                                                                              Pack                   02/05/2020
+COMBO616          COMBO 6 2 REF 355                                                                                                              Pack                   02/10/2019
+
+COMBO6            COMBO 6 REF 1 Litro                                                                                                            Pack                   16/08/2019
+COMBO7            COMBO 7 REF 1 Litro                                                                                                            Pack                   01/07/2024
+COMBO8            COMBO 8 REF 1 LT                                                                                                               Pack                   01/07/2024
+DTPFAM            Dto. Especial Familiar                                                                                                         Pack                   01/11/2019
+PIZZAGR           Dto. Especial Grande                                                                                                           Pack                   16/08/2019
+DTOPER            Dto. Especial Personal                                                                                                         Pack                   01/05/2016
+
+OFERTPEDAG        OFERTA 2 PEDASOS AGUA                                                                                                          Pack                   01/12/2016
+OFERTAPED         OFERTA 2 PEDAZOS                                                                                                               Pack                   01/12/2016
+OFERTPED          OFERTA 3 PEDAZOS                                                                                                               Pack                   01/12/2016
+
+
+
+
+    Ámbito         Origen                  Dias Semana    Precio   N. Acceso   Cada X pedidos     Una por pedido         Debe Elegirse   Restricción Horaria   Hora Inicial 1
+
+ 29/11/2030       LDRVCE                       L          LMXJ         0,00                 0                      0 N                           N                  N
+ 18/09/2030       LDRVCE                     LWC         LMXJVSD       0,00                 0                      0 N                           N                  N
+ 20/05/2030       LDRVCE                     LWC         LMXJVSD       0,00                 0                      0 N                           N                  N
+ 20/05/2030       LDRVCE                     LWC         LMXJVSD       0,00                 0                      0 N                           N                  N
+ 02/05/2030       LDRVCE                   LWCKTP        LMXJVSD       0,00                 0                      0 N                           N                  N
+ 18/09/2030       LDRVCE                     LWC         LMXJVSD       0,00                 0                      0 N                           N                  N
+
+ 20/05/2030       LDRVCE                     LWC         LMXJVSD       0,00                 0                      0 N                           N                  N
+
+                                                                                    1
+02/05/2030             LDRV            LC       LMXJVSD           0,00       0              0 N            N   N
+02/10/2030             LDRVCE          LC       LMXJVSD           0,00       0              0 N            N   N
+16/08/2030             LDRV            LC       LMXJVSD           0,00       0              0 N            N   N
+01/11/2030             LDRV          LWCKT      LMXJVSD           0,00       0              0 N            N   N
+01/11/2030             LDRV          LWCKT      LMXJVSD           0,00       0              0 N            N   N
+31/12/2030             LDRVC        LWCKTP      LMXJVSD           0,00       0              0 N            N   N
+
+16/08/2030             LDRV            LKT      LMXJVSD           0,00       0              0 N            N   N
+01/11/2030             LDRVCE         LWC       LMXJVSD           0,00       0              0 N            N   N
+02/12/2030             LDRV         LWCKTP      LMXJVSD           0,00       0              0 N            N   N
+31/12/2030             LDRV         LWCKTP      LMXJVSD           0,00       0              0 N            N   N
+02/12/2030             LDRV         LWCKTP      LMXJVSD           0,00       0              0 N            N   N
+
+
+
+
+        Hora Final 1            Hora Inicio 2        Hora Final 2            Hora Final 2         Puntos
+             00:00                00:00                   00:00                  00:00             0
+             00:00                00:00                   00:00                  00:00             0
+             00:00                00:00                   00:00                  00:00             0
+             00:00                00:00                   00:00                  00:00             0
+
+             00:00                00:00                   00:00                  00:00             0
+             00:00                00:00                   00:00                  00:00             0
+             00:00                00:00                   00:00                  00:00             0
+             00:00                00:00                   00:00                  00:00             0
+             00:00                00:00                   00:00                  00:00             0
+             00:00                00:00                   00:00                  00:00             0
+
+             00:00                00:00                   00:00                  00:00             0
+             00:00                00:00                   00:00                  00:00             0
+             00:00                00:00                   00:00                  00:00             0
+             00:00                00:00                   00:00                  00:00             0
+             00:00                00:00                   00:00                  00:00             0
+             00:00                00:00                   00:00                  00:00             0
+
+             00:00                00:00                   00:00                  00:00             0
+             00:00                00:00                   00:00                  00:00             0
+
+                                                                         2
+

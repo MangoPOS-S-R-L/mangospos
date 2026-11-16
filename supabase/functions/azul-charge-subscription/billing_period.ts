@@ -44,6 +44,8 @@ export interface PaidCharge {
   billing_period_end: string;
   amount_cents: number;
   attempted_at: string | null;
+  /** Intento (1..3): con billing_period_start, la llave del UNIQUE. */
+  attempt_number: number;
   /** Suma de reembolsos aprobados de este cobro. */
   refunded_cents: number;
 }
@@ -88,17 +90,21 @@ export function resolveBillingPeriod(
 /**
  * Cobro aprobado que ya cubre días del período [periodStart, periodEnd), o null.
  *
- * Se ignora el cobro del MISMO billing_period_start: ese caso lo resuelve el
- * índice UNIQUE (respuesta idempotente), no esta barrera. Un cobro reembolsado
- * completo ya no cubre nada.
+ * Se ignora solo el cobro del MISMO billing_period_start Y el MISMO intento:
+ * esa fila la resuelve el índice UNIQUE (membership, período, intento) con la
+ * respuesta idempotente, no esta barrera. El mismo período con OTRO número de
+ * intento no choca con el UNIQUE y se cobraría dos veces: GOOOAL TRATTORIA,
+ * 01/10/2026, período 02/10 cobrado a las 15:51 y otra vez a las 16:16.
+ * Un cobro reembolsado completo ya no cubre nada.
  */
 export function findOverlappingPaidCharge(
   paid: PaidCharge[],
   periodStart: string,
   periodEnd: string,
+  attempt: number,
 ): PaidCharge | null {
   for (const c of paid) {
-    if (c.billing_period_start === periodStart) continue;
+    if (c.billing_period_start === periodStart && c.attempt_number === attempt) continue;
     if (fullyRefunded(c)) continue;
     if (c.billing_period_start < periodEnd && c.billing_period_end > periodStart) return c;
   }

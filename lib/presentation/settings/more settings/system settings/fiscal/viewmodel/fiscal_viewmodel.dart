@@ -1,5 +1,4 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import '../../../../../../core/business/business_features_provider.dart';
 import '../../../../../../services/fiscal/fiscal_service.dart';
 import '../../../../../../data/models/fiscal_models.dart';
 import '../../../../../../data/repositories/pos_settings_repository.dart';
@@ -238,53 +237,4 @@ class FiscalViewModel extends Notifier<FiscalState> {
     }
   }
 
-  /// Ajustes de la NOTA DE VENTA (documento NO fiscal). Se pasan solo los
-  /// campos que cambian; el resto de las banderas del negocio viajan tal como
-  /// se cargaron, porque `setBusinessFeatures` reescribe la fila completa.
-  Future<void> updateSalesNoteSettings(
-    String businessId, {
-    bool? enabled,
-    String? prefix,
-    int? limit,
-  }) async {
-    if (limit != null && limit < 1) {
-      state = state.copyWith(error: 'Ingresa una cantidad mayor que cero.');
-      return;
-    }
-    final previous = state.features;
-    final next = previous.copyWith(
-      salesNoteEnabled: enabled,
-      salesNotePrefix: prefix,
-      salesNoteLimit: limit,
-    );
-    // Optimista: el switch responde al toque y se revierte si el guardado
-    // falla, igual que hace la pantalla de funciones del negocio.
-    state = state.copyWith(features: next);
-    try {
-      final bizId = businessId == 'auto'
-          ? ref.read(sessionProvider).activeBusinessId ?? ''
-          : businessId;
-      final notSaved = await ref
-          .read(posSettingsRepositoryProvider)
-          .setBusinessFeatures(businessId: bizId, features: next);
-      // Sin la migración de nota de venta el guardado "funciona" quitando sus
-      // columnas: el switch quedaba encendido en pantalla y apagado en la BD,
-      // y el cobro seguía saliendo con comprobante de consumo sin explicación.
-      if (notSaved.any((c) => c.startsWith('sales_note_'))) {
-        state = state.copyWith(
-          features: previous,
-          error:
-              'La nota de venta no se guardó: al servidor le falta la '
-              'migración de notas de venta y su límite de facturación.',
-        );
-      } else {
-        ref.invalidate(businessFeaturesProvider);
-      }
-    } catch (e) {
-      state = state.copyWith(
-        features: previous,
-        error: 'Error al guardar la nota de venta: $e',
-      );
-    }
-  }
 }

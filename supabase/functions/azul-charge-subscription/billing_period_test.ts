@@ -13,7 +13,7 @@ const at = (iso: string) => Date.parse(`${iso}T07:00:00Z`);
 const paid = (
   start: string,
   end: string,
-  opts: { refunded?: number; attemptedOn?: string | null } = {},
+  opts: { refunded?: number; attemptedOn?: string | null; attempt?: number } = {},
 ): PaidCharge => ({
   id: `c-${start}`,
   billing_period_start: start,
@@ -22,6 +22,7 @@ const paid = (
   attempted_at: opts.attemptedOn === null
     ? null
     : `${opts.attemptedOn ?? start}T07:00:00Z`,
+  attempt_number: opts.attempt ?? 1,
   refunded_cents: opts.refunded ?? 0,
 });
 
@@ -186,21 +187,35 @@ Deno.test("addMonthIso conserva el día", () => {
 
 Deno.test("el período siguiente no choca con el pagado (fin == inicio)", () => {
   assertEquals(
-    findOverlappingPaidCharge([paid("2026-09-27", "2026-10-27")], "2026-10-27", "2026-11-27"),
+    findOverlappingPaidCharge([paid("2026-09-27", "2026-10-27")], "2026-10-27", "2026-11-27", 1),
     null,
   );
 });
 
 Deno.test("fecha movida hacia atrás después de pagar: no se cobra de nuevo", () => {
   const c = paid("2026-09-27", "2026-10-27");
-  assertEquals(findOverlappingPaidCharge([c], "2026-10-15", "2026-11-15"), c);
+  assertEquals(findOverlappingPaidCharge([c], "2026-10-15", "2026-11-15", 1), c);
 });
 
-Deno.test("mismo inicio de período lo resuelve el UNIQUE, no esta barrera", () => {
+Deno.test("mismo período y mismo intento lo resuelve el UNIQUE, no esta barrera", () => {
   assertEquals(
-    findOverlappingPaidCharge([paid("2026-09-27", "2026-10-27")], "2026-09-27", "2026-10-27"),
+    findOverlappingPaidCharge([paid("2026-09-27", "2026-10-27")], "2026-09-27", "2026-10-27", 1),
     null,
   );
+});
+
+Deno.test("GOOOAL: mismo período con OTRO intento ya está pagado", () => {
+  // 01/10/2026: período 02/10 cobrado a las 15:51 y otra vez a las 16:16.
+  // El UNIQUE (membership, período, intento) no choca si el intento cambia.
+  const c = paid("2026-10-02", "2026-11-02", { attempt: 1 });
+  assertEquals(findOverlappingPaidCharge([c], "2026-10-02", "2026-11-02", 2), c);
+  const c2 = paid("2026-10-02", "2026-11-02", { attempt: 2 });
+  assertEquals(findOverlappingPaidCharge([c2], "2026-10-02", "2026-11-02", 1), c2);
+});
+
+Deno.test("RINCÓN DE ADDA: pagado 31/10→01/12, el cron no cobra 08/11→08/12", () => {
+  const c = paid("2026-10-31", "2026-12-01", { attemptedOn: "2026-11-08" });
+  assertEquals(findOverlappingPaidCharge([c], "2026-11-08", "2026-12-08", 1), c);
 });
 
 Deno.test("cobro reembolsado completo ya no cubre el período", () => {
@@ -209,6 +224,19 @@ Deno.test("cobro reembolsado completo ya no cubre el período", () => {
       [paid("2026-09-27", "2026-10-27", { refunded: 299999 })],
       "2026-10-15",
       "2026-11-15",
+      1,
+    ),
+    null,
+  );
+});
+
+Deno.test("mismo período con otro intento, reembolsado completo: se puede cobrar", () => {
+  assertEquals(
+    findOverlappingPaidCharge(
+      [paid("2026-10-02", "2026-11-02", { attempt: 1, refunded: 299999 })],
+      "2026-10-02",
+      "2026-11-02",
+      2,
     ),
     null,
   );
@@ -216,5 +244,5 @@ Deno.test("cobro reembolsado completo ya no cubre el período", () => {
 
 Deno.test("reembolso parcial sigue cubriendo el período", () => {
   const c = paid("2026-09-27", "2026-10-27", { refunded: 100000 });
-  assertEquals(findOverlappingPaidCharge([c], "2026-10-15", "2026-11-15"), c);
+  assertEquals(findOverlappingPaidCharge([c], "2026-10-15", "2026-11-15", 1), c);
 });

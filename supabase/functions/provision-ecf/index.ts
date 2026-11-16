@@ -18,7 +18,6 @@
 //   401 unauthorized            — sin JWT
 //   403 forbidden               — ni owner/admin del negocio ni operador de MangoPOS
 //   404 company_not_found       — el ULID no existe en Alanube
-//   409 company_already_assigned— ese ULID ya es de otro negocio
 //   409 preflight_failed        — hay chequeos en `fail`; NO se escribio nada
 //   500 config_error / db_error / rpc_error, 502 alanube_error
 //
@@ -26,6 +25,11 @@
 // registrado contra `fiscal_settings.rnc`. Activar un negocio con el ULID de
 // OTRO contribuyente hace que sus comprobantes se firmen con el certificado
 // ajeno — un error que por SQL manual no lo detiene nadie.
+//
+// Sucursales (20261116_0001): varios negocios con el mismo RNC usan la MISMA
+// empresa de Alanube (un RNC = una empresa). El chequeo de RNC de arriba es el
+// que garantiza que compartirla es correcto; cada sucursal numera con su
+// propio rango de e-NCF (trigger en ncf_sequences).
 //
 // La escritura va con service_role a proposito: `business_alanube_settings`
 // tiene RLS con policy de SELECT unicamente, asi que la app (authenticated)
@@ -194,9 +198,9 @@ Deno.serve(async (req: Request) => {
       .maybeSingle(),
     service
       .from("business_alanube_settings")
-      .select("business_id")
+      .select("business_id, businesses(business_name, branch_name)")
       .eq("alanube_company_id", companyId)
-      .maybeSingle(),
+      .neq("business_id", businessId),
   ]);
 
   if (bizRes.error || !bizRes.data) {
@@ -208,18 +212,10 @@ Deno.serve(async (req: Request) => {
     | null;
   const biz = bizRes.data as { address: string | null };
 
-  // ULID ya asignado a OTRO negocio. La tabla tiene UNIQUE en
-  // alanube_company_id, asi que el insert reventaria igual — pero con un 23505
-  // criptico en vez de decir de quien es.
-  const taken = takenRes.data as { business_id: string } | null;
-  if (taken && taken.business_id !== businessId) {
-    return errorResponse(
-      409,
-      "company_already_assigned",
-      "Ese ULID de Alanube ya esta asignado a otro negocio de esta instalacion.",
-      { assigned_to_business_id: taken.business_id },
-    );
-  }
+  // Otras sucursales que ya usan este ULID: se comparte (mismo RNC, lo
+  // confirma el chequeo "rnc"). Solo se informa en el preflight.
+  type Sibling = { business_id: string; businesses: { business_name: string | null; branch_name: string | null } | null };
+  const siblings = (takenRes.error ? [] : (takenRes.data ?? [])) as unknown as Sibling[];
 
   // ── 4. La empresa en Alanube ────────────────────────────────────────────
   // OJO: tiene que ser /companies/{id}. `GET /companies` a secas devuelve
@@ -294,6 +290,18 @@ Deno.serve(async (req: Request) => {
     itemTaxes,
     webhookPath: WEBHOOK_PATH,
   });
+  if (siblings.length > 0) {
+    const names = siblings.map((x) =>
+      [x.businesses?.business_name, x.businesses?.branch_name]
+        .map((v) => (v ?? "").trim()).filter((v) => v.length > 0).join(" — ") || x.business_id
+    );
+    checks.push({
+      key: "shared_company",
+      level: "ok",
+      message: `Empresa compartida con ${names.join(", ")} (mismo RNC). Cada sucursal emite con su propio rango de e-NCF.`,
+      detail: { business_ids: siblings.map((x) => x.business_id) },
+    });
+  }
 
   const companySummary = {
     id: company.id,

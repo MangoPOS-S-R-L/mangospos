@@ -19,7 +19,10 @@
 //   save_data         { data: TaxpayerInput } — borrador, puede ir incompleto
 //   sync_fiscal       → copia RNC y razon social a fiscal_settings (lo que lee la POS)
 //   find_company      → empresas asociadas en Alanube con el RNC del negocio
-//   link_company      { alanube_company_id } — vincula una que ya existe
+//   link_company      { alanube_company_id } — vincula una que ya existe. Las
+//                     sucursales con el mismo RNC comparten la misma empresa
+//                     (20261116_0001); si otra ya esta autorizada por la DGII,
+//                     esta queda autorizada tambien.
 //   register_company  { certificate?: { filename, content_base64, password } }
 //   save_certificate  { certificate, accept_certificate_storage? } — guarda o
 //                     reemplaza el .p12 cifrado. En una empresa externa exige
@@ -116,6 +119,7 @@ import {
   buildWebhooks,
   CertificateInput,
   companiesMatchingRnc,
+  companyShareConflict,
   defaultNcfTypeFor,
   EnablingXmlInput,
   ExistingSequence,
@@ -652,15 +656,26 @@ async function actionFindCompany(ctx: Ctx): Promise<Response> {
 
   const matches = companiesMatchingRnc(await listAssociated(alanubeOrThrow()), rnc);
   const assigned = await assignedOwners(service, matches.map((m) => m.id));
+  const labels = await businessLabels(
+    service,
+    [...assigned.values()].flat().filter((h) => h.kind === "business").map((h) => h.id),
+  );
 
   return jsonResponse({
     rnc,
     matches: matches.map((m) => {
-      const taken = assigned.get(m.id);
+      const others = (assigned.get(m.id) ?? []).filter((h) => !sameOwner(h, ctx.owner));
+      const business = others.find((h) => h.kind === "business");
+      const external = others.find((h) => h.kind === "external");
       return {
         ...summarizeCompany(m),
-        assigned_to_business_id: taken?.kind === "business" ? taken.id : null,
-        assigned_to_external_request_id: taken?.kind === "external" ? taken.id : null,
+        assigned_to_business_id: business?.id ?? null,
+        assigned_to_external_request_id: external?.id ?? null,
+        // Sucursales con el mismo RNC que ya la usan (se comparte).
+        shared_with: others
+          .filter((h) => h.kind === "business")
+          .map((h) => ({ business_id: h.id, name: labels.get(h.id) ?? null })),
+        can_link: companyShareConflict(assigned.get(m.id) ?? [], ctx.owner) === null,
       };
     }),
   });
@@ -691,13 +706,14 @@ async function actionLinkCompany(ctx: Ctx): Promise<Response> {
         : `Su app ya registro esta empresa en Alanube con el ID ${activeId}.`,
     );
   }
-  const taken = (await assignedOwners(service, [companyId])).get(companyId);
-  if (taken && !sameOwner(taken, owner)) {
+  const holders = (await assignedOwners(service, [companyId])).get(companyId) ?? [];
+  const taken = companyShareConflict(holders, owner);
+  if (taken) {
     throw new HttpError(
       409,
       "company_already_assigned",
       taken.kind === "business"
-        ? "Esa empresa de Alanube ya es de otro negocio."
+        ? "Esa empresa de Alanube ya es de un negocio de MangoPOS; una solicitud de otra app no la puede compartir."
         : "Esa empresa de Alanube ya es de una solicitud de otra app.",
       {
         assigned_to_business_id: taken.kind === "business" ? taken.id : null,
@@ -740,13 +756,23 @@ async function actionLinkCompany(ctx: Ctx): Promise<Response> {
     municipality: current?.municipality ?? str(company.municipality),
     email: current?.email ?? str(company.email),
   };
+  // Otra sucursal del mismo RNC ya emite con esta empresa: la DGII autoriza al
+  // RNC, no a la sucursal. No se repite la certificacion.
+  const siblings = holders.filter((h) => !sameOwner(h, owner));
+  const siblingAuthorized = !current?.dgii_authorized_at && siblings.length > 0 &&
+    await anyAuthorized(service, companyId, owner);
+
   const saved = await upsertOnboarding(service, owner, userId, current, {
     ...merged,
     alanube_company_id: companyId,
     company_linked_via: "existing",
     company_linked_at: new Date().toISOString(),
+    ...(siblingAuthorized ? { dgii_authorized_at: new Date().toISOString() } : {}),
   });
-  await audit(service, userId, owner, "link_company", { alanube_company_id: companyId });
+  await audit(service, userId, owner, "link_company", {
+    alanube_company_id: companyId,
+    ...(siblings.length > 0 ? { shared_with: siblings, dgii_authorized_from_sibling: siblingAuthorized } : {}),
+  });
   return jsonResponse({ ok: true, onboarding: saved, company: summarizeCompany(company) });
 }
 
@@ -832,7 +858,8 @@ async function registerCompany(
     throw new HttpError(
       409,
       "company_exists",
-      "Ya hay una empresa con ese RNC en Alanube. Vinculala en vez de crear otra.",
+      "Ya hay una empresa con ese RNC en Alanube: un RNC es una sola empresa, " +
+        "tambien para las sucursales. Usa «Buscar por RNC» y vinculala.",
       { matches: existing.map(summarizeCompany) },
     );
   }
@@ -917,7 +944,12 @@ async function actionSaveSequence(ctx: Ctx): Promise<Response> {
   const { error } = w.kind === "insert"
     ? await service.from("ncf_sequences").insert({ business_id: businessId, ...w.row })
     : await service.from("ncf_sequences").update(w.patch).eq("id", w.id);
-  if (error) throw new HttpError(500, "db_error", "No se pudo guardar la secuencia", error.message);
+  if (error) {
+    // Candado de 20261116_0001: el rango se cruza con el de otra sucursal del
+    // mismo RNC. El mensaje ya dice con cual y que numeros.
+    if (error.code === "23P01") throw new HttpError(409, "sequence_overlap", error.message, error.hint ?? null);
+    throw new HttpError(500, "db_error", "No se pudo guardar la secuencia", error.message);
+  }
 
   await audit(service, userId, owner, "save_sequence", {
     ncf_type: type,
@@ -2410,9 +2442,12 @@ async function resolveRnc(ctx: Ctx): Promise<string | null> {
   return rnc.length > 0 ? rnc : null;
 }
 
-/** ULID → dueño que ya lo usa, mirando las dos tablas que lo guardan. */
-async function assignedOwners(service: SupabaseClient, ids: string[]): Promise<Map<string, Owner>> {
-  const out = new Map<string, Owner>();
+/**
+ * ULID → dueños que ya lo usan, mirando las dos tablas que lo guardan. Varios
+ * cuando son sucursales con el mismo RNC (20261116_0001).
+ */
+async function assignedOwners(service: SupabaseClient, ids: string[]): Promise<Map<string, Owner[]>> {
+  const out = new Map<string, Owner[]>();
   if (ids.length === 0) return out;
   const [a, b] = await Promise.all([
     service.from("business_alanube_settings").select("business_id, alanube_company_id").in("alanube_company_id", ids),
@@ -2428,10 +2463,53 @@ async function assignedOwners(service: SupabaseClient, ids: string[]): Promise<M
         { business_id: string | null; external_request_id?: string | null; alanube_company_id: string }
       >
     ) {
-      out.set(row.alanube_company_id, rowOwner({ ...row, external_request_id: row.external_request_id ?? null }));
+      const owner = rowOwner({ ...row, external_request_id: row.external_request_id ?? null });
+      const list = out.get(row.alanube_company_id) ?? [];
+      if (!list.some((o) => sameOwner(o, owner))) list.push(owner);
+      out.set(row.alanube_company_id, list);
     }
   }
   return out;
+}
+
+/** «Nombre — sucursal» de cada negocio, para decir con quien se comparte. */
+async function businessLabels(service: SupabaseClient, ids: string[]): Promise<Map<string, string>> {
+  const out = new Map<string, string>();
+  const unique = [...new Set(ids)];
+  if (unique.length === 0) return out;
+  const { data, error } = await service.from("businesses").select("id, business_name, branch_name").in("id", unique);
+  if (error) return out; // solo es para mostrar
+  for (const b of (data ?? []) as Array<{ id: string; business_name: string | null; branch_name: string | null }>) {
+    const name = (b.business_name ?? "").trim();
+    const branch = (b.branch_name ?? "").trim();
+    out.set(b.id, [name, branch].filter((x) => x.length > 0).join(" — ") || b.id);
+  }
+  return out;
+}
+
+/**
+ * Algun otro dueño de la empresa ya esta autorizado por la DGII: marcado en su
+ * alta, o activado (no hay secuencias E ni activacion sin autorizacion).
+ */
+async function anyAuthorized(service: SupabaseClient, companyId: string, owner: Owner): Promise<boolean> {
+  const [onb, settings] = await Promise.all([
+    service
+      .from("ecf_onboarding")
+      .select("business_id, external_request_id")
+      .eq("alanube_company_id", companyId)
+      .not("dgii_authorized_at", "is", null),
+    service
+      .from("business_alanube_settings")
+      .select("business_id")
+      .eq("alanube_company_id", companyId)
+      .neq("mode", "physical"),
+  ]);
+  if (onb.error || settings.error) return false; // sin certeza, que lo marque el operador
+  const rows = [
+    ...((onb.data ?? []) as Array<{ business_id: string | null; external_request_id: string | null }>),
+    ...((settings.data ?? []) as Array<{ business_id: string }>).map((r) => ({ ...r, external_request_id: null })),
+  ];
+  return rows.some((r) => !sameOwner(rowOwner(r), owner));
 }
 
 /** Best-effort: una falla de auditoria no deshace el paso ya hecho. Devuelve si

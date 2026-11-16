@@ -260,12 +260,17 @@ void main() {
     await tester.pump();
     expect(vm.createKeys, hasLength(1));
 
-    // La compra entra: la pantalla SIGUE tapada mientras sale el papel.
+    // La compra entra: la pantalla SIGUE tapada mientras se elige el formato
+    // del papel (ya no se tira el ticket solo, 2026-11-06).
     vm.pendingCreates.single.complete(
       const CreatedPurchaseOrder(id: 'po-9', orderNumber: 'PO-00009'),
     );
     await _pumpFrames(tester);
-    expect(find.text('Imprimiendo orden de compra…'), findsOneWidget);
+    expect(find.text('Preparando orden de compra…'), findsOneWidget);
+    expect(
+      find.textContaining('¿En qué formato deseas imprimirla?'),
+      findsOneWidget,
+    );
     expect(vm.createKeys, hasLength(1));
 
     // Al cerrar el documento se va al listado.

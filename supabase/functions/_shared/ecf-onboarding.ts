@@ -281,6 +281,27 @@ export function summarizeCompany(c: AssociatedCompany) {
   };
 }
 
+// ── Sucursales con el mismo RNC ────────────────────────────────────────────
+
+/** Quien usa una empresa de Alanube: un negocio de MangoPOS o la solicitud de otra app. */
+export type CompanyHolder = { kind: "business" | "external"; id: string };
+
+/**
+ * Quien impide que [owner] use una empresa de Alanube que ya tienen [holders],
+ * o null si puede usarla.
+ *
+ * Un RNC es UNA empresa en Alanube, asi que las sucursales de MangoPOS con el
+ * mismo RNC la comparten: cada una numera con su propio rango de e-NCF (lo
+ * cuida el trigger de 20261116_0001). La solicitud de otra app no se comparte:
+ * numera en su sistema y MangoPOS no ve sus rangos. Que el RNC de la empresa
+ * sea el del dueño se verifica aparte, contra Alanube.
+ */
+export function companyShareConflict(holders: CompanyHolder[], owner: CompanyHolder): CompanyHolder | null {
+  const others = holders.filter((h) => !(h.kind === owner.kind && h.id === owner.id));
+  if (owner.kind !== "business") return others[0] ?? null;
+  return others.find((h) => h.kind !== "business") ?? null;
+}
+
 // ── Secuencias e-NCF ───────────────────────────────────────────────────────
 
 /** Tipos que el panel deja cargar: los que `emit-document` sabe mandar, mas la

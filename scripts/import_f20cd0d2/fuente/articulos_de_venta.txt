@@ -1,0 +1,207 @@
+                                                                                                                                                                               10/11/2026
+Consultar Artículos de Venta
+      Código                Descripción   PVP Local   PVP Dom.     PVP Mesa       PVP Barra         PVP Terr.           PVP Online R     PVP Online D              Grupo
+R3AG           AGUA DASANI 20 OZ              30,00        30,00          30,00             30,00               30,00            30,00            30,00 Bebidas
+AJOGRAN        AJO GRANULADO 1.5 Lbs         470,00       470,00         470,00            470,00          470,00               470,00           470,00 INGREDIETES Y DESECH
+BUDGEBAR       BIZCOCHO                       45,00        45,00          45,00             45,00               45,00            45,00            45,00 HELADOS
+CAJAMED        Cajas # 12                   1600,00      1600,00        1600,00           1600,00         1600,00              1600,00          1600,00 INGREDIETES Y DESECH
+CAJASFAM       CAJAS FAMILIARES #16         1950,00      1950,00        1950,00           1950,00         1950,00              1950,00          1950,00 INGREDIETES Y DESECH
+CAJASMED       CAJAS GRANDE #14             1650,00      1650,00        1650,00           1650,00         1650,00              1650,00          1650,00 INGREDIETES Y DESECH
+CAJASPERS      CAJAS PERSONALES #9          1150,00      1150,00        1150,00           1150,00         1150,00              1150,00          1150,00 INGREDIETES Y DESECH
+CERVILLETA CERVILLETAS 500                   110,00       110,00         110,00            110,00          110,00               110,00           110,00 INGREDIETES Y DESECH
+PALSABCHE      CHERRY                         35,00        35,00          35,00             35,00               35,00            35,00            35,00 HELADOS
+CHOCOCHOC CHOCO CHOCO                         85,00        85,00          85,00             85,00               85,00            85,00            85,00 HELADOS
+CHOCOCREM CHOCO CREMA                         85,00        85,00          85,00             85,00               85,00            85,00            85,00 HELADOS
+CHOCOCRE       CHOCO CREMA MANI               85,00        85,00          85,00             85,00               85,00            85,00            85,00 HELADOS
+CHINFRES       CHOCO DULCE DE LECHE           85,00        85,00          85,00             85,00               85,00            85,00            85,00 HELADOS
+FUDGEBARC CHOCOLATE                           45,00        45,00          45,00             45,00               45,00            45,00            45,00 HELADOS
+R1CC           Coca Cola 1.25 LT              80,00        80,00          80,00             80,00               80,00            80,00            80,00 Bebidas
+R2CC           Coca Cola 2L                  100,00       100,00         100,00            100,00          100,00               100,00           100,00 Bebidas
+VOCRC10        COCA-COLA 10 Oz                30,00        30,00          30,00             30,00               30,00            30,00            30,00 Bebidas
+R3CC           COCA-COLA 400                  35,00        35,00          35,00             35,00               35,00            35,00            35,00 Bebidas
+DELIVERY       DELIVERY                       70,00        70,00          70,00             70,00               70,00            70,00            70,00 TRANSPORTE
+DELIVERY1      DELIVERY 1                     80,00        80,00          80,00             80,00               80,00            80,00            80,00 TRANSPORTE
+DELIVERY4      DELIVERY 4                    150,00       150,00         150,00            150,00          150,00               150,00           150,00 TRANSPORTE
+DELIVERY2      DELIVERY2                     100,00       100,00         100,00            100,00          100,00               100,00           100,00 TRANSPORTE
+DELIVERY3      DELIVERY3                     120,00       120,00         120,00            120,00          120,00               120,00           120,00 TRANSPORTE
+DELIVERY5      DELIVERY5                     200,00       200,00         200,00            200,00          200,00               200,00           200,00 TRANSPORTE
+PFP            FAMILAR POLLO                 750,00       750,00         750,00            750,00          750,00               750,00           750,00 Pizzas
+PFFO           Familiar Fornaretto           850,00       850,00         850,00            850,00          850,00               850,00           850,00 Pizzas
+PFJA           Familiar Jamón                650,00       650,00         650,00            650,00          650,00               650,00           650,00 Pizzas
+PFMZ           Familiar Maíz                 650,00       650,00         650,00            650,00          650,00               650,00           650,00 Pizzas
+PFPE           Familiar Pepperony            650,00       650,00         650,00            650,00          650,00               650,00           650,00 Pizzas
+PFPI           FAMILIAR PIERNA               750,00       750,00         750,00            750,00          750,00               750,00           750,00 Pizzas
+
+
+                                                                                      1
+PFQ         FAMILIAR QUESO                  650,00    650,00    650,00        650,00    650,00    650,00   650,00 Pizzas
+PFSI        Familiar Salchicha Italiana     650,00    650,00    650,00        650,00    650,00    650,00   650,00 Pizzas
+PFVE        Familiar Vegetales              650,00    650,00    650,00        650,00    650,00    650,00   650,00 Pizzas
+PALSAB      FRAMBUESA                        35,00     35,00     35,00         35,00     35,00     35,00    35,00 HELADOS
+PALFRUTCO   FRUTA COCO                       75,00     75,00     75,00         75,00     75,00     75,00    75,00 HELADOS
+FUNDAS      FUNDAS 51                       100,00    100,00    100,00        100,00    100,00    100,00   100,00 INGREDIETES Y DESECH
+FUNSALS     FUNDAS PARA SALSA                30,00     30,00     30,00         30,00     30,00     30,00    30,00 INGREDIETES Y DESECH
+PGRF        GRANDE FORNARETTO               750,00    750,00    750,00        750,00    750,00    750,00   750,00 Pizzas
+PGRJ        GRANDE JAMON                    550,00    550,00    550,00        550,00    550,00    550,00   550,00 Pizzas
+PGRM        GRANDE MAIZ                     550,00    550,00    550,00        550,00    550,00    550,00   550,00 Pizzas
+PGRP        GRANDE PEPPERONNY               550,00    550,00    550,00        550,00    550,00    550,00   550,00 Pizzas
+PGPI        GRANDE PIERNA                   650,00    650,00    650,00        650,00    650,00    650,00   650,00 Pizzas
+PGP         GRANDE POLLO                    650,00    650,00    650,00        650,00    650,00    650,00   650,00 Pizzas
+PGQ         GRANDE QUESO                    550,00    550,00    550,00        550,00    550,00    550,00   550,00 Pizzas
+PGRS        GRANDE SALCHICHA                550,00    550,00    550,00        550,00    550,00    550,00   550,00 Pizzas
+PGRV        GRANDE VEGETALES                550,00    550,00    550,00        550,00    550,00    550,00   550,00 Pizzas
+JAMON       JAMON                           100,00    100,00    100,00        100,00    100,00    100,00   100,00 TARTAS
+MAGNUM      MAGNUM ALMENDRA                 160,00    160,00    160,00        160,00    160,00    160,00   160,00 HELADOS
+LATMAIZ     MAIZ GALON                      460,00    460,00    460,00        460,00    460,00    460,00   460,00 INGREDIETES Y DESECH
+PALSABMAN   MANZANA                          35,00     35,00     35,00         35,00     35,00     35,00    35,00 HELADOS
+R3JM        MERENGUE 400                     30,00     30,00     30,00         30,00     30,00     30,00    30,00 Bebidas
+R3FN        NARANJA 400                      30,00     30,00     30,00         30,00     30,00     30,00    30,00 Bebidas
+ALBAHACA    OREGANO O ALBAHACA              195,00    195,00    195,00        195,00    195,00    195,00   195,00 INGREDIETES Y DESECH
+MASFAM      PAQ TARTAS        FAMILIARES    550,00    550,00    550,00        550,00    550,00    550,00   550,00 TARTAS
+MASGRD      PAQ TARTAS GRANDES              500,00    500,00    500,00        500,00    500,00    500,00   500,00 TARTAS
+MASMED      PAQ TARTAS MEDIANAS             450,00    450,00    450,00        450,00    450,00    450,00   450,00 TARTAS
+MASPERS     PAQ TARTAS PERSONALES           350,00    350,00    350,00        350,00    350,00    350,00   350,00 TARTAS
+PJ          Pedazo Jamon                     80,00     80,00     80,00         80,00     80,00     80,00    80,00 Pizzas
+POP         Pedazo Maíz                      80,00     80,00     80,00         80,00     80,00     80,00    80,00 Pizzas
+PPE         Pedazo Pepperonny                80,00     80,00     80,00         80,00     80,00     80,00    80,00 Pizzas
+PQ          Pedazo Queso                     80,00     80,00     80,00         80,00     80,00     80,00    80,00 Pizzas
+PSA         Pedazo Salchica                  80,00     80,00     80,00         80,00     80,00     80,00    80,00 Pizzas
+PVEG        Pedazo Vegetales                 80,00     80,00     80,00         80,00     80,00     80,00    80,00 Pizzas
+PEPPERONN PEPPERONNY                       1350,00   1350,00   1350,00       1350,00   1350,00   1350,00   1350,00 TARTAS
+
+
+                                                                         2
+PPFO           Personal Fornaretto                      350,00              350,00           350,00              350,00     350,00          350,00           350,00 Pizzas
+PPJA           Personal Jamón                           230,00              230,00           230,00              230,00     230,00          230,00           230,00 Pizzas
+PPMZ           Personal Maíz                            230,00              230,00           230,00              230,00     230,00          230,00           230,00 Pizzas
+PPPE           Personal Pepperony                       230,00              230,00           230,00              230,00     230,00          230,00           230,00 Pizzas
+PPPI           PERSONAL PIERNA                          350,00              350,00           350,00              350,00     350,00          350,00           350,00 Pizzas
+PPP            PERSONAL POLLO                           350,00              350,00           350,00              350,00     350,00          350,00           350,00 Pizzas
+PPQ            PERSONAL QUESO                           230,00              230,00           230,00              230,00     230,00          230,00           230,00 Pizzas
+PPSI           Personal Salchicha Italiana              230,00              230,00           230,00              230,00     230,00          230,00           230,00 Pizzas
+PPVE           Personal Vegetales                       230,00              230,00           230,00              230,00     230,00          230,00           230,00 Pizzas
+PIERNA         PIERNA                                   150,00              150,00           150,00              150,00     150,00          150,00           150,00 INGREDIETES Y DESECH
+PICANTE        PIMIENTA ROJA 12 oz                      500,00              500,00           500,00              500,00     500,00          500,00           500,00 INGREDIETES Y DESECH
+PLATOS         PLATOS 9                                    65,00             65,00             65,00              65,00      65,00           65,00              65,00 INGREDIETES Y DESECH
+POLLO          POLLO                                    150,00              150,00           150,00              150,00     150,00          150,00           150,00 INGREDIETES Y DESECH
+QUEMZ          QUESO MOZZARELLA BARRA                  1150,00          1150,00             1150,00             1150,00    1150,00         1150,00          1150,00 TARTAS
+QMFUN          QUESO MOZZARELLA FUNDA                  1100,00          1100,00             1100,00             1100,00    1100,00         1100,00          1100,00 TARTAS
+R3JR           ROJO 400                                    30,00             30,00             30,00              30,00      30,00           30,00              30,00 Bebidas
+SALITA         SALCHICHA ITALIANA                      1200,00          1200,00             1200,00             1200,00    1200,00         1200,00          1200,00 TARTAS
+SALCITAL       SALCHICHA ITALIANA                      1100,00          1100,00             1100,00             1100,00    1100,00         1100,00          1100,00 TARTAS
+SALSA          SALSA PARA PIZZA                         320,00              320,00           320,00              320,00     320,00          320,00           320,00 INGREDIETES Y DESECH
+SANDBON        SANDWICH BON                             110,00              110,00           110,00              110,00     110,00          110,00           110,00 HELADOS
+R1SP           SPRITE 1.25 LT                              80,00             80,00             80,00              80,00      80,00           80,00              80,00 Bebidas
+R3SP           SPRITE 400                                  30,00             30,00             30,00              30,00      30,00           30,00              30,00 Bebidas
+FACTURA        SUBSIDIO FECHA VIGENTE                 56644,72         56644,72            56644,72         56644,72      56644,72       56644,72          56644,72 Bebidas
+PALSABUVA      UVA                                         35,00             35,00             35,00              35,00      35,00           35,00              35,00 HELADOS
+R3JU           UVA 400                                     30,00             30,00             30,00              30,00      30,00           30,00              30,00 Bebidas
+
+
+
+
+            Familia                          Ámbito                Origen                Lis. Preparación         Orden      Código Exportación      Calorías
+REFRESCO 355                     LDRVCE                LKTY                          N                              1     R3AG                         0
+INGRED/DESECH                    DR                    F                             N                             50     AJOGRAN                      0
+HELADOS                          LDRVCE                L                             N                             50     BUDGEBAR                     0
+INGRED/DESECH                    DR                    F                             N                             50     CAJAMED                      0
+INGRED/DESECH                    DR                    F                             N                             50     CAJASFAM                     0
+
+
+                                                                                                            3
+INGRED/DESECH      DR       F         N       50   CAJASGRD      0
+INGRED/DESECH      DR       F         N       50   CAJASPERS     0
+INGRED/DESECH      DR       F         N       50   CERVILLETAS   0
+HELADOS            LDRVCE   L         N       50   PALSABCHER    0
+HELADOS            LDRVCE   L         N       50   CHOCOCHOC     0
+HELADOS            LDRV     L         N       50   CHOCOCREM     0
+HELADOS            LDRVCE   L         N       50   CHOCOCREMAN   0
+HELADOS            LDRVCE   L         N       50   CHODULEC      0
+HELADOS            LDRVCE   L         N       50   FUDGEBARCHO   0
+REFRESCO 1 Litro   LDRVCE   LWCKTPY   N       1    R1CC          0
+REFRESCO 2 LT      LDRVCE   LWCKTPY   N       1    R2CC          0
+REFRESCO 10 Oz     LDRVCE   LWCKTP    N       50   VOCRC10       0
+REFRESCO 355       LDRVCE   LWCKPTY   N       2    R3CC          0
+DELIVERY           D        LCF       N       50   DELIVERY      0
+DELIVERY           D        LCF       N       50   DELIVERY1     0
+DELIVERY           D        LCF       N       50   DELIVERY4     0
+DELIVERY           D        LCF       N       50   DELIVERY2     0
+DELIVERY           D        LCF       N       50   DELIVERY3     0
+DELIVERY           D        LCF       N       50   DELIVERY5     0
+PIZZAS FAMILIAR    LDRVCE   LWCKP     N       50   PFP           0
+PIZZAS FAMILIAR    LDRVCE   LKTY      N       1    FAMFORN       0
+PIZZAS FAMILIAR    LDRVCE   LKTY      N       4    FAMJAM        0
+PIZZAS FAMILIAR    LDRVCE   LWCKTPY   N       2    FAMMAIZ       0
+PIZZAS FAMILIAR    LDRVCE   LWCKTPY   N       3    FAMPEPP       0
+PIZZAS FAMILIAR    LDRVCE   LTP       N       50   PFPI          0
+PIZZAS FAMILIAR    LDRVCE   LWCKTPY   N       50   FAMQ          0
+PIZZAS FAMILIAR    LDRVCE   LWCKTPY   N       6    FAMSALCH      0
+PIZZAS FAMILIAR    LDRVCE   LWCKTPY   N       7    FAMVEG        0
+HELADOS            LDRV     L         N       50   PALSABFRAM    0
+HELADOS            LDRVCE   L         N       50   PALFRUTCOC    0
+INGRED/DESECH      DR       F         N       50   FUNDAS        0
+INGRED/DESECH      DR       F         N       50   FUNSALS       0
+PIZZA GRANDE       LDRVCE   LKTY      N       1    GRFORN        0
+PIZZA GRANDE       LDRVCE   LWCKTPY   N       4    GRJAM         0
+
+
+                                          4
+PIZZA GRANDE        LDRVCE   LWCKTPY   N       3    GRMAIZ       0
+PIZZA GRANDE        LDRVCE   LWCKTPY   N       2    GRPEPP       0
+PIZZA GRANDE        LDRVCE   LKTP      N       50   PGPI         0
+PIZZA GRANDE        LDRVCE   LC        N       50   PGP          0
+PIZZA GRANDE        LDRVCE   LWCKTPY   N       50   GRQ          0
+PIZZA GRANDE        LDRVCE   LWCKTPY   N       5    GRSALCH      0
+PIZZA GRANDE        LDRVCE   LWCKTPY   N       6    GRVEG        0
+TARTA               DR       F         N       50   JAMON        0
+HELADOS             LDRV     L         N       50   MAGNUM       0
+INGRED/DESECH       DR       F         N       50   LATMAIZ      0
+HELADOS             LDRVCE   L         N       50   PALSABMANZ   0
+REFRESCO 355        LDRVCE   LKTY      N       8    R3JM         0
+REFRESCO 355        LDRVCE   LWCKTPY   N       5    R3FN         0
+INGRED/DESECH       DR       F         N       50   ALBAHACA     0
+TARTA               DR       F         N       50   TASFAM       0
+TARTA               DR       F         N       50   TASGRD       0
+TARTA               DR       F         N       50   TASMED       0
+TARTA               DR       F         N       50   TASPERS      0
+PEDAZOS             LDRVCE   LCT       N       50   PJ           0
+PEDAZOS             LDRVCE   LCT       N       1    POP          0
+PEDAZOS             LDRVCE   LCT       N       50   PPE          0
+PEDAZOS             LDRVCE   LCT       N       50   PQ           0
+PEDAZOS             LDRVCE   LCT       N       50   PSA          0
+PEDAZOS             LDRVCE   LT        N       50   PVEG         0
+TARTA               DR       F         N       50   PEPPERONNY   0
+PIZZAS PERSONALES   LDRVCE   LKTY      N       1    PERSFORN     0
+PIZZAS PERSONALES   LDRVCE   LKTY      N       4    PERSJAM      0
+PIZZAS PERSONALES   LDRVCE   LKTY      N       2    PERSMAIZ     0
+PIZZAS PERSONALES   LDRVCE   LKTY      N       3    PERSPEPP     0
+PIZZAS PERSONALES   LDRVCE   LKTP      N       50   PPPI         0
+PIZZAS PERSONALES   LDRVCE   LWCKTP    N       50   PPP          0
+PIZZAS PERSONALES   LDRVCE   LKTY      N       50   PERSQ        0
+PIZZAS PERSONALES   LDRVCE   LKTY      N       6    PERSSALCH    0
+PIZZAS PERSONALES   LDRVCE   LKTY      N       7    PERSVEG      0
+
+
+                                           5
+INGRED/DESECH      DR       F         N       50   PIERNA      0
+INGRED/DESECH      DR       F         N       50   PICANTE     0
+INGRED/DESECH      DR       F         N       50   PLATOS      0
+INGRED/DESECH      DR       F         N       50   POLLO       0
+TARTA              DR       F         N       50   QUEMZ       0
+TARTA              DR       F         N       50   QMFUN       0
+REFRESCO 355       LDRVCE   LWCKTPY   N       9    R3JR        0
+TARTA              DR       F         N       50   SALITA      0
+TARTA              DR       F         N       50   SALCITAL    0
+INGRED/DESECH      DR       F         N       50   SALSA       0
+HELADOS            LDRVCE   L         N       50   SANDBON     0
+REFRESCO 1 Litro   LDRVCE   LWCKTPY   N       2    R1SP        0
+REFRESCO 355       LDRVCE   LKTY      N       50   R3SP        0
+REFRESCO 2 LT      R        Y         N       50   FACTURA     0
+HELADOS            LDRVCE   L         N       50   PALSABUVA   0
+REFRESCO 355       LDRVCE   LWCKTPY   N       10   R3JU        0
+
+
+
+
+                                          6
+

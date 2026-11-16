@@ -143,7 +143,9 @@ class _AzulPaymentPageLauncherState
 
   /// Cierra el estado "esperando" tras detectar la tarjeta nueva (éxito).
   void _onSuccess() {
-    if (!_isWaiting) return;
+    // En el overlay de BillingGuard la misma tarjeta nueva suelta el overlay
+    // y este widget puede salir del árbol antes del post-frame.
+    if (!mounted || !_isWaiting) return;
     setState(() => _isWaiting = false);
     if (widget.showSuccessToast) {
       AppToast.success(context, 'Tarjeta registrada correctamente.');

@@ -78,9 +78,6 @@ void main() {
       });
 
       expect(features.salesNoteEnabled, isFalse);
-      expect(features.salesNoteDefault, isFalse);
-      expect(features.salesNoteLimit, 3);
-      expect(features.salesNoteCount, 0);
       // El prefijo nunca puede venir vacío: sin él la nota se imprimiría como
       // un número pelado, indistinguible de un número de orden.
       expect(features.salesNotePrefix, equals('NV-'));
@@ -89,17 +86,11 @@ void main() {
     test('lee los flags cuando la columna existe', () {
       final features = BusinessFeatures.fromMap({
         'sales_note_enabled': true,
-        'sales_note_default': true,
         'sales_note_prefix': 'NOTA-',
-        'sales_note_limit': 5,
-        'sales_note_count': 4,
       });
 
       expect(features.salesNoteEnabled, isTrue);
-      expect(features.salesNoteDefault, isTrue);
       expect(features.salesNotePrefix, equals('NOTA-'));
-      expect(features.salesNoteLimit, 5);
-      expect(features.salesNoteCount, 4);
     });
 
     test('cambiar un ajuste de la nota no pisa el resto de las banderas', () {
@@ -112,8 +103,6 @@ void main() {
         multimeseroEnabled: true,
         inventoryMode: InventoryMode.advanced,
         salesNotePrefix: 'NOTA-',
-        salesNoteLimit: 5,
-        salesNoteCount: 4,
         deliveryFeeMin: 150,
       );
 
@@ -124,11 +113,7 @@ void main() {
       expect(next.multimeseroEnabled, isTrue);
       expect(next.inventoryMode, equals(InventoryMode.advanced));
       expect(next.salesNotePrefix, equals('NOTA-'));
-      expect(next.salesNoteLimit, 5);
-      expect(next.salesNoteCount, 4);
       expect(next.deliveryFeeMin, equals(150));
-      // Lo que no se pasa no cambia.
-      expect(next.salesNoteDefault, isFalse);
     });
 
     test('un prefijo vacío o en blanco cae al default', () {

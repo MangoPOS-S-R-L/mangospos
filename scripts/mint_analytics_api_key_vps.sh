@@ -27,23 +27,25 @@ firma()  { printf '%s.%s' "$1" "$2" | openssl dgst -sha256 -hmac "$3" -binary | 
 SECRET=""
 echo "Buscando el contenedor cuyo secreto firma la clave anon de produccion..." >&2
 
+# Se revisan TODOS los contenedores, no solo los de PostgREST: el PGRST_JWT_SECRET de
+# supabase-rest NO coincide con el secreto del stack (visto 2026-08-30 y otra vez 2026-11-05),
+# mientras que auth, kong, storage, etc. si. La comparacion contra la firma de la clave anon
+# es la que garantiza que el secreto elegido es el de produccion. Nunca se imprime un secreto.
+VARS="JWT_SECRET GOTRUE_JWT_SECRET PGRST_JWT_SECRET API_JWT_SECRET AUTH_JWT_SECRET"
+
 while read -r cid nombre; do
   [[ -z "$cid" ]] && continue
-  s=$(docker exec "$cid" printenv PGRST_JWT_SECRET 2>/dev/null || true)
-  [[ -z "$s" ]] && s=$(docker exec "$cid" printenv JWT_SECRET 2>/dev/null || true)
-  [[ -z "$s" ]] && { printf '  %-45s sin secreto\n' "$nombre" >&2; continue; }
-
-  if [[ "$(firma "$ANON_H" "$ANON_P" "$s")" == "$ANON_S" ]]; then
-    printf '  %-45s COINCIDE  <-- produccion\n' "$nombre" >&2
-    SECRET="$s"
-  else
-    printf '  %-45s no coincide (otro stack)\n' "$nombre" >&2
-  fi
-done < <(docker ps --format '{{.ID}} {{.Names}}' \
-         | while read -r id name; do
-             img=$(docker inspect -f '{{.Config.Image}}' "$id" 2>/dev/null || echo '')
-             case "$img$name" in *[Pp]ostg[Rr][Ee][Ss][Tt]*|*rest*) echo "$id $name";; esac
-           done)
+  for var in $VARS; do
+    s=$(docker exec "$cid" printenv "$var" 2>/dev/null || true)
+    [[ -z "$s" ]] && continue
+    if [[ "$(firma "$ANON_H" "$ANON_P" "$s")" == "$ANON_S" ]]; then
+      printf '  %-45s %-18s COINCIDE  <-- produccion\n' "$nombre" "$var" >&2
+      SECRET="$s"
+      break 2
+    fi
+    printf '  %-45s %-18s no coincide\n' "$nombre" "$var" >&2
+  done
+done < <(docker ps --format '{{.ID}} {{.Names}}')
 
 if [[ -z "$SECRET" ]]; then
   echo >&2

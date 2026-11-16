@@ -1200,13 +1200,7 @@ class _RightPanel extends StatelessWidget {
               salesNoteSelected: state.salesNoteSelected,
               enabled: !isBusy,
               onChanged: vm.setSalesNote,
-              cycleMessage: vm.salesNoteCycleMessage,
             ),
-          ],
-          if (!state.salesNoteAvailable &&
-              vm.salesNoteCycleMessage != null) ...[
-            const SizedBox(height: 6),
-            _SalesNoteCycleInfo(message: vm.salesNoteCycleMessage!),
           ],
           const SizedBox(height: 16),
           Expanded(
@@ -1349,12 +1343,7 @@ class _MobileLayout extends StatelessWidget {
             salesNoteSelected: state.salesNoteSelected,
             enabled: !isBusy,
             onChanged: vm.setSalesNote,
-            cycleMessage: vm.salesNoteCycleMessage,
           ),
-          SizedBox(height: gap),
-        ],
-        if (!state.salesNoteAvailable && vm.salesNoteCycleMessage != null) ...[
-          _SalesNoteCycleInfo(message: vm.salesNoteCycleMessage!),
           SizedBox(height: gap),
         ],
         _LeftPanel(state: state, vm: vm, pressedKey: pressedKey, compact: true),
@@ -2293,31 +2282,17 @@ class _ErrorBar extends StatelessWidget {
   }
 }
 
-class _SalesNoteCycleInfo extends StatelessWidget {
-  const _SalesNoteCycleInfo({required this.message});
-
-  final String message;
-
-  @override
-  Widget build(BuildContext context) => Text(
-    message,
-    style: const TextStyle(fontSize: 11, color: Color(0xFF6B7280)),
-  );
-}
-
-/// Elección del documento para efectivo de consumidor final mientras el
-/// negocio todavía tiene notas disponibles en el ciclo configurado.
+/// Elección del documento para efectivo de consumidor final. Arranca en
+/// «Factura»; la nota de venta la elige el cajero.
 class _DocumentTypeToggle extends StatelessWidget {
   final bool salesNoteSelected;
   final bool enabled;
   final ValueChanged<bool> onChanged;
-  final String? cycleMessage;
 
   const _DocumentTypeToggle({
     required this.salesNoteSelected,
     required this.enabled,
     required this.onChanged,
-    this.cycleMessage,
   });
 
   @override
@@ -2356,13 +2331,10 @@ class _DocumentTypeToggle extends StatelessWidget {
             ),
           ],
         ),
-        if (cycleMessage != null) ...[
-          const SizedBox(height: 6),
-          _SalesNoteCycleInfo(message: cycleMessage!),
-        ] else if (salesNoteSelected) ...[
+        if (salesNoteSelected) ...[
           const SizedBox(height: 6),
           const Text(
-            'Sin valor fiscal: no consume NCF ni se declara.',
+            'Sin valor fiscal: no consume NCF ni va al 607.',
             style: TextStyle(fontSize: 11, color: Color(0xFF6B7280)),
           ),
         ],

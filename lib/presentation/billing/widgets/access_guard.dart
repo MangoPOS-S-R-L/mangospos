@@ -7,9 +7,9 @@
 //   locked  → sustituye TODO por AccountLockedView
 //
 // Relación con BillingGuard: este guard es el dueño del bloqueo. BillingGuard
-// sigue apagado (`_kEnabled=false`) y solo cubre el caso de onboarding "trial
-// sin tarjeta"; el camino de suspensión lo maneja este. No encender los dos a
-// la vez para el mismo caso o el usuario ve dos overlays peleándose.
+// (encendido desde 2026-11-06) solo cubre "trial sin tarjeta"; el camino de
+// suspensión lo maneja este. No cubrir los dos el mismo caso o el usuario ve
+// dos overlays peleándose.
 //
 // Rutas exentas: aquellas donde el dueño está justamente resolviendo el pago.
 // Si bloqueáramos esas, el bloqueo no tendría salida.

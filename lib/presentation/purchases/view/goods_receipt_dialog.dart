@@ -45,23 +45,36 @@ Future<bool> showPurchaseReceiveFlow(
 
 /// Muestra el documento de compra con las tres salidas: térmica, PDF e
 /// imprimir PDF. Vale igual para la orden de compra y para el conduce.
+///
+/// [askFormat]: el documento todavía no salió en papel (registro de la
+/// compra) y el diálogo pregunta en qué formato imprimirlo.
 Future<void> showGoodsReceiptDialog(
   BuildContext context,
   WidgetRef ref, {
   required GoodsReceipt receipt,
   bool isReprint = false,
+  bool askFormat = false,
 }) {
   return showDialog<void>(
     context: context,
-    builder: (_) => _GoodsReceiptDialog(receipt: receipt, isReprint: isReprint),
+    builder: (_) => _GoodsReceiptDialog(
+      receipt: receipt,
+      isReprint: isReprint,
+      askFormat: askFormat,
+    ),
   );
 }
 
 class _GoodsReceiptDialog extends ConsumerWidget {
   final GoodsReceipt receipt;
   final bool isReprint;
+  final bool askFormat;
 
-  const _GoodsReceiptDialog({required this.receipt, required this.isReprint});
+  const _GoodsReceiptDialog({
+    required this.receipt,
+    required this.isReprint,
+    this.askFormat = false,
+  });
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -88,6 +101,24 @@ class _GoodsReceiptDialog extends ConsumerWidget {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             mainAxisSize: MainAxisSize.min,
             children: [
+              if (askFormat)
+                Container(
+                  margin: const EdgeInsets.only(bottom: 10),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 8,
+                  ),
+                  decoration: BoxDecoration(
+                    color: AppColors.primary.withValues(alpha: 0.08),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: const Text(
+                    'Compra registrada. ¿En qué formato deseas imprimirla? '
+                    'Ticket (impresora del POS), Imprimir hoja (carta) o PDF '
+                    'para compartir. Si no la necesitas, toca Cerrar.',
+                    style: TextStyle(fontSize: 12.5),
+                  ),
+                ),
               if (receipt.isPartial)
                 Container(
                   margin: const EdgeInsets.only(bottom: 10),

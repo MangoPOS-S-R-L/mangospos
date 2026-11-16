@@ -127,8 +127,6 @@ void main() {
   )
   model({
     String fiscalType = 'B02',
-    int limit = 3,
-    int count = 0,
     bool enabled = true,
     _Sales? sales,
     String? checkId,
@@ -143,11 +141,7 @@ void main() {
             initialize: false,
             fiscalType: fiscalType,
             checkId: checkId,
-            salesNotePolicy: SalesNotePolicy(
-              enabled: enabled,
-              notesBeforeInvoice: limit,
-              currentCount: count,
-            ),
+            salesNotePolicy: SalesNotePolicy(enabled: enabled),
             sessionResolver: ({bool skipLocal = false}) async => 'session',
             connectionStatus: () => true,
           ),
@@ -159,18 +153,15 @@ void main() {
     return (container.read(provider.notifier), container, provider);
   }
 
-  test('cash consumer final defaults to notes until the configured quota', () {
-    final (vm, container, provider) = model(limit: 5, count: 4);
+  test('cash consumer final offers the note but never selects it', () {
+    final (vm, container, provider) = model();
     expect(container.read(provider).salesNoteAvailable, isTrue);
+    expect(container.read(provider).salesNoteSelected, isFalse);
+    // Sin cupo: el cajero la puede elegir en cada cobro.
+    vm.setSalesNote(true);
     expect(container.read(provider).salesNoteSelected, isTrue);
-    expect(vm.salesNoteCycleMessage, contains('4 de 5'));
-
-    final (dueVm, dueContainer, dueProvider) = model(limit: 5, count: 5);
-    expect(dueContainer.read(dueProvider).salesNoteAvailable, isFalse);
-    expect(dueContainer.read(dueProvider).salesNoteSelected, isFalse);
-    dueVm.setSalesNote(true);
-    expect(dueContainer.read(dueProvider).salesNoteSelected, isFalse);
-    expect(dueVm.salesNoteCycleMessage, contains('Este cobro será factura'));
+    vm.setSalesNote(false);
+    expect(container.read(provider).salesNoteSelected, isFalse);
   });
 
   test('credit fiscal and disabled businesses always choose invoice', () {
@@ -179,7 +170,6 @@ void main() {
       vm.setSalesNote(true);
       expect(container.read(provider).salesNoteAvailable, isFalse);
       expect(container.read(provider).salesNoteSelected, isFalse);
-      expect(vm.salesNoteCycleMessage, isNull);
     }
     final (_, container, provider) = model(enabled: false);
     expect(container.read(provider).salesNoteAvailable, isFalse);
@@ -198,9 +188,12 @@ void main() {
       expect(container.read(provider).salesNoteAvailable, isFalse);
       expect(container.read(provider).salesNoteSelected, isFalse);
       vm.setMethod(PaymentMethodType.cash, presetRemaining: false);
-      expect(container.read(provider).salesNoteSelected, isTrue);
+      // Vuelve a estar disponible, pero no se elige sola.
+      expect(container.read(provider).salesNoteAvailable, isTrue);
+      expect(container.read(provider).salesNoteSelected, isFalse);
     }
 
+    vm.setSalesNote(true);
     vm.setInput('40');
     vm.addTransaction();
     vm.setMethod(PaymentMethodType.card);
@@ -211,7 +204,9 @@ void main() {
     final cardId = container.read(provider).transactions.last.id;
     vm.setMethod(PaymentMethodType.cash);
     vm.removeTransaction(cardId);
-    expect(container.read(provider).salesNoteSelected, isTrue);
+    expect(container.read(provider).salesNoteAvailable, isTrue);
+    expect(container.read(provider).salesNoteSelected, isFalse);
+    vm.setSalesNote(true);
     vm.addTransaction();
     // Changing the active tab after fully loading cash does not change the
     // methods of the actual payment plan.
@@ -242,10 +237,10 @@ void main() {
       ..normalizeCheckToOrder = true
       ..fiscalDocumentId = 'fiscal-document';
     final (vm, container, provider) = model(
-      count: 2,
       sales: sales,
       checkId: 'primary-check',
     );
+    vm.setSalesNote(true);
     vm.setInput('100');
     vm.addTransaction();
     expect(container.read(provider).salesNoteSelected, isTrue);

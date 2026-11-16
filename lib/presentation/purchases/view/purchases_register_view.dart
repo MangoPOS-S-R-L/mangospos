@@ -18,7 +18,6 @@ import '../../sales/widgets/pos_barcode_scanner.dart' show BarcodeScanListener;
 import '../state/goods_receipt.dart';
 import '../state/purchases_state.dart';
 import '../utils/discount_input.dart';
-import '../utils/goods_receipt_printing.dart';
 import '../utils/ncf_format.dart';
 import '../utils/payment_terms.dart';
 import '../utils/purchase_status.dart';
@@ -2457,10 +2456,10 @@ class _PurchasesRegisterViewState extends ConsumerState<PurchasesRegisterView> {
       }
     }
 
-    // El papel de la compra sale solo: quien la registró no debería tener que
-    // pedirlo. Va de último y no puede tumbar nada — la compra ya está
-    // guardada y la CxP ya nació.
-    _setSavingStep('Imprimiendo orden de compra…');
+    // El papel de la compra: se pregunta en qué formato (ticket, hoja o PDF)
+    // en vez de tirar el ticket solo. Va de último y no puede tumbar nada —
+    // la compra ya está guardada y la CxP ya nació.
+    _setSavingStep('Preparando orden de compra…');
     await _printPurchaseDocument(
       orderId: orderId,
       orderNumber: orderNumber,
@@ -2474,9 +2473,9 @@ class _PurchasesRegisterViewState extends ConsumerState<PurchasesRegisterView> {
     context.go(AppRoutes.purchasesList);
   }
 
-  /// Arma la ORDEN DE COMPRA de lo que se acaba de guardar y la saca en
-  /// papel: primero por la impresora del POS y después en pantalla, desde
-  /// donde también salen el PDF carta y el compartir.
+  /// Arma la ORDEN DE COMPRA de lo que se acaba de guardar y la muestra en
+  /// pantalla preguntando el formato: ticket por la impresora del POS, hoja
+  /// carta o PDF para compartir. Nada sale en papel sin que se elija.
   ///
   /// El documento se construye con los datos LOCALES —no se relee la orden—
   /// para que el papel salga de inmediato y sin otra ida al servidor: son
@@ -2554,16 +2553,15 @@ class _PurchasesRegisterViewState extends ConsumerState<PurchasesRegisterView> {
       );
 
       if (!mounted) return;
-      // Sin impresora asignada NO se abre el visor por su cuenta: el diálogo
-      // de abajo ya muestra el documento y ofrece las mismas salidas.
-      await GoodsReceiptPrinting.printThermal(
+      // Pedido del dueño (2026-11-06): NO se tira el ticket de 80 mm solo. El
+      // diálogo muestra la orden y pregunta el formato: ticket, hoja carta o
+      // PDF. Cerrarlo sin elegir = no se imprime nada.
+      await showGoodsReceiptDialog(
         context,
         ref,
         receipt: document,
-        fallbackOnScreen: false,
+        askFormat: true,
       );
-      if (!mounted) return;
-      await showGoodsReceiptDialog(context, ref, receipt: document);
     } catch (e) {
       // La compra YA está guardada: un fallo imprimiendo no puede parecer un
       // fallo del registro. Se avisa y se sigue.

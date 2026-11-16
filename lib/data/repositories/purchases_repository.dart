@@ -1,10 +1,11 @@
-import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'package:flutter/foundation.dart' show debugPrint, visibleForTesting;
 import 'package:supabase_flutter/supabase_flutter.dart';
 
 import '../../core/network/resilient_http_client.dart';
 import '../../presentation/purchases/state/goods_receipt.dart';
 import '../../presentation/purchases/state/purchases_state.dart';
 import '../datasources/queries/purchases_queries.dart';
+import '../utils/purchase_ncf_duplicate.dart';
 import 'pos_settings_repository.dart';
 
 class PurchasesRepository {
@@ -48,6 +49,85 @@ class PurchasesRepository {
   double _toDouble(dynamic value) {
     if (value is num) return value.toDouble();
     return double.tryParse(value?.toString() ?? '') ?? 0;
+  }
+
+  /// Corta el registro si el proveedor ya tiene ese comprobante (NCF) en una
+  /// compra viva (regla del índice `uq_purchase_orders_supplier_ncf`,
+  /// 20261106_0001), diciendo cuál compra lo tiene. Sin NCF no aplica.
+  ///
+  /// Es el aviso amable; la garantía es el índice. Por eso, si esta consulta
+  /// no se puede hacer (red, columna vieja), no bloquea: sigue el guardado y,
+  /// si de verdad está repetido, el índice lo rechaza ([_duplicateNcfError]).
+  Future<void> _assertNcfNotRegistered({
+    String? businessId,
+    required String supplierId,
+    required String? ncf,
+    String? excludeOrderId,
+    String? idempotencyKey,
+  }) async {
+    final ncfKey = purchaseNcfKey(ncf);
+    if (ncfKey.isEmpty || supplierId.trim().isEmpty) return;
+
+    // `ilike` sin distinguir mayúsculas; los espacios a los lados de datos
+    // viejos los cubre el `%`. La comparación exacta la hace
+    // findDuplicatePurchaseNcf. Un NCF válido solo trae letra y dígitos: no
+    // hay comodines que escapar.
+    Future<List<Map<String, dynamic>>> load(String columns) async {
+      var query = _client
+          .from(PurchasesQueries.tablePurchaseOrders)
+          .select(columns)
+          .eq('supplier_id', supplierId)
+          .neq('status', 'cancelled')
+          .ilike('ncf', '%$ncfKey%');
+      if (businessId != null && businessId.isNotEmpty) {
+        query = query.eq('business_id', businessId);
+      }
+      return List<Map<String, dynamic>>.from(
+        await query.limit(50).timeout(const Duration(seconds: 8)),
+      );
+    }
+
+    List<Map<String, dynamic>> rows;
+    try {
+      try {
+        rows = await load(
+          'id, order_number, invoice_number, ncf, status, created_at, '
+          'idempotency_key',
+        );
+      } on PostgrestException catch (e) {
+        // Base sin 20260915_0003: sin llave no hay reintento que reconocer.
+        if (e.code != '42703') rethrow;
+        rows = await load(
+          'id, order_number, invoice_number, ncf, status, created_at',
+        );
+      }
+    } catch (e) {
+      debugPrint('[Purchases] chequeo de NCF repetido no disponible: $e');
+      return;
+    }
+
+    final existing = findDuplicatePurchaseNcf(
+      rows,
+      ncf: ncfKey,
+      excludeOrderId: excludeOrderId,
+      idempotencyKey: idempotencyKey,
+    );
+    if (existing != null) {
+      throw Exception(
+        duplicatePurchaseNcfMessage(ncf: ncfKey, existing: existing),
+      );
+    }
+  }
+
+  /// El índice rechazó el NCF (otro equipo lo registró entre el aviso y el
+  /// guardado). Devuelve el mensaje para quien registra, o null si el error
+  /// es otro.
+  String? _duplicateNcfError(PostgrestException e, {String? ncf}) {
+    final raw = '${e.message} ${e.details ?? ''}';
+    if (e.code != '23505' || !raw.contains(purchaseNcfUniqueIndex)) {
+      return null;
+    }
+    return duplicatePurchaseNcfMessage(ncf: ncf ?? '');
   }
 
   Future<List<PurchaseSupplier>> getSuppliers(String businessId) async {
@@ -501,6 +581,14 @@ class PurchasesRepository {
     final String insertStatus =
         (status == 'received') ? 'sent' : status;
 
+    // El mismo comprobante (NCF) del mismo proveedor no entra dos veces.
+    await _assertNcfNotRegistered(
+      businessId: businessId,
+      supplierId: supplierId,
+      ncf: ncf,
+      idempotencyKey: idempotencyKey,
+    );
+
     Future<CreatedPurchaseOrder?> createAtomic() => _createPurchaseOrderAtomic(
           businessId: businessId,
           supplierId: supplierId,
@@ -521,9 +609,17 @@ class PurchasesRepository {
 
     // Con llave, repetir devuelve la MISMA orden: se puede reintentar si se
     // pierde la respuesta. Sin llave, un reintento podría crear otra.
-    final atomic = (idempotencyKey ?? '').trim().isEmpty
-        ? await createAtomic()
-        : await _retryLostResponse(createAtomic);
+    final CreatedPurchaseOrder? atomic;
+    try {
+      atomic = (idempotencyKey ?? '').trim().isEmpty
+          ? await createAtomic()
+          : await _retryLostResponse(createAtomic);
+    } on PostgrestException catch (e) {
+      final duplicate =
+          _duplicateNcfError(e, ncf: ncf);
+      if (duplicate != null) throw Exception(duplicate);
+      rethrow;
+    }
 
     final CreatedPurchaseOrder created;
     if (atomic != null) {
@@ -560,6 +656,9 @@ class PurchasesRepository {
             .select('id')
             .single();
       } on PostgrestException catch (e) {
+        final duplicate =
+            _duplicateNcfError(e, ncf: ncf);
+        if (duplicate != null) throw Exception(duplicate);
         if (e.code == '42703' && (e.message).contains('ncf')) {
           throw Exception(
             'La columna `ncf` no existe todavía en purchase_orders. Aplica la '
@@ -679,6 +778,14 @@ class PurchasesRepository {
     final orderDiscount = discount.clamp(0, subtotal + tax).toDouble();
     final total = subtotal + tax - orderDiscount;
 
+    // Corregir el NCF o el proveedor tampoco puede chocar con OTRA compra
+    // (la misma que se corrige no cuenta).
+    await _assertNcfNotRegistered(
+      supplierId: supplierId,
+      ncf: ncf,
+      excludeOrderId: orderId,
+    );
+
     try {
       final result = await _client.rpc(
         PurchasesQueries.rpcPurchaseOrderUpdate,
@@ -722,7 +829,10 @@ class PurchasesRepository {
         Map<String, dynamic>.from(result as Map),
       );
     } on PostgrestException catch (e) {
-      throw Exception(_updateErrorMessage(e));
+      throw Exception(
+        _duplicateNcfError(e, ncf: ncf) ??
+            _updateErrorMessage(e),
+      );
     }
   }
 

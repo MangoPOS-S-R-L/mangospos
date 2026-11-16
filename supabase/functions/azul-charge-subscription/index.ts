@@ -212,7 +212,7 @@ Deno.serve(async (req) => {
   //    Sin poder leer el historial, no se cobra.
   const { data: paidRows, error: paidErr } = await service
     .from("azul_charges")
-    .select("id, billing_period_start, billing_period_end, amount_cents, attempted_at")
+    .select("id, billing_period_start, billing_period_end, amount_cents, attempted_at, attempt_number")
     .eq("membership_id", membershipId)
     .eq("status", "approved");
   if (paidErr) {
@@ -248,8 +248,9 @@ Deno.serve(async (req) => {
   );
 
   // Días ya pagados por otro cobro aprobado (fecha movida hacia atrás después
-  // de pagar): no se cobran de nuevo.
-  const overlap = findOverlappingPaidCharge(paid, periodStart, periodEnd);
+  // de pagar, o el mismo período pedido con otro número de intento): no se
+  // cobran de nuevo.
+  const overlap = findOverlappingPaidCharge(paid, periodStart, periodEnd, attempt);
   if (overlap) {
     return errorResponse(
       409,

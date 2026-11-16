@@ -107,6 +107,7 @@ void main() {
 
       expect(text, contains('DOCUMENTO SIN VALOR FISCAL'));
       expect(text, contains('No válido para crédito fiscal'));
+      expect(text, contains('Pendiente de emisión de la DGII'));
     });
 
     test('la nota manda sobre el NCF si por error llegan los dos', () {
@@ -154,6 +155,7 @@ void main() {
       expect(text, contains('NCF'));
       expect(text, contains('B0200000001'));
       expect(text, isNot(contains('SIN VALOR FISCAL')));
+      expect(text, isNot(contains('Pendiente de emisión de la DGII')));
     });
   });
 
@@ -171,6 +173,7 @@ void main() {
       expect(text, contains('No. NV-000123'));
       expect(text, isNot(contains('NCF')));
       expect(text, contains('DOCUMENTO SIN VALOR FISCAL'));
+      expect(text, contains('Pendiente de emisión de la DGII'));
     });
 
     test('conserva los metadatos de la orden', () {
