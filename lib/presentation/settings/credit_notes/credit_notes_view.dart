@@ -1,4 +1,4 @@
-// Gestión de Notas de Crédito.
+// Notas de crédito y débito (antes «Gestión de Notas de Crédito»).
 //
 // Las notas de crédito salen de dos lados y aquí se ven juntas:
 //   - Solas, al anular en el Historial una factura de crédito fiscal (B01 o
@@ -13,6 +13,11 @@
 // comprobantes se anula sin nota. La regla vive en el servidor
 // (fn_issue_credit_note) y se repite en [creditNoteBlockReason] para avisar
 // ANTES de anular.
+//
+// Notas de DÉBITO (E33/B03, 16-nov-2026): suman un cargo a cualquier factura
+// de venta, sin anularla. Solo el documento: el cargo queda a crédito y se
+// cobra aparte. Se emiten aquí ([DebitNoteDialog]) y se listan con las de
+// crédito.
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -33,8 +38,12 @@ import 'package:mangopos/presentation/cashier/utils/sale_annulment_flow.dart';
 import 'package:mangopos/presentation/cashier/widgets/annulment_process_dialog.dart';
 import 'package:mangopos/presentation/sales/viewmodel/sales_viewmodel.dart';
 import 'package:mangopos/services/fiscal/fiscal_service.dart';
+import 'package:mangopos/services/printing/debit_note_ticket.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
 
 import 'credit_note_eligibility.dart';
+import 'debit_note_dialog.dart';
+import 'debit_note_rules.dart';
 
 class CreditNotesView extends ConsumerStatefulWidget {
   const CreditNotesView({super.key, this.businessId = 'auto'});
@@ -138,6 +147,59 @@ class _CreditNotesViewState extends ConsumerState<CreditNotesView> {
     _reportOutcome(outcome);
   }
 
+  Future<void> _newDebitNote() async {
+    final businessId = _businessId;
+    if (businessId == null) return;
+    final result = await showDialog<DebitNoteDialogResult>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => DebitNoteDialog(businessId: businessId, money: _money),
+    );
+    if (result == null || !mounted) return;
+
+    final noteId = result.server['debit_note_id']?.toString() ?? '';
+    final repo = ref.read(salesRepositoryProvider);
+    // Mismo patrón que la nota de crédito: empujarla ya a la DGII para que el
+    // papel salga con el QR. Si no alcanza, el cron de respaldo la manda.
+    if (result.server['is_electronic'] == true && noteId.isNotEmpty) {
+      try {
+        await Supabase.instance.client.functions
+            .invoke('emit-document', body: {'fiscal_document_id': noteId})
+            .timeout(const Duration(seconds: 10));
+      } catch (_) {
+        // Queda en la cola de emisión.
+      }
+    }
+    try {
+      final note = noteId.isEmpty ? null : await repo.getFiscalDocumentById(noteId);
+      if (note != null && mounted) {
+        await CreditNotePrinting.printDebitThermal(
+          context,
+          ref,
+          note: note,
+          originalNcf: result.original['ncf_number']?.toString() ?? '',
+          originalIssuedAt: AppTime.tryParseServerToAst(
+            result.original['issued_at'],
+          ),
+          reason: result.reason,
+          lines: [
+            for (final l in result.lines)
+              DebitNoteTicketLine(
+                concept: l.concept.trim(),
+                amount: l.amount,
+                itbisRate: l.itbisRate.toDouble(),
+              ),
+          ],
+        );
+      }
+    } catch (_) {
+      // La nota ya está emitida; se puede reimprimir desde la lista.
+    }
+    if (!mounted) return;
+    AppToast.success(context, debitNoteResultMessage(result.server));
+    _load();
+  }
+
   void _reportOutcome(AnnulmentProcessOutcome outcome) {
     if (!outcome.annulled && outcome.error != null) {
       showDialog<void>(
@@ -184,10 +246,26 @@ class _CreditNotesViewState extends ConsumerState<CreditNotesView> {
     final id = row['id']?.toString() ?? '';
     if (id.isEmpty) return;
     try {
-      final note = await ref.read(salesRepositoryProvider).getFiscalDocumentById(
-        id,
-      );
+      final repo = ref.read(salesRepositoryProvider);
+      final note = await repo.getFiscalDocumentById(id);
       if (note == null || !mounted) return;
+      if (_isDebit(row)) {
+        final lines = await repo.getFiscalDocumentItems(id);
+        if (!mounted) return;
+        await CreditNotePrinting.printDebitThermal(
+          context,
+          ref,
+          note: note,
+          originalNcf: row['original_ncf']?.toString() ?? '',
+          originalIssuedAt: AppTime.tryParseServerToAst(
+            row['original_issued_at'],
+          ),
+          reason: row['modification_reason']?.toString(),
+          lines: [for (final l in lines) DebitNoteTicketLine.fromRow(l)],
+          isReprint: true,
+        );
+        return;
+      }
       await CreditNotePrinting.printThermal(
         context,
         ref,
@@ -215,7 +293,7 @@ class _CreditNotesViewState extends ConsumerState<CreditNotesView> {
           onPressed: () => context.go(AppRoutes.settings),
         ),
         title: const Text(
-          'Gestión de Notas de Crédito',
+          'Notas de crédito y débito',
           style: TextStyle(color: Colors.black87, fontWeight: FontWeight.bold),
         ),
         backgroundColor: Colors.white,
@@ -238,6 +316,7 @@ class _CreditNotesViewState extends ConsumerState<CreditNotesView> {
                   children: [
                     _IntroCard(
                       onNew: _businessId == null ? null : _newCreditNote,
+                      onNewDebit: _businessId == null ? null : _newDebitNote,
                     ),
                     if (_error != null) ...[
                       const SizedBox(height: 12),
@@ -283,13 +362,14 @@ class _CreditNotesViewState extends ConsumerState<CreditNotesView> {
                         padding: EdgeInsets.symmetric(vertical: 24),
                         child: Center(
                           child: Text(
-                            'Todavía no hay notas de crédito.',
+                            'Todavía no hay notas de crédito ni de débito.',
                             style: TextStyle(color: MangoColors.muted),
                           ),
                         ),
                       ),
                     for (final row in _notes)
                       _NoteTile(
+                        isDebit: _isDebit(row),
                         ncf: row['ncf_number']?.toString() ?? '—',
                         originalNcf: row['original_ncf']?.toString(),
                         customer: row['customer_name']?.toString(),
@@ -305,6 +385,9 @@ class _CreditNotesViewState extends ConsumerState<CreditNotesView> {
       ),
     );
   }
+
+  static bool _isDebit(Map<String, dynamic> row) =>
+      const {'E33', 'B03'}.contains(row['ncf_type']?.toString());
 
   static String _statusLabel(Map<String, dynamic> row) {
     if (row['status']?.toString() == 'cancelled') return 'Anulada';
@@ -499,9 +582,10 @@ class _FindInvoiceDialogState extends ConsumerState<_FindInvoiceDialog> {
 }
 
 class _IntroCard extends StatelessWidget {
-  const _IntroCard({required this.onNew});
+  const _IntroCard({required this.onNew, required this.onNewDebit});
 
   final VoidCallback? onNew;
+  final VoidCallback? onNewDebit;
 
   @override
   Widget build(BuildContext context) {
@@ -519,18 +603,30 @@ class _IntroCard extends StatelessWidget {
             'Solo las facturas de crédito fiscal (B01 y E31) llevan nota de '
             'crédito. Sale sola al anular la venta en el Historial; aquí '
             'puedes emitirla buscando la factura por su NCF, terminar las '
-            'pendientes y reimprimir las emitidas.',
+            'pendientes y reimprimir las emitidas. La nota de débito suma un '
+            'cargo a cualquier factura de venta sin anularla.',
             style: TextStyle(color: MangoColors.darkGray, height: 1.4),
           ),
           const SizedBox(height: 12),
-          ElevatedButton.icon(
-            style: ElevatedButton.styleFrom(
-              backgroundColor: MangoColors.primaryOrange,
-              foregroundColor: Colors.white,
-            ),
-            onPressed: onNew,
-            icon: const Icon(Icons.add),
-            label: const Text('Nueva nota de crédito'),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              ElevatedButton.icon(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: MangoColors.primaryOrange,
+                  foregroundColor: Colors.white,
+                ),
+                onPressed: onNew,
+                icon: const Icon(Icons.add),
+                label: const Text('Nueva nota de crédito'),
+              ),
+              OutlinedButton.icon(
+                onPressed: onNewDebit,
+                icon: const Icon(Icons.add),
+                label: const Text('Nueva nota de débito'),
+              ),
+            ],
           ),
         ],
       ),
@@ -671,6 +767,7 @@ class _PendingTile extends StatelessWidget {
 
 class _NoteTile extends StatelessWidget {
   const _NoteTile({
+    required this.isDebit,
     required this.ncf,
     required this.originalNcf,
     required this.customer,
@@ -681,6 +778,7 @@ class _NoteTile extends StatelessWidget {
     required this.onReprint,
   });
 
+  final bool isDebit;
   final String ncf;
   final String? originalNcf;
   final String? customer;
@@ -723,7 +821,8 @@ class _NoteTile extends StatelessWidget {
                     ],
                   ),
                   Text(
-                    'Anula ${originalNcf ?? '—'} · $when',
+                    '${isDebit ? 'Débito · modifica' : 'Crédito · anula'} '
+                    '${originalNcf ?? '—'} · $when',
                     style: const TextStyle(color: MangoColors.muted),
                   ),
                   if (customer != null && customer!.trim().isNotEmpty)

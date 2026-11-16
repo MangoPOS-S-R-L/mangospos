@@ -359,6 +359,12 @@ verify_jwt = true
 # historial. Valida acceso al negocio del comprobante; pide a Alanube el PDF y
 # el XML en el momento porque sus enlaces vencen.
 
+[functions.ecf-status-sync]
+verify_jwt = false
+# Server-to-server (cron alanube_status_sync / invocación manual). Valida el
+# bearer service_role internamente. Pregunta a Alanube por los e-CF que se
+# quedaron en 'sent' porque el aviso (webhook) nunca llegó.
+
 [functions.ecf-onboarding]
 verify_jwt = true
 # Alta e-CF desde el panel. Solo operadores de MangoPOS (is_platform_operator).

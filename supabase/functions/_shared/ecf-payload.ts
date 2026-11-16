@@ -45,8 +45,11 @@ export interface ModifiedDocumentRef {
   issued_at: string | null;
 }
 
-/** Tipos que llevan `sequenceDueDate` (E32 y las notas NO lo llevan). */
-export const TYPES_WITH_SEQUENCE_DUE_DATE = ["E31", "E44", "E45"];
+/**
+ * Tipos que llevan `sequenceDueDate`. E32 y la nota de credito E34 NO lo
+ * llevan; la nota de debito E33 SI (en Alanube es obligatorio).
+ */
+export const TYPES_WITH_SEQUENCE_DUE_DATE = ["E31", "E33", "E44", "E45"];
 
 /**
  * Un comprobante anulado ANTES de llegar a la DGII no se envia: para la DGII
@@ -76,14 +79,32 @@ export function alanubeEndpointForNcfType(ncfType: string): string | null {
     case "E45": return "/gubernamentals";
     // Nota de credito: es como se anula un e-CF que la DGII ya acepto.
     case "E34": return "/credit-notes";
+    // Nota de debito: suma un cargo a un e-CF ya aceptado (20261116_0003).
+    case "E33": return "/debit-notes";
     default: return null;
   }
 }
 
-/** Notas de credito/debito: llevan informationReference en vez de vencimiento. */
+/** Nota de credito: anula el comprobante de referencia. */
 export function isCreditNoteType(ncfType: string): boolean {
   return ncfType === "E34" || ncfType === "B04";
 }
+
+/**
+ * Nota de debito: suma un cargo a un comprobante ya emitido. Sus lineas son
+ * las del cargo (fiscal_document_items), no las de la orden.
+ */
+export function isDebitNoteType(ncfType: string): boolean {
+  return ncfType === "E33" || ncfType === "B03";
+}
+
+/** Notas de credito y debito: llevan informationReference. */
+export function isNoteType(ncfType: string): boolean {
+  return isCreditNoteType(ncfType) || isDebitNoteType(ncfType);
+}
+
+/** Largo maximo de `informationReference.reasonForModification` en Alanube. */
+export const MAX_MODIFICATION_REASON = 90;
 
 /** Recorta un texto al largo maximo que admite su campo en el e-CF. */
 function clip(value: string, max: number): string {
@@ -244,7 +265,9 @@ export function buildAlanubePayload(
 
   const idDoc: Record<string, unknown> = {
     encf: doc.ncf_number,
-    paymentType: 1,
+    // La nota de debito es SOLO el documento: el cargo queda a credito y se
+    // cobra aparte (decision del dueno, 16-nov-2026).
+    paymentType: isDebitNoteType(doc.ncf_type) ? 2 : 1,
     incomeType: 1,
   };
   // E32 (consumo) va SIN fecha de vencimiento a proposito: la DGII no se la
@@ -260,19 +283,25 @@ export function buildAlanubePayload(
   // despues del comprobante que anula: pasado ese plazo la DGII no deja
   // rebajar el ITBIS. Se calcula, no se pregunta.
   let informationReference: Record<string, unknown> | undefined;
-  if (isCreditNoteType(doc.ncf_type)) {
+  if (isNoteType(doc.ncf_type)) {
     const modifiedDate = (modifiedDoc?.issued_at ?? "").slice(0, 10);
-    idDoc.creditNoteIndicator = daysBetween(modifiedDate, stampDate) > 30 ? 1 : 0;
+    // Solo la de credito: la de debito no tiene el indicador.
+    if (isCreditNoteType(doc.ncf_type)) {
+      idDoc.creditNoteIndicator = daysBetween(modifiedDate, stampDate) > 30 ? 1 : 0;
+    }
     if (modifiedDoc) {
       informationReference = {
         ncfModified: modifiedDoc.ncf_number,
         ncfModifiedDate: modifiedDate,
-        // 1 = anula el comprobante de referencia. Con este codigo la DGII
-        // exige que el total de la nota sea IGUAL al del original.
-        modificationCode: doc.modification_code ?? 1,
+        // Credito: 1 = anula el comprobante (la DGII exige total IGUAL al
+        // original). Debito: 3 = corrige montos (suma el cargo).
+        modificationCode: doc.modification_code ?? (isDebitNoteType(doc.ncf_type) ? 3 : 1),
       };
-      const reason = (doc.modification_reason ?? "").trim();
-      if (reason) informationReference.modificationReason = reason.slice(0, 250);
+      // `reasonForModification` es el nombre en Alanube (max 90). Antes se
+      // mandaba `modificationReason`, que Alanube ignora: el motivo de las
+      // notas de credito nunca llegaba a la DGII.
+      const reason = clip(doc.modification_reason ?? "", MAX_MODIFICATION_REASON);
+      if (reason) informationReference.reasonForModification = reason;
     }
   }
 
@@ -311,7 +340,6 @@ export function buildAlanubePayload(
   const billable = items.filter((it) => amountOf(it) > 0);
 
   const itbis = ecfBreakdown?.itbisAmount ?? Number(doc.itbis_amount ?? 0);
-  const taxable = ecfBreakdown?.taxableAmount ?? Number(doc.taxable_amount ?? 0);
   const itbisRate = Math.round(ecfBreakdown?.effectiveRatePct ?? 18);
 
   // IndicadorMontoGravado (validacion 176 de la DGII: "el campo del area IdDoc
@@ -342,27 +370,42 @@ export function buildAlanubePayload(
 
   const amounts = roundAndReconcile(billable.map(amountOf), reconcileTarget);
 
-  // La porcion exenta se DERIVA: todo lo facturado que no entro a la base
-  // gravada. `fiscal_documents.tax_exempt` existe como columna pero NADIE la
-  // escribe nunca (default 0), asi que leerla dejaba los productos exentos
-  // fuera del total declarado: un pedido de cafe 211.86 + agua 100 declaraba
-  // totalAmount 250 con las lineas sumando 311.86. Sin esto, todo negocio que
-  // venda algo exento manda un comprobante que no cuadra consigo mismo.
-  // Sin desglose (orden legacy) se cae a la columna, que es lo que habia.
-  const exempt = ecfBreakdown != null
-    ? Math.max(0, r2(reconcileTarget - taxable))
-    : Number(doc.tax_exempt ?? 0);
+  // El indicador sale de la tasa ITBIS que de verdad entra al e-CF, NO de
+  // `order_items.tax_rate`: ese guarda la tasa TOTAL cobrada (ITBIS 18 +
+  // Ley 10 = 28) y 28 no cae en ningun rango de ITBIS, asi que la linea
+  // salia declarada EXENTA mientras el encabezado llevaba itbis_amount.
+  // Con desglose, un item sin linea de ITBIS no pago ITBIS (menu_item_taxes
+  // es la unica fuente: sin vinculo = ITBIS 0) y es exento aunque su tax_rate
+  // diga otra cosa. Sin desglose (orden legacy, o ningun item con impuesto
+  // vinculado) se cae a tax_rate como antes.
+  const indicators = billable.map((it) =>
+    billingIndicatorFromTaxRate(
+      ecfBreakdown != null ? (ecfBreakdown.ratePctByItem.get(it.id) ?? 0) : it.tax_rate,
+    )
+  );
+
+  // Base gravada y exento salen de las MISMAS lineas que se declaran: la DGII
+  // exige MontoExento = suma de MontoItem con indicador 4 (codigo 1960) y la
+  // base gravada = suma de las gravadas. Antes se tomaban de otro lado:
+  //  - el exento se derivaba como (lineas - base) o, sin desglose, de
+  //    `fiscal_documents.tax_exempt`, que NADIE escribe (default 0): un cafe
+  //    211.86 + agua 100 declaraba totalAmount 250 con lineas de 311.86, y
+  //    Tropella E310000000066 («catering» RD$1 sin impuesto) declaraba
+  //    exento 0 con su unica linea exenta;
+  //  - la base, sin desglose, salia de `taxable_amount`, que la POS llena con
+  //    la base aunque no haya ITBIS (ese mismo E31 declaraba gravado 1.00).
+  // Sin lineas declarables (se manda «Venta general») queda lo de antes.
+  const sumLines = (taxed: boolean): number =>
+    r2(amounts.reduce((acc, amt, idx) => ((indicators[idx] !== 4) === taxed ? acc + amt : acc), 0));
+  const taxable = billable.length > 0
+    ? sumLines(true)
+    : ecfBreakdown?.taxableAmount ?? Number(doc.taxable_amount ?? 0);
+  const exempt = billable.length > 0
+    ? sumLines(false)
+    : ecfBreakdown != null ? 0 : Number(doc.tax_exempt ?? 0);
 
   const itemDetails: Array<Record<string, unknown>> = billable.length > 0
     ? billable.map((it, idx) => {
-        // El indicador sale de la tasa ITBIS que de verdad entra al e-CF, NO de
-        // `order_items.tax_rate`: ese guarda la tasa TOTAL cobrada (ITBIS 18 +
-        // Ley 10 = 28) y 28 no cae en ningun rango de ITBIS, asi que la linea
-        // salia declarada EXENTA mientras el encabezado llevaba itbis_amount.
-        // Sin lineas de impuesto (orden legacy) se cae a tax_rate como antes.
-        const ecfRate = ecfBreakdown?.ratePctByItem.get(it.id);
-        const rateForIndicator = ecfRate ?? it.tax_rate;
-
         // `itemAmount` es la base imponible (subtotal). El precio unitario
         // tiene que ser coherente con ella: mandar `unit_price` crudo declara
         // el precio CON impuesto cuando tax_mode es inclusive, y entonces
@@ -372,7 +415,7 @@ export function buildAlanubePayload(
 
         return {
           lineNumber: idx + 1,
-          billingIndicator: billingIndicatorFromTaxRate(rateForIndicator),
+          billingIndicator: indicators[idx],
           itemName: (it.product_name ?? "Producto").slice(0, 80),
           goodServiceIndicator: 1,
           quantityItem: qty,

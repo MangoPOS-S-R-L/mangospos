@@ -1885,6 +1885,9 @@ class ReportsRepository {
     // Notas de crédito emitidas en el rango: se informan aparte.
     int creditNoteCount = 0;
     double creditNoteAmount = 0;
+    // Notas de débito (B03/E33, 20261116_0003): aparte de las de crédito.
+    int debitNoteCount = 0;
+    double debitNoteAmount = 0;
     final byType = <String, Map<String, dynamic>>{};
 
     // Cuántos comprobantes tiene cada orden. Si una orden tiene MÁS DE UNO es
@@ -2031,8 +2034,14 @@ class ReportsRepository {
         totalAmount += total;
       } else if (isNote) {
         if (status == 'active') {
-          creditNoteCount += 1;
-          creditNoteAmount += total;
+          final suffix = fullNcfCode(ncfType)?.substring(1);
+          if (suffix == '03' || suffix == '33') {
+            debitNoteCount += 1;
+            debitNoteAmount += total;
+          } else {
+            creditNoteCount += 1;
+            creditNoteAmount += total;
+          }
         }
       } else {
         voidCount += 1;
@@ -2113,6 +2122,8 @@ class ReportsRepository {
       'void_count': voidCount,
       'credit_note_count': creditNoteCount,
       'credit_note_amount': creditNoteAmount,
+      'debit_note_count': debitNoteCount,
+      'debit_note_amount': debitNoteAmount,
       'total_subtotal': totalSubtotal,
       'total_itbis': totalItbis,
       'total_amount': totalAmount,

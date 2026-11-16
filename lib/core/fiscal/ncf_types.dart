@@ -111,9 +111,10 @@ bool isSaleNcfType(String? code) => _saleCodes.contains(fullNcfCode(code));
 
 /// e-CF que la app sabe enviar a la DGII. Espejo de
 /// `alanubeEndpointForNcfType` en `supabase/functions/_shared/ecf-payload.ts`:
-/// si se agrega un tipo allá, se agrega aquí.
+/// si se agrega un tipo allá, se agrega aquí. E33 (nota de débito) desde el
+/// 16-nov-2026 (20261116_0003).
 const Set<String> _emittableElectronicCodes = {
-  'E31', 'E32', 'E34', 'E44', 'E45',
+  'E31', 'E32', 'E33', 'E34', 'E44', 'E45',
 };
 
 /// True si el tipo se puede usar: todo el papel, y de los e-CF solo los que
@@ -157,7 +158,11 @@ String? ncfTypeUsageHint(String? code) {
   final suffix = fullNcfCode(code)?.substring(1);
   if (suffix == '04' || suffix == '34') {
     return 'Se usa en las notas de crédito: salen solas al anular una '
-        'factura de crédito fiscal y desde Gestión de Notas de Crédito.';
+        'factura de crédito fiscal y desde Notas de crédito y débito.';
+  }
+  if (suffix == '03' || suffix == '33') {
+    return 'Se usa en las notas de débito: cargos que se suman a una '
+        'factura ya emitida, desde Notas de crédito y débito.';
   }
   return 'No sale en el cobro: es un comprobante que no se usa para '
       'facturar ventas.';

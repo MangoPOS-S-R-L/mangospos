@@ -13,6 +13,8 @@ import {
   alanubeEndpointForNcfType,
   cancelledBeforeSendError,
   isCreditNoteType,
+  isDebitNoteType,
+  isNoteType,
   ModifiedDocumentRef,
   OrderItem,
   Sender,
@@ -271,7 +273,34 @@ async function loadContext(
   const doc = docRes.data as FiscalDocument;
 
   let items: OrderItem[] = [];
-  if (doc.order_id) {
+  if (isDebitNoteType(doc.ncf_type)) {
+    // Nota de debito (20261116_0003): declara SOLO el cargo, que vive en
+    // fiscal_document_items. Las lineas de la orden ya las declaro el original.
+    const { data: lineRows, error: linesErr } = await supabase
+      .from("fiscal_document_items")
+      .select("id, product_name, quantity, unit_price, tax_rate, tax_amount")
+      .eq("document_id", doc.id);
+    if (linesErr) {
+      console.error("load debit note lines failed:", linesErr);
+      return null;
+    }
+    items = ((lineRows ?? []) as Array<Record<string, unknown>>).map((l) => {
+      const qty = Number(l.quantity ?? 1);
+      const unit = Number(l.unit_price ?? 0);
+      return {
+        id: String(l.id),
+        product_id: null,
+        product_name: (l.product_name as string | null) ?? "Cargo",
+        sku: null,
+        quantity: qty,
+        unit_price: unit,
+        tax_rate: Number(l.tax_rate ?? 0),
+        tax: Number(l.tax_amount ?? 0),
+        subtotal: Math.round(qty * unit * 100) / 100,
+        discounts: 0,
+      };
+    });
+  } else if (doc.order_id) {
     let query = supabase
       .from("order_items")
       .select(
@@ -297,9 +326,9 @@ async function loadContext(
     items = (itemRows ?? []) as OrderItem[];
   }
 
-  // Datos propios de la nota de credito, en su propia consulta por la razon
-  // de arriba: una factura normal ni los pide.
-  if (isCreditNoteType(doc.ncf_type)) {
+  // Datos propios de las notas (credito y debito), en su propia consulta por
+  // la razon de arriba: una factura normal ni los pide.
+  if (isNoteType(doc.ncf_type)) {
     const { data: noteRow, error: noteErr } = await supabase
       .from("fiscal_documents")
       .select("modification_code, modification_reason")
@@ -321,7 +350,7 @@ async function loadContext(
   // El comprobante que la nota anula: su e-NCF y su fecha van dentro de la
   // nota (informationReference).
   let modifiedDoc: ModifiedDocumentRef | null = null;
-  if (isCreditNoteType(doc.ncf_type) && doc.related_document_id) {
+  if (isNoteType(doc.ncf_type) && doc.related_document_id) {
     const { data: refRow, error: refErr } = await supabase
       .from("fiscal_documents")
       .select("ncf_number, issued_at")
@@ -405,17 +434,30 @@ async function submitOne(
   // Una nota sin el comprobante referenciado no es emitible: la DGII no sabria
   // que esta anulando. Es reintentable porque el enlace se arregla con un
   // UPDATE, no re-emitiendo.
-  if (isCreditNoteType(doc.ncf_type) && !modifiedDoc) {
+  if (isNoteType(doc.ncf_type) && !modifiedDoc) {
     return {
       ok: false,
       outcome: "retry",
       error:
-        "La nota de credito no tiene el comprobante que anula " +
+        "La nota no tiene el comprobante que modifica " +
         "(fiscal_documents.related_document_id). No se puede declarar sin el.",
     };
   }
+  // Una nota de debito sin cargo no es declarable (Alanube exige 1 a 1000
+  // lineas). Reintentable: las lineas se insertan en la misma transaccion.
+  if (isDebitNoteType(doc.ncf_type) && items.length === 0) {
+    return {
+      ok: false,
+      outcome: "retry",
+      error: "La nota de debito no tiene lineas (fiscal_document_items).",
+    };
+  }
 
-  const ecfBreakdown = await computeEcfBreakdown(supabase, doc.order_id, items);
+  // La nota de debito no tiene desglose de impuestos de la orden: sus montos
+  // salen de la propia nota (taxable_amount, itbis_amount, tax_exempt).
+  const ecfBreakdown = isDebitNoteType(doc.ncf_type)
+    ? null
+    : await computeEcfBreakdown(supabase, doc.order_id, items);
   const payload = buildAlanubePayload(
     doc,
     sender,

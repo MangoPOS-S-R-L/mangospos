@@ -100,7 +100,9 @@ void main() {
 
     test('e-CF sin envío a la DGII no se pueden usar; el papel sí', () {
       expect(canUseNcfType('E46'), isFalse);
-      expect(canUseNcfType('E33'), isFalse);
+      // Nota de débito: se envía desde 20261116_0003.
+      expect(canUseNcfType('E33'), isTrue);
+      expect(canUseNcfType('E41'), isFalse);
       expect(canUseNcfType('E34'), isTrue);
       expect(canUseNcfType('E45'), isTrue);
       expect(canUseNcfType('B13'), isTrue);
@@ -135,6 +137,8 @@ void main() {
     test('pista en la pantalla de secuencias', () {
       expect(ncfTypeUsageHint('B02'), isNull);
       expect(ncfTypeUsageHint('E34'), contains('notas de crédito'));
+      expect(ncfTypeUsageHint('E33'), contains('notas de débito'));
+      expect(ncfTypeUsageHint('B03'), contains('notas de débito'));
       expect(ncfTypeUsageHint('E46'), contains('todavía no'));
       expect(ncfTypeUsageHint('B11'), contains('No sale en el cobro'));
     });

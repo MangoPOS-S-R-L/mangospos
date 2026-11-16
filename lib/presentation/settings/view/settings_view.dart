@@ -461,8 +461,8 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
             route: AppRoutes.settingsBusinessFeatures,
           ),
           _SettingsOption(
-            title: 'Gestión de Notas de Crédito',
-            subtitle: 'Notas de crédito fiscal: emitir, pendientes y reimprimir',
+            title: 'Notas de crédito y débito',
+            subtitle: 'Emitir notas de crédito y de débito, pendientes y reimprimir',
             icon: Icons.note_alt_rounded,
             color: Color(0xFFFFE6E6),
             route: AppRoutes.settingsCreditNotes,

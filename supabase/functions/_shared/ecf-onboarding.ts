@@ -304,9 +304,9 @@ export function companyShareConflict(holders: CompanyHolder[], owner: CompanyHol
 
 // ── Secuencias e-NCF ───────────────────────────────────────────────────────
 
-/** Tipos que el panel deja cargar: los que `emit-document` sabe mandar, mas la
- *  E34 que usan las anulaciones. */
-export const ONBOARDING_SEQUENCE_TYPES = ["E31", "E32", "E34", "E44", "E45"];
+/** Tipos que el panel deja cargar: los que `emit-document` sabe mandar (E33
+ *  nota de debito desde 20261116_0003), mas la E34 que usan las anulaciones. */
+export const ONBOARDING_SEQUENCE_TYPES = ["E31", "E32", "E33", "E34", "E44", "E45"];
 
 /** e-NCF = E + 2 digitos de tipo + 10 de secuencia. */
 export const MAX_ECF_SEQUENCE = 9_999_999_999;

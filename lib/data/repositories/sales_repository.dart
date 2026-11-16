@@ -4171,7 +4171,9 @@ class SalesRepository {
             'related_document_id, modification_reason',
           )
           .eq('business_id', businessId)
-          .inFilter('ncf_type', const ['B04', 'E34'])
+          // Crédito (B04/E34) y débito (B03/E33, 20261116_0003): la misma
+          // pantalla las lista juntas.
+          .inFilter('ncf_type', const ['B04', 'E34', 'B03', 'E33'])
           .order('issued_at', ascending: false)
           .limit(limit),
     );
@@ -4205,6 +4207,39 @@ class SalesRepository {
               originals[note['related_document_id']?.toString()]?['issued_at'],
         },
     ];
+  }
+
+  /// Emite una nota de débito (E33/B03) sobre [fiscalDocumentId]: SOLO el
+  /// documento, sin cobro (20261116_0003). [requestId] hace idempotente el
+  /// botón: el mismo id devuelve la misma nota. Devuelve el jsonb del servidor
+  /// (`status`: issued | already_issued | no_sequence | ...).
+  Future<Map<String, dynamic>> issueDebitNote({
+    required String fiscalDocumentId,
+    required List<Map<String, dynamic>> lines,
+    required String reason,
+    required String requestId,
+  }) async {
+    final res = await _client.rpc(
+      'fn_issue_debit_note',
+      params: {
+        'p_fiscal_document_id': fiscalDocumentId,
+        'p_lines': lines,
+        'p_reason': reason,
+        'p_request_id': requestId,
+      },
+    );
+    return Map<String, dynamic>.from(res as Map);
+  }
+
+  /// Líneas propias de un comprobante (hoy: los cargos de la nota de débito).
+  Future<List<Map<String, dynamic>>> getFiscalDocumentItems(
+    String documentId,
+  ) async {
+    final rows = await _client
+        .from('fiscal_document_items')
+        .select('id, product_name, quantity, unit_price, tax_rate, tax_amount, total')
+        .eq('document_id', documentId);
+    return List<Map<String, dynamic>>.from(rows as List);
   }
 
   /// Comprobante del negocio con ese NCF, con el pago COMPLETADO que lo cobró

@@ -1,5 +1,13 @@
 import { assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
-import { buildAlanubePayload, cancelledBeforeSendError, FiscalDocument, OrderItem, Sender } from "./ecf-payload.ts";
+import {
+  alanubeEndpointForNcfType,
+  buildAlanubePayload,
+  cancelledBeforeSendError,
+  FiscalDocument,
+  OrderItem,
+  Sender,
+  TYPES_WITH_SEQUENCE_DUE_DATE,
+} from "./ecf-payload.ts";
 import { EcfTaxLine, summarizeEcfTaxLines } from "./ecf-tax-lines.ts";
 import { r2 } from "./dgii-rounding.ts";
 
@@ -122,6 +130,71 @@ Deno.test("producto sin impuesto vinculado sale exento", () => {
   const item = { ...itemLocal, tax_rate: 0, tax: 0 };
   const payload = buildAlanubePayload(doc(), sender, [item], null);
   assertEquals((payload.itemDetails as Line[])[0].billingIndicator, 4);
+});
+
+// Tropella E310000000066 (11-nov-2026), rechazado por la DGII con el codigo
+// 1960 «MontoExento no es valido»: «catering» RD$1 sin ningun impuesto
+// vinculado, asi que la orden no tiene lineas de impuesto (desglose null). La
+// linea salia exenta (tax_rate 0 -> 4) pero los totales salian de las columnas
+// del documento: MontoGravado = taxable_amount (1.00, la POS lo llena con la
+// base aunque no haya ITBIS) y MontoExento = tax_exempt (0: nadie la escribe).
+// La DGII exige MontoExento = suma de las lineas con indicador 4.
+Deno.test("E310000000066: sin lineas de impuesto, el exento sale de las lineas", () => {
+  const catering: OrderItem = {
+    id: "c1", product_id: "p9", product_name: "catering", sku: null,
+    quantity: 1, unit_price: 1, tax_rate: 0, tax: 0, subtotal: 1, discounts: 0,
+  };
+  const payload = buildAlanubePayload(
+    doc({
+      ncf_type: "E31",
+      ncf_number: "E310000000066",
+      customer_rnc: "131999999",
+      subtotal: 1,
+      taxable_amount: 1,
+      itbis_amount: 0,
+      tax_exempt: 0,
+      service_fee: 0,
+      total: 1,
+    }),
+    sender,
+    [catering],
+    null,
+  );
+  const lines = payload.itemDetails as Line[];
+  assertEquals(lines.length, 1);
+  assertEquals(lines[0].billingIndicator, 4);
+  const totals = payload.totals as Record<string, unknown>;
+  assertEquals(totals.exemptAmount, 1);
+  assertEquals(totals.totalTaxedAmount, undefined);
+  assertEquals(totals.itbisTotal, undefined);
+  assertEquals(totals.totalAmount, 1);
+  // Sin ITBIS no va el indicador de monto gravado.
+  assertEquals((payload.idDoc as Record<string, unknown>).taxAmountIndicator, undefined);
+});
+
+// Con desglose, un item sin linea de ITBIS no pago ITBIS (menu_item_taxes es
+// la unica fuente: sin vinculo = ITBIS 0), aunque order_items.tax_rate diga
+// 18. Antes la linea salia gravada (indicador 1, por tax_rate) mientras su
+// monto se contaba como exento en el encabezado: el mismo 1960.
+Deno.test("con desglose, un item sin ITBIS sale exento aunque tax_rate diga 18", () => {
+  const cafe = { ...itemLocal, id: "g", product_name: "Cafe", subtotal: 100 };
+  const sinVinculo = { ...itemLocal, id: "s", product_name: "Galleta", subtotal: 40, tax_rate: 18, tax: 0 };
+  const breakdown = summarizeEcfTaxLines([cafe, sinVinculo], [
+    { order_item_id: "g", tax_rate: 18, amount: 18, taxes: ITBIS },
+  ]);
+  const payload = buildAlanubePayload(
+    doc({ subtotal: 140, taxable_amount: 140, itbis_amount: 18, tax_exempt: 0, service_fee: 0, total: 158 }),
+    sender,
+    [cafe, sinVinculo],
+    breakdown,
+  );
+  const lines = payload.itemDetails as Line[];
+  assertEquals(lines[0].billingIndicator, 1);
+  assertEquals(lines[1].billingIndicator, 4);
+  const totals = payload.totals as Record<string, unknown>;
+  assertEquals(totals.totalTaxedAmount, 100);
+  assertEquals(totals.exemptAmount, 40);
+  assertEquals(totals.totalAmount, 158);
 });
 
 Deno.test("orden mixta: cada linea lleva SU indicador", () => {
@@ -263,7 +336,23 @@ Deno.test("E34 referencia el comprobante que anula", () => {
   assertEquals(ref.ncfModified, "E320000000123");
   assertEquals(ref.ncfModifiedDate, "2026-08-29");
   assertEquals(ref.modificationCode, 1);
-  assertEquals(ref.modificationReason, "Cliente devolvio el pedido");
+  // Nombre del campo en Alanube: `reasonForModification` (max 90).
+  assertEquals(ref.reasonForModification, "Cliente devolvio el pedido");
+  assertEquals(ref.modificationReason, undefined);
+});
+
+Deno.test("motivo de la nota: se recorta a 90 y sin saltos de linea", () => {
+  const nota = buildAlanubePayload(
+    doc({ ncf_type: "E34", ncf_number: "E340000000001", modification_reason: "x".repeat(120) + "\r\n" }),
+    sender,
+    [itemLocal],
+    null,
+    null,
+    null,
+    modificado,
+  );
+  const ref = nota.informationReference as Record<string, unknown>;
+  assertEquals((ref.reasonForModification as string).length, 90);
 });
 
 Deno.test("E34 no manda sequenceDueDate: su esquema no lo tiene", () => {
@@ -723,4 +812,79 @@ Deno.test("RNC del comprador sin ningun numero: no se manda el campo", () => {
   );
   const b = payload.buyer as Record<string, unknown>;
   assertEquals("rnc" in b, false);
+});
+
+// ── Nota de debito (E33) — 20261116_0003 ───────────────────────────────
+// Lineas del CARGO (fiscal_document_items), sin desglose de la orden.
+const cargo: OrderItem[] = [
+  { id: "l1", product_id: null, product_name: "Cargo por servicio adicional", sku: null,
+    quantity: 1, unit_price: 100, tax_rate: 18, tax: 18, subtotal: 100, discounts: 0 },
+  { id: "l2", product_id: null, product_name: "Agua (exenta)", sku: null,
+    quantity: 1, unit_price: 50.5, tax_rate: 0, tax: 0, subtotal: 50.5, discounts: 0 },
+];
+const originalE31 = { ncf_number: "E310000000010", issued_at: "2026-11-10T15:00:00Z" };
+
+function notaDebito(): Record<string, unknown> {
+  return buildAlanubePayload(
+    doc({
+      ncf_type: "E33",
+      ncf_number: "E330000000001",
+      customer_rnc: "131999999",
+      customer_name: "CLIENTE SRL",
+      subtotal: 150.5,
+      taxable_amount: 100,
+      tax_exempt: 50.5,
+      itbis_amount: 18,
+      total: 168.5,
+      modification_code: 3,
+      modification_reason: "Falto cobrar el servicio",
+    }),
+    sender,
+    cargo,
+    null,
+    "01COMPANY",
+    "2027-12-31",
+    originalE31,
+  );
+}
+
+Deno.test("E33 va a /debit-notes y exige vencimiento de secuencia", () => {
+  assertEquals(alanubeEndpointForNcfType("E33"), "/debit-notes");
+  assertEquals(TYPES_WITH_SEQUENCE_DUE_DATE.includes("E33"), true);
+  const idDoc = notaDebito().idDoc as Record<string, unknown>;
+  assertEquals(idDoc.encf, "E330000000001");
+  assertEquals(idDoc.sequenceDueDate, "2027-12-31");
+  // Solo el documento: a credito, se cobra aparte.
+  assertEquals(idDoc.paymentType, 2);
+  // Obligatorio al modificar un E31/E32/E44/E45.
+  assertEquals(idDoc.incomeType, 1);
+  // Es de la nota de credito, no de la de debito.
+  assertEquals(idDoc.creditNoteIndicator, undefined);
+});
+
+Deno.test("E33 referencia el original con codigo 3 (corrige montos)", () => {
+  const ref = notaDebito().informationReference as Record<string, unknown>;
+  assertEquals(ref.ncfModified, "E310000000010");
+  assertEquals(ref.ncfModifiedDate, "2026-11-10");
+  assertEquals(ref.modificationCode, 3);
+  assertEquals(ref.reasonForModification, "Falto cobrar el servicio");
+});
+
+Deno.test("E33 declara SOLO las lineas del cargo, con su ITBIS y lo exento", () => {
+  const p = notaDebito();
+  const lines = p.itemDetails as Array<Record<string, unknown>>;
+  assertEquals(lines.length, 2);
+  assertEquals(lines[0].itemName, "Cargo por servicio adicional");
+  assertEquals(lines[0].billingIndicator, 1); // ITBIS 18
+  assertEquals(lines[0].itemAmount, 100);
+  assertEquals(lines[1].billingIndicator, 4); // exento
+  assertEquals(lines[1].itemAmount, 50.5);
+  const t = p.totals as Record<string, unknown>;
+  assertEquals(t.totalAmount, 168.5);
+  assertEquals(t.totalTaxedAmount, 100);
+  assertEquals(t.itbisTotal, 18);
+  assertEquals(t.exemptAmount, 50.5);
+  // El comprador del original (credito fiscal) va en la nota.
+  assertEquals((p.buyer as Record<string, unknown>).rnc, "131999999");
+  assertEquals((p.company as Record<string, unknown>).id, "01COMPANY");
 });

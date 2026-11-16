@@ -18,7 +18,10 @@ import '../../../core/currency/business_currency_provider.dart';
 import '../../../core/printing/printerless_mode.dart';
 import '../../../data/models/sales_models.dart';
 import '../../../data/repositories/business_profile_repository.dart';
+import '../../../core/currency/business_currency.dart';
+import '../../../data/models/printing.dart';
 import '../../../services/printing/credit_note_ticket.dart';
+import '../../../services/printing/debit_note_ticket.dart';
 import '../../../services/printing/qr_esc_pos_builder.dart';
 import '../../../services/session/session_controller.dart';
 import '../../printing/widgets/ticket_preview_dialog.dart';
@@ -41,6 +44,91 @@ class CreditNotePrinting {
     DateTime? originalIssuedAt,
     String? reason,
     bool isReprint = false,
+  }) => _print(
+    context,
+    ref,
+    note: note,
+    isReprint: isReprint,
+    label: 'nota de crédito',
+    kind: 'credit_note',
+    idempotencyPrefix: 'nota-credito',
+    screenSubtitle: 'Anula $originalNcf',
+    build: (header, currency, paperWidth, qrBytes, cashier) =>
+        CreditNoteTicket.build(
+          note: note,
+          originalNcf: originalNcf,
+          originalIssuedAt: originalIssuedAt,
+          reason: reason,
+          businessName: header.name,
+          businessBranch: header.branch,
+          businessAddress: header.address,
+          businessPhone: header.phone,
+          businessRnc: header.rnc,
+          currency: currency,
+          paperWidth: paperWidth,
+          isReprint: isReprint,
+          cashierName: cashier,
+          qrBytes: qrBytes,
+        ),
+  );
+
+  /// Imprime la nota de débito (E33/B03) con sus líneas de cargo. Mismas
+  /// reglas que [printThermal]: no lanza.
+  static Future<bool> printDebitThermal(
+    BuildContext context,
+    WidgetRef ref, {
+    required FiscalDocument note,
+    required String originalNcf,
+    DateTime? originalIssuedAt,
+    String? reason,
+    required List<DebitNoteTicketLine> lines,
+    bool isReprint = false,
+  }) => _print(
+    context,
+    ref,
+    note: note,
+    isReprint: isReprint,
+    label: 'nota de débito',
+    kind: 'debit_note',
+    idempotencyPrefix: 'nota-debito',
+    screenSubtitle: 'Modifica $originalNcf',
+    build: (header, currency, paperWidth, qrBytes, cashier) =>
+        DebitNoteTicket.build(
+          note: note,
+          originalNcf: originalNcf,
+          originalIssuedAt: originalIssuedAt,
+          reason: reason,
+          lines: lines,
+          businessName: header.name,
+          businessBranch: header.branch,
+          businessAddress: header.address,
+          businessPhone: header.phone,
+          businessRnc: header.rnc,
+          currency: currency,
+          paperWidth: paperWidth,
+          isReprint: isReprint,
+          cashierName: cashier,
+          qrBytes: qrBytes,
+        ),
+  );
+
+  static Future<bool> _print(
+    BuildContext context,
+    WidgetRef ref, {
+    required FiscalDocument note,
+    required bool isReprint,
+    required String label,
+    required String kind,
+    required String idempotencyPrefix,
+    required String screenSubtitle,
+    required PrintTicket Function(
+      _NoteHeader header,
+      BusinessCurrency currency,
+      int paperWidth,
+      List<int>? qrBytes,
+      String? cashierName,
+    )
+    build,
   }) async {
     final messenger = ScaffoldMessenger.maybeOf(context);
     try {
@@ -53,7 +141,7 @@ class CreditNotePrinting {
       final printerless = await PrinterlessMode.isEnabled(businessId);
 
       final repo = ref.read(printingPrintersRepositoryProvider);
-      // La anulación se hace en el mostrador: sale por donde salen las
+      // Las notas se hacen en el mostrador: salen por donde salen las
       // facturas.
       final printer = printerless
           ? null
@@ -71,31 +159,23 @@ class CreditNotePrinting {
         qrBytes = await QrEscPosBuilder.build(data: publicUrl);
       }
 
-      final ticket = CreditNoteTicket.build(
-        note: note,
-        originalNcf: originalNcf,
-        originalIssuedAt: originalIssuedAt,
-        reason: reason,
-        businessName: header.name,
-        businessBranch: header.branch,
-        businessAddress: header.address,
-        businessPhone: header.phone,
-        businessRnc: header.rnc,
-        currency: currency,
-        paperWidth: printer?.paperWidth ?? 80,
-        isReprint: isReprint,
-        cashierName: session.userName,
-        qrBytes: qrBytes,
+      final ticket = build(
+        header,
+        currency,
+        printer?.paperWidth ?? 80,
+        qrBytes,
+        session.userName,
       );
 
       if (printerless || printer == null) {
         if (!context.mounted) return false;
+        final title = label[0].toUpperCase() + label.substring(1);
         await showPrintTicketOnScreen(
           context,
           ticket: ticket,
-          title: 'Nota de crédito ${note.ncfNumber}',
-          subtitle: 'Anula $originalNcf',
-          fileNamePrefix: 'nota-credito',
+          title: '$title ${note.ncfNumber}',
+          subtitle: screenSubtitle,
+          fileNamePrefix: idempotencyPrefix,
         );
         return true;
       }
@@ -103,20 +183,20 @@ class CreditNotePrinting {
       await repo.printEscPos(
         printer: printer,
         data: ticket.escPosCommands,
-        kind: 'credit_note',
+        kind: kind,
         areaCode: 'cashier',
         // La reimpresión lleva sufijo propio: con la misma clave que el
         // original, la cola la descarta por idempotente y el cajero se queda
         // esperando un papel que nunca sale.
         idempotencyKey: isReprint
-            ? 'nota-credito-${note.id}-reprint-'
+            ? '$idempotencyPrefix-${note.id}-reprint-'
                   '${DateTime.now().millisecondsSinceEpoch}'
-            : 'nota-credito-${note.id}',
+            : '$idempotencyPrefix-${note.id}',
       );
       return true;
     } catch (e) {
       messenger?.showAppSnackBar(
-        SnackBar(content: Text('La nota de crédito no se pudo imprimir: $e')),
+        SnackBar(content: Text('La $label no se pudo imprimir: $e')),
       );
       return false;
     }
