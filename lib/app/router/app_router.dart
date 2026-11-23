@@ -87,6 +87,7 @@ import '../../presentation/settings/cash_registers/view/cash_registers_view.dart
 import '../../presentation/settings/business_features/business_features_view.dart';
 import '../../presentation/settings/cash_close_mode/cash_close_mode_view.dart';
 import '../../presentation/settings/credit_notes/credit_notes_view.dart';
+import '../../presentation/settings/expense_documents/expense_documents_view.dart';
 import '../../presentation/settings/cash_close_mode/mall_sales_export_view.dart';
 import '../../presentation/settings/cash_reasons/view/cash_reasons_view.dart';
 import '../../presentation/settings/comandas_config/comandas_config_view.dart';
@@ -769,6 +770,10 @@ class AppRouter {
               GoRoute(
                 path: AppRoutes.settingsCreditNotes,
                 builder: (context, state) => const CreditNotesView(),
+              ),
+              GoRoute(
+                path: AppRoutes.settingsExpenseDocuments,
+                builder: (context, state) => const ExpenseDocumentsView(),
               ),
               GoRoute(
                 path: AppRoutes.settingsIntegrations,

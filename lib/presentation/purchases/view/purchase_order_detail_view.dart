@@ -25,6 +25,9 @@ import '../utils/goods_receipt_printing.dart';
 import 'goods_receipt_dialog.dart';
 import 'purchase_cancel_dialog.dart';
 import 'package:mangopos/core/utils/friendly_error.dart';
+import 'package:mangopos/presentation/settings/expense_documents/expense_document_dialog.dart';
+import 'package:mangopos/presentation/settings/expense_documents/expense_document_flow.dart';
+import 'package:mangopos/presentation/settings/expense_documents/expense_document_rules.dart';
 
 class PurchaseOrderDetailView extends ConsumerStatefulWidget {
   final String orderId;
@@ -185,6 +188,64 @@ class _PurchaseOrderDetailViewState
     await _load();
   }
 
+  /// Comprobante de compras (E41/B11) para una compra sin NCF: el negocio lo
+  /// emite a nombre del proveedor y el NCF queda en la compra (20261116_0006).
+  Future<void> _issuePurchaseDocument(PurchaseOrderDetail detail) async {
+    final order = detail.order;
+    final businessId = ref.read(sessionProvider).activeBusinessId;
+    if (businessId == null || businessId.isEmpty) return;
+    final info = await ref
+        .read(purchasesRepositoryProvider)
+        .purchaseDocumentInfo(orderId: order.id, supplierId: order.supplierId);
+    if (!mounted) return;
+    final currency = currentBusinessCurrencyOrFallback(ref);
+    final lines = <ExpenseLine>[
+      for (final line in detail.lines)
+        if ((line.quantityReceived > 0
+                    ? line.quantityReceived
+                    : line.quantityOrdered) >
+                0 &&
+            line.unitCost > 0)
+          ExpenseLine(
+            concept: _clip(
+              line.itemName.trim().isNotEmpty
+                  ? line.itemName.trim()
+                  : line.description.trim(),
+              80,
+            ),
+            // Lo que de verdad entró; una orden vieja sin cantidades
+            // recibidas cae a lo pedido.
+            quantity: line.quantityReceived > 0
+                ? line.quantityReceived
+                : line.quantityOrdered,
+            unitPrice: line.unitCost,
+            itbisRate: line.taxRate > 0 ? 18 : 0,
+          ),
+    ];
+    final result = await showExpenseDocumentFlow(
+      context,
+      ref,
+      businessId: businessId,
+      kind: ExpenseDocumentKind.purchase,
+      money: (v) =>
+          currency.formatter.format((v as num?)?.toDouble() ?? 0),
+      prefill: ExpenseDocumentPrefill(
+        supplierName: (info.supplierName ?? '').trim().isNotEmpty
+            ? info.supplierName
+            : order.supplierName,
+        supplierRnc: info.supplierRnc,
+        lines: lines,
+        purchaseOrderId: order.id,
+        purchaseLabel: 'Compra ${order.orderNumber}',
+        onCredit: info.onCredit,
+      ),
+    );
+    if (result != null && mounted) await _load();
+  }
+
+  static String _clip(String value, int max) =>
+      value.length <= max ? value : value.substring(0, max);
+
   Future<void> _openReceiveDialog(PurchaseOrderSummary order) async {
     await showPurchaseReceiveFlow(context, ref, order);
     if (!mounted) return;
@@ -270,6 +331,12 @@ class _PurchaseOrderDetailViewState
         order.status != 'cancelled';
     // Una compra cancelada ya no se corrige: no hay nada vivo que arreglar.
     final editable = order != null && order.status != 'cancelled';
+    // Comprobante de compras: compra recibida a la que el proveedor no le dio
+    // NCF (20261116_0006).
+    final needsPurchaseDocument =
+        order != null &&
+        order.ncf.trim().isEmpty &&
+        (order.status == 'received' || order.status == 'partial');
 
     return Row(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -330,6 +397,13 @@ class _PurchaseOrderDetailViewState
                   ),
                   icon: const Icon(Icons.edit_outlined, size: 18),
                   label: const Text('Editar compra'),
+                ),
+              if (canEdit && needsPurchaseDocument && detail != null)
+                OutlinedButton.icon(
+                  key: const Key('purchase-document-button'),
+                  onPressed: () => _issuePurchaseDocument(detail),
+                  icon: const Icon(Icons.receipt_long_outlined, size: 18),
+                  label: const Text('Comprobante de compras'),
                 ),
               if (canCancel && editable)
                 OutlinedButton.icon(

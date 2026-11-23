@@ -8,16 +8,21 @@ import { EcfTaxLine, summarizeEcfTaxLines } from "../_shared/ecf-tax-lines.ts";
 import { classifyAlanubeFailure } from "../_shared/emission-outcome.ts";
 import {
   buildAlanubePayload,
+  buildExpenseDocumentPayload,
   EcfTaxBreakdown,
+  ExpenseLine,
   FiscalDocument,
   alanubeEndpointForNcfType,
   cancelledBeforeSendError,
   isCreditNoteType,
   isDebitNoteType,
+  isExpenseDocumentType,
   isNoteType,
   ModifiedDocumentRef,
   OrderItem,
+  pickSequenceDueDate,
   Sender,
+  SequenceDueDateRow,
 } from "../_shared/ecf-payload.ts";
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL");
@@ -158,41 +163,62 @@ async function claimBatch(supabase: SupabaseClient): Promise<OutboxRow[]> {
  * de secuencia invalida") y RECHAZA el comprobante. Por eso sale de
  * `ncf_sequences.expiration_date` y nunca se calcula.
  *
- * Un negocio puede tener varias filas del mismo tipo (varias autorizaciones);
- * se elige la que cubre el numero de este e-NCF, y si ninguna lo cubre, la
- * activa.
+ * Con tramos en cola (20261116_0007) la fila pasa de un tramo a otro: el
+ * historial (`ncf_sequence_tranches` promoted/retired) guarda la fecha de cada
+ * tramo, para que un e-CF viejo que salga despues lleve la suya. Sin esa
+ * tabla (migracion sin aplicar) se usa solo la fila, como antes.
  */
 async function loadSequenceDueDate(
   supabase: SupabaseClient,
   businessId: string,
   doc: FiscalDocument,
 ): Promise<string | null> {
-  const { data, error } = await supabase
-    .from("ncf_sequences")
-    .select("ncf_type, range_start, range_end, expiration_date, is_active")
-    .eq("business_id", businessId)
-    .eq("ncf_type", doc.ncf_type);
+  const [seqRes, trRes] = await Promise.all([
+    supabase
+      .from("ncf_sequences")
+      .select("ncf_type, range_start, range_end, expiration_date, is_active")
+      .eq("business_id", businessId)
+      .eq("ncf_type", doc.ncf_type),
+    supabase
+      .from("ncf_sequence_tranches")
+      .select("range_start, range_end, expiration_date")
+      .eq("business_id", businessId)
+      .eq("ncf_type", doc.ncf_type)
+      .in("status", ["promoted", "retired"]),
+  ]);
 
-  if (error) {
-    console.error(`load ncf_sequences failed for ${businessId}/${doc.ncf_type}:`, error);
+  if (seqRes.error) {
+    console.error(`load ncf_sequences failed for ${businessId}/${doc.ncf_type}:`, seqRes.error);
     return null;
   }
-  const rows = (data ?? []) as Array<{
-    range_start: number;
-    range_end: number;
-    expiration_date: string | null;
-    is_active: boolean | null;
-  }>;
-  if (rows.length === 0) return null;
+  if (trRes.error) {
+    // Sin la tabla (migracion sin aplicar) no hay historial: solo la fila.
+    console.warn(`load ncf_sequence_tranches failed for ${businessId}/${doc.ncf_type}:`, trRes.error.message);
+  }
+  return pickSequenceDueDate(
+    (seqRes.data ?? []) as SequenceDueDateRow[],
+    trRes.error ? [] : (trRes.data ?? []) as SequenceDueDateRow[],
+    doc.ncf_number,
+  );
+}
 
-  const digits = /(\d+)$/.exec(doc.ncf_number ?? "");
-  const seq = digits ? Number(digits[1]) : NaN;
-  const covering = Number.isFinite(seq)
-    ? rows.find((r) => Number(r.range_start) <= seq && seq <= Number(r.range_end))
-    : undefined;
-  const row = covering ?? rows.find((r) => r.is_active === true) ?? rows[0];
-  const raw = row.expiration_date;
-  return raw ? String(raw).slice(0, 10) : null;
+/**
+ * `ecf_line_scope` de una nota de credito (20261118_0001). Sin la columna
+ * (migracion sin aplicar) es null: la nota se declara como siempre.
+ * `undefined` = no se pudo leer (se reintenta).
+ */
+async function loadLineScope(supabase: SupabaseClient, docId: string): Promise<string | null | undefined> {
+  const { data, error } = await supabase
+    .from("fiscal_documents")
+    .select("ecf_line_scope")
+    .eq("id", docId)
+    .maybeSingle();
+  if (error) {
+    if (error.code === "42703" || /ecf_line_scope/.test(error.message ?? "")) return null;
+    console.error("load ecf_line_scope failed:", error);
+    return undefined;
+  }
+  return (data as { ecf_line_scope: string | null } | null)?.ecf_line_scope ?? null;
 }
 
 async function loadContext(
@@ -205,6 +231,8 @@ async function loadContext(
     sender: Sender;
     items: OrderItem[];
     modifiedDoc: ModifiedDocumentRef | null;
+    /** Compras (E41) y gastos menores (E43): sus lineas, con las retenciones. */
+    expenseLines: ExpenseLine[];
   } | null
 > {
   const [docRes, settingsRes, fiscalSettingsRes, businessRes] = await Promise.all([
@@ -216,7 +244,7 @@ async function loadContext(
         // este select haria que PostgREST tumbe la emision de TODAS las
         // facturas si la funcion se despliega antes que su migracion. Se leen
         // aparte, solo cuando el documento es una nota.
-        "id, business_id, order_id, ncf_type, ncf_number, customer_rnc, customer_name, customer_address, subtotal, discount, tax_exempt, taxable_amount, itbis_amount, service_fee, tip, total, is_electronic, status, alanube_document_id, issued_at, idempotency_key, related_document_id",
+        "id, business_id, order_id, check_id, ncf_type, ncf_number, customer_rnc, customer_name, customer_address, subtotal, discount, tax_exempt, taxable_amount, itbis_amount, service_fee, tip, total, is_electronic, status, alanube_document_id, issued_at, idempotency_key, related_document_id",
       )
       .eq("id", outbox.fiscal_document_id)
       .single(),
@@ -272,8 +300,82 @@ async function loadContext(
 
   const doc = docRes.data as FiscalDocument;
 
+  // Nota CORRECTIVA (20261118_0001, ecf_line_scope = 'excess_of_related'):
+  // resta lo que un e-CF de subcuenta declaro de mas, o sea las lineas de su
+  // orden que NO son de su subcuenta, no anuladas (lo mismo que entro de mas).
+  // La nota no guarda order_id ni check_id (idx_fd_unique_active_per_scope
+  // admite un solo comprobante activo por subcuenta): se toman del original.
+  let excessOfCheckId: string | null = null;
+  if (isCreditNoteType(doc.ncf_type)) {
+    const lineScope = await loadLineScope(supabase, doc.id);
+    if (lineScope === undefined) return null;
+    if (lineScope === "excess_of_related") {
+      if (!doc.related_document_id) {
+        console.error(`excess note ${doc.id}: sin related_document_id`);
+        return null;
+      }
+      const { data: refRow, error: refErr } = await supabase
+        .from("fiscal_documents")
+        .select("order_id, check_id")
+        .eq("id", doc.related_document_id)
+        .maybeSingle();
+      if (refErr) {
+        console.error("load corrected document scope failed:", refErr);
+        return null;
+      }
+      const ref = refRow as { order_id: string | null; check_id: string | null } | null;
+      if (!ref?.order_id || !ref.check_id) {
+        console.error(`excess note ${doc.id}: el comprobante corregido no es de subcuenta`);
+        return null;
+      }
+      doc.order_id = ref.order_id; // solo en memoria: para las lineas y el desglose
+      excessOfCheckId = ref.check_id;
+    }
+  }
+
   let items: OrderItem[] = [];
-  if (isDebitNoteType(doc.ncf_type)) {
+  let expenseLines: ExpenseLine[] = [];
+  if (isExpenseDocumentType(doc.ncf_type)) {
+    // Compras / gastos menores (20261116_0006): sin orden. Lineas, retenciones y
+    // tipo de pago en su propia consulta: son columnas nuevas, y pedirlas en el
+    // select de arriba tumbaria TODAS las facturas si la funcion se despliega
+    // antes que la migracion.
+    const [linesRes, payRes] = await Promise.all([
+      supabase
+        .from("fiscal_document_items")
+        .select("id, product_name, quantity, unit_price, tax_rate, tax_amount, total, good_service, itbis_withheld, isr_withheld")
+        .eq("document_id", doc.id)
+        .order("id", { ascending: true }),
+      supabase
+        .from("fiscal_documents")
+        .select("payment_type, itbis_withheld, isr_withheld")
+        .eq("id", doc.id)
+        .maybeSingle(),
+    ]);
+    if (linesRes.error || payRes.error) {
+      console.error("load expense document lines failed:", linesRes.error ?? payRes.error);
+      return null;
+    }
+    const pay = (payRes.data ?? {}) as Record<string, unknown>;
+    doc.payment_type = pay.payment_type == null ? null : Number(pay.payment_type);
+    doc.itbis_withheld = Number(pay.itbis_withheld ?? 0);
+    doc.isr_withheld = Number(pay.isr_withheld ?? 0);
+    expenseLines = ((linesRes.data ?? []) as Array<Record<string, unknown>>).map((l) => {
+      const tax = Number(l.tax_amount ?? 0);
+      return {
+        name: (l.product_name as string | null) ?? "Concepto",
+        quantity: Number(l.quantity ?? 1),
+        unitPrice: Number(l.unit_price ?? 0),
+        // La base guardada: total de la linea menos su ITBIS.
+        amount: Math.round((Number(l.total ?? 0) - tax) * 100) / 100,
+        itbisRate: Number(l.tax_rate ?? 0),
+        itbis: tax,
+        goodService: Number(l.good_service ?? 1),
+        itbisWithheld: Number(l.itbis_withheld ?? 0),
+        isrWithheld: Number(l.isr_withheld ?? 0),
+      };
+    });
+  } else if (isDebitNoteType(doc.ncf_type)) {
     // Nota de debito (20261116_0003): declara SOLO el cargo, que vive en
     // fiscal_document_items. Las lineas de la orden ya las declaro el original.
     const { data: lineRows, error: linesErr } = await supabase
@@ -301,19 +403,45 @@ async function loadContext(
       };
     });
   } else if (doc.order_id) {
+    // Cuenta dividida: el comprobante de una subcuenta declara SOLO las lineas
+    // de esa subcuenta (order_items.check_id, el mismo criterio que
+    // calculate_check_totals). Antes se cargaba la orden entera y el E31 de
+    // una subcuenta declaraba la mesa completa (Penda E310000000008, 15-nov:
+    // cobro 3,548.16, DGII 6,630.08). La nota de una subcuenta hereda la
+    // subcuenta del comprobante que modifica.
+    let scopeCheckId: string | null = excessOfCheckId ? null : (doc.check_id ?? null);
+    if (!excessOfCheckId && !scopeCheckId && isNoteType(doc.ncf_type) && doc.related_document_id) {
+      const { data: refScope, error: refScopeErr } = await supabase
+        .from("fiscal_documents")
+        .select("check_id")
+        .eq("id", doc.related_document_id)
+        .maybeSingle();
+      if (refScopeErr) {
+        console.error("load referenced document check failed:", refScopeErr);
+        return null;
+      }
+      scopeCheckId = (refScope as { check_id: string | null } | null)?.check_id ?? null;
+    }
+
     let query = supabase
       .from("order_items")
       .select(
         "id, product_id, product_name, sku, quantity, unit_price, tax_rate, tax, subtotal, discounts",
       )
       .eq("order_id", doc.order_id);
+    if (excessOfCheckId) {
+      query = query.or(`check_id.is.null,check_id.neq.${excessOfCheckId}`);
+    } else if (scopeCheckId) {
+      query = query.eq("check_id", scopeCheckId);
+    }
 
     // Un item anulado no se vendio: declararlo a DGII es sobre-facturar.
     // EXCEPCION: la nota de credito. Anular la venta es justo lo que puso los
     // items en 'void', asi que ese filtro dejaria la nota sin una sola linea
     // (Alanube exige entre 1 y 1000). La nota declara lo mismo que declaro el
-    // comprobante que anula.
-    if (!isCreditNoteType(doc.ncf_type)) {
+    // comprobante que anula. La correctiva SI filtra: el e-CF original tampoco
+    // declaro las anuladas.
+    if (!isCreditNoteType(doc.ncf_type) || excessOfCheckId) {
       query = query.neq("status", "void");
     }
 
@@ -324,6 +452,12 @@ async function loadContext(
       return null;
     }
     items = (itemRows ?? []) as OrderItem[];
+    // Una correctiva sin lineas de mas no se manda: «Venta general» por el
+    // total no es lo que se declaro de mas.
+    if (excessOfCheckId && items.length === 0) {
+      console.error(`excess note ${doc.id}: la orden ya no tiene lineas fuera de la subcuenta`);
+      return null;
+    }
   }
 
   // Datos propios de las notas (credito y debito), en su propia consulta por
@@ -366,7 +500,7 @@ async function loadContext(
     }
   }
 
-  return { doc, settings: settingsRes.data as Settings, sender, items, modifiedDoc };
+  return { doc, settings: settingsRes.data as Settings, sender, items, modifiedDoc, expenseLines };
 }
 
 async function submitOne(
@@ -378,7 +512,7 @@ async function submitOne(
   if (!ctx) {
     return { ok: false, outcome: "dead", error: "context load failed" };
   }
-  const { doc, settings, sender, items, modifiedDoc } = ctx;
+  const { doc, settings, sender, items, modifiedDoc, expenseLines } = ctx;
 
   if (doc.alanube_document_id) {
     console.log(`doc ${doc.id} already submitted (alanube_id=${doc.alanube_document_id})`);
@@ -453,20 +587,40 @@ async function submitOne(
     };
   }
 
+  // Subcuenta sin lineas: nunca se declara la orden entera en su lugar (eso
+  // era el error). Queda en la cola con el motivo, para revisarla.
+  if (doc.check_id && !isDebitNoteType(doc.ncf_type) && !isExpenseDocumentType(doc.ncf_type) && items.length === 0) {
+    return {
+      ok: false,
+      outcome: "retry",
+      error: `La subcuenta ${doc.check_id} no tiene lineas en order_items: no se declara la orden entera.`,
+    };
+  }
+
+  // Compras / gasto menor sin lineas: igual que la nota de debito, se
+  // insertan en la misma transaccion, asi que es reintentable.
+  if (isExpenseDocumentType(doc.ncf_type) && expenseLines.length === 0) {
+    return {
+      ok: false,
+      outcome: "retry",
+      error: "El comprobante no tiene lineas (fiscal_document_items).",
+    };
+  }
+
   // La nota de debito no tiene desglose de impuestos de la orden: sus montos
   // salen de la propia nota (taxable_amount, itbis_amount, tax_exempt).
-  const ecfBreakdown = isDebitNoteType(doc.ncf_type)
-    ? null
-    : await computeEcfBreakdown(supabase, doc.order_id, items);
-  const payload = buildAlanubePayload(
-    doc,
-    sender,
-    items,
-    ecfBreakdown,
-    settings.alanube_company_id,
-    sequenceDueDate,
-    modifiedDoc,
-  );
+  // Compras y gastos menores tienen su propio esquema en Alanube.
+  const payload = isExpenseDocumentType(doc.ncf_type)
+    ? buildExpenseDocumentPayload(doc, sender, expenseLines, settings.alanube_company_id, sequenceDueDate)
+    : buildAlanubePayload(
+      doc,
+      sender,
+      items,
+      isDebitNoteType(doc.ncf_type) ? null : await computeEcfBreakdown(supabase, doc.order_id, items),
+      settings.alanube_company_id,
+      sequenceDueDate,
+      modifiedDoc,
+    );
   const idemKey = doc.idempotency_key ?? doc.id;
 
   // T07: se guarda ANTES del POST. Si este proceso muere después, el reclamo

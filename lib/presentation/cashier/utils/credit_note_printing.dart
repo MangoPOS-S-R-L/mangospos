@@ -22,6 +22,7 @@ import '../../../core/currency/business_currency.dart';
 import '../../../data/models/printing.dart';
 import '../../../services/printing/credit_note_ticket.dart';
 import '../../../services/printing/debit_note_ticket.dart';
+import '../../../services/printing/expense_document_ticket.dart';
 import '../../../services/printing/qr_esc_pos_builder.dart';
 import '../../../services/session/session_controller.dart';
 import '../../printing/widgets/ticket_preview_dialog.dart';
@@ -112,6 +113,49 @@ class CreditNotePrinting {
         ),
   );
 
+  /// Imprime un comprobante de compras (E41/B11) o de gastos menores
+  /// (E43/B13) con sus líneas y lo retenido (20261116_0006). No lanza.
+  static Future<bool> printExpenseThermal(
+    BuildContext context,
+    WidgetRef ref, {
+    required FiscalDocument doc,
+    required List<ExpenseTicketLine> lines,
+    required bool onCredit,
+    required double itbisWithheld,
+    required double isrWithheld,
+    bool isReprint = false,
+  }) {
+    final purchase = ExpenseDocumentTicket.isPurchaseType(doc.ncfType);
+    return _print(
+      context,
+      ref,
+      note: doc,
+      isReprint: isReprint,
+      label: purchase ? 'comprobante de compras' : 'comprobante de gasto menor',
+      kind: purchase ? 'purchase_document' : 'minor_expense',
+      idempotencyPrefix: purchase ? 'comprobante-compras' : 'gasto-menor',
+      screenSubtitle: purchase ? doc.customerName : 'Gastos menores',
+      build: (header, currency, paperWidth, qrBytes, cashier) =>
+          ExpenseDocumentTicket.build(
+            doc: doc,
+            lines: lines,
+            onCredit: onCredit,
+            itbisWithheld: itbisWithheld,
+            isrWithheld: isrWithheld,
+            businessName: header.name,
+            businessBranch: header.branch,
+            businessAddress: header.address,
+            businessPhone: header.phone,
+            businessRnc: header.rnc,
+            currency: currency,
+            paperWidth: paperWidth,
+            isReprint: isReprint,
+            cashierName: cashier,
+            qrBytes: qrBytes,
+          ),
+    );
+  }
+
   static Future<bool> _print(
     BuildContext context,
     WidgetRef ref, {
@@ -196,7 +240,7 @@ class CreditNotePrinting {
       return true;
     } catch (e) {
       messenger?.showAppSnackBar(
-        SnackBar(content: Text('La $label no se pudo imprimir: $e')),
+        SnackBar(content: Text('No se pudo imprimir ($label): $e')),
       );
       return false;
     }

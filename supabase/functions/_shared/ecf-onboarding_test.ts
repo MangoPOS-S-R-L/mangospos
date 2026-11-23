@@ -19,6 +19,8 @@ import {
   validateEnablingXml,
   validateRequestContact,
   validateRequestDetails,
+  validateBusinessAddress,
+  validateSplitInput,
   validateTaxpayer,
 } from "./ecf-onboarding.ts";
 
@@ -250,6 +252,16 @@ Deno.test("secuencia: E32 va sin vencimiento (la DGII pone N/A)", () => {
 
 Deno.test("secuencia: E34 tampoco exige vencimiento", () => {
   assert(planSequenceWrite({ ncf_type: "E34", range_start: 1, range_end: 50 }, null, TODAY).ok);
+});
+
+Deno.test("secuencia: E41 compras y E43 gastos menores se cargan, con vencimiento", () => {
+  for (const t of ["E41", "E43"]) {
+    assertEquals(errorsOf(planSequenceWrite({ ncf_type: t, range_start: 1, range_end: 50 }, null, TODAY)).length, 1, t);
+    assert(
+      planSequenceWrite({ ncf_type: t, range_start: 1, range_end: 50, expiration_date: "2027-12-31" }, null, TODAY).ok,
+      t,
+    );
+  }
 });
 
 Deno.test("secuencia: autorizacion vencida", () => {
@@ -554,4 +566,64 @@ Deno.test("companyShareConflict: las sucursales de MangoPOS comparten la empresa
   // Una solicitud de otra app no comparte con nadie.
   assertEquals(companyShareConflict([a], ext), a);
   assertEquals(companyShareConflict([ext], ext), null);
+});
+
+Deno.test("direccion del local: limpia, minima y con el tope de Alanube", () => {
+  const ok = validateBusinessAddress("  Av. Juan Pablo Duarte,\r\n  Agora Santiago   Center ");
+  assert(ok.ok);
+  if (ok.ok) assertEquals(ok.value, "Av. Juan Pablo Duarte, Agora Santiago Center");
+  assertEquals(validateBusinessAddress("").ok, false);
+  assertEquals(validateBusinessAddress(null).ok, false);
+  assertEquals(validateBusinessAddress("C/1").ok, false);
+  assertEquals(validateBusinessAddress("x".repeat(101)).ok, false);
+  assert(validateBusinessAddress("x".repeat(100)).ok);
+});
+
+
+// ── Repartir una autorizacion (20261116_0007) ──────────────────────────────
+
+const A = "00000000-0000-0000-0000-0000000000a1";
+const B = "00000000-0000-0000-0000-0000000000B1";
+
+Deno.test("validateSplitInput: reparto valido, normaliza tipo e ids", () => {
+  const r = validateSplitInput({
+    ncf_type: " e32 ",
+    range_start: 10001,
+    range_end: 20000,
+    expiration_date: "2027-12-31",
+    authorization_number: " AUT-1 ",
+    allocations: [{ business_id: A, quantity: 6000 }, { business_id: B, quantity: 4000 }],
+  }, TODAY);
+  assert(r.ok);
+  assertEquals(r.value.ncfType, "E32");
+  assertEquals(r.value.authorization, "AUT-1");
+  assertEquals(r.value.allocations[1].business_id, B.toLowerCase());
+});
+
+Deno.test("validateSplitInput: E32 sin vencimiento vale; E31 no (145)", () => {
+  const base = { range_start: 1, range_end: 10, allocations: [{ business_id: A, quantity: 10 }] };
+  assert(validateSplitInput({ ...base, ncf_type: "E32" }, TODAY).ok);
+  assert(errorsOf(validateSplitInput({ ...base, ncf_type: "E31" }, TODAY))[0].includes("145"));
+});
+
+Deno.test("validateSplitInput: rechaza suma de mas, todo en 0, repetidas y cantidades rotas", () => {
+  const v = (allocations: Array<{ business_id: string; quantity: number }>) =>
+    errorsOf(validateSplitInput({ ncf_type: "E32", range_start: 1, range_end: 10, allocations }, TODAY)).join(" ");
+  assert(v([{ business_id: A, quantity: 6 }, { business_id: B, quantity: 5 }]).includes("suma 11"));
+  assert(v([{ business_id: A, quantity: 0 }]).includes("ninguna sucursal"));
+  assert(v([{ business_id: A, quantity: 1 }, { business_id: A.toUpperCase(), quantity: 1 }]).includes("dos veces"));
+  assert(v([{ business_id: A, quantity: 1.5 }]).includes("cantidad entera"));
+  assert(v([{ business_id: "x", quantity: 1 }]).includes("cantidad entera"));
+  assert(v([]).includes("Falta decir"));
+});
+
+Deno.test("validateSplitInput: rango, tipo y vencimiento", () => {
+  const one = [{ business_id: A, quantity: 1 }];
+  assert(errorsOf(validateSplitInput({ ncf_type: "B02", range_start: 1, range_end: 1, allocations: one }, TODAY))
+    .some((e) => e.includes("no soportado")));
+  assert(errorsOf(validateSplitInput({ ncf_type: "E32", range_start: 10, range_end: 5, allocations: one }, TODAY))
+    .some((e) => e.includes("rango autorizado")));
+  assert(errorsOf(validateSplitInput({
+    ncf_type: "E32", range_start: 1, range_end: 5, expiration_date: "2026-01-01", allocations: one,
+  }, TODAY)).some((e) => e.includes("vencio")));
 });

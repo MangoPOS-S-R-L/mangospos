@@ -59,6 +59,8 @@ class PaymentState extends Equatable {
 
   // ── Nota de venta (documento NO fiscal) ──
   final bool salesNoteEnabled;
+  final int salesNoteLimit;
+  final int salesNoteCount;
 
   /// Disponible únicamente para consumidor final en efectivo bajo el límite.
   final bool salesNoteAvailable;
@@ -109,6 +111,8 @@ class PaymentState extends Equatable {
     this.selectedNcfType,
     this.ecfEnabled = false,
     this.salesNoteEnabled = false,
+    this.salesNoteLimit = 3,
+    this.salesNoteCount = 0,
     this.salesNoteAvailable = false,
     this.salesNoteSelected = false,
     this.salesNote,
@@ -144,6 +148,8 @@ class PaymentState extends Equatable {
     bool clearNcfType = false,
     bool? ecfEnabled,
     bool? salesNoteEnabled,
+    int? salesNoteLimit,
+    int? salesNoteCount,
     bool? salesNoteAvailable,
     bool? salesNoteSelected,
     SalesNote? salesNote,
@@ -181,6 +187,8 @@ class PaymentState extends Equatable {
           : (selectedNcfType ?? this.selectedNcfType),
       ecfEnabled: ecfEnabled ?? this.ecfEnabled,
       salesNoteEnabled: salesNoteEnabled ?? this.salesNoteEnabled,
+      salesNoteLimit: salesNoteLimit ?? this.salesNoteLimit,
+      salesNoteCount: salesNoteCount ?? this.salesNoteCount,
       salesNoteAvailable: salesNoteAvailable ?? this.salesNoteAvailable,
       salesNoteSelected: salesNoteSelected ?? this.salesNoteSelected,
       salesNote: salesNote ?? this.salesNote,
@@ -298,6 +306,8 @@ class PaymentState extends Equatable {
     selectedNcfType,
     ecfEnabled,
     salesNoteEnabled,
+    salesNoteLimit,
+    salesNoteCount,
     salesNoteAvailable,
     salesNoteSelected,
     salesNote,

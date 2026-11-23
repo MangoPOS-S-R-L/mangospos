@@ -16,6 +16,7 @@ import '../../../data/models/bank_account.dart';
 import '../../../data/models/payment_models.dart';
 import '../../../data/models/sales_models.dart';
 import '../../../data/models/sales_note.dart';
+import '../../../core/fiscal/sales_note_policy.dart';
 import '../../../core/fiscal/ncf_types.dart';
 import '../../../data/repositories/credits_repository.dart';
 import '../../../data/utils/business_id_resolver.dart';
@@ -606,12 +607,15 @@ class _PaymentModalState extends ConsumerState<PaymentModal> {
   /// Hay algo que elegir cuando el negocio tiene más de un tipo de NCF, o
   /// cuando la nota de venta está prendida (aunque haya un solo NCF: elegir
   /// entre factura y nota de venta ya es una decisión).
+  /// Hay algo que elegir cuando el negocio tiene más de un tipo de NCF, o
+  /// cuando la nota de venta está disponible para este cobro.
   bool _showFiscalSelector(PaymentState state) =>
-      state.availableNcfTypes.length > 1 || state.salesNoteEnabled;
+      state.availableNcfTypes.length > 1 || state.salesNoteAvailable;
 
   /// Selector de tipo de documento: comprobantes fiscales (B02 / E32 / E31 /
-  /// etc.) y, si el negocio la tiene prendida, la NOTA DE VENTA — documento
-  /// numerado propio, sin valor fiscal, que no consume NCF.
+  /// etc.) y, si el negocio la tiene prendida y el cobro califica (efectivo +
+  /// consumidor final), la NOTA DE VENTA — documento numerado propio, sin valor
+  /// fiscal, que no consume NCF.
   ///
   /// Si el tipo seleccionado requiere RNC del comprador (E31/E33/E34/B01),
   /// muestra inline los campos de RNC y Razón Social con validación.
@@ -657,6 +661,19 @@ class _PaymentModalState extends ConsumerState<PaymentModal> {
               ),
           ],
         ),
+        if (state.salesNoteEnabled &&
+            state.isCashPayment &&
+            SalesNotePolicy.isConsumerFinal(state.selectedNcfType)) ...[
+          const SizedBox(height: AppSpacing.sm),
+          Text(
+            state.salesNoteCount >= state.salesNoteLimit
+                ? 'Límite de ${state.salesNoteLimit} notas alcanzado. '
+                      'Esta venta corresponde a factura con comprobante.'
+                : 'Notas de venta utilizadas: ${state.salesNoteCount} de '
+                      '${state.salesNoteLimit}. Después corresponde una factura.',
+            style: TextStyle(fontSize: 12, color: AppColors.mutedForeground),
+          ),
+        ],
         if (state.salesNoteSelected) ...[
           const SizedBox(height: AppSpacing.sm),
           Row(
@@ -1206,81 +1223,81 @@ class _NcfTypeButton extends StatelessWidget {
       onTap: onTap,
       borderRadius: BorderRadius.circular(AppRadius.md),
       child: AnimatedContainer(
-        duration: const Duration(milliseconds: 200),
-        constraints: const BoxConstraints(minWidth: 130),
-        padding: const EdgeInsets.symmetric(
-          horizontal: AppSpacing.md,
-          vertical: AppSpacing.sm,
-        ),
-        decoration: BoxDecoration(
-          color: isSelected ? AppColors.primaryBg : AppColors.card,
-          borderRadius: BorderRadius.circular(AppRadius.md),
-          border: Border.all(
-            color: isSelected ? AppColors.primary : AppColors.border,
-            width: isSelected ? 2 : 1.5,
+          duration: const Duration(milliseconds: 200),
+          constraints: const BoxConstraints(minWidth: 130),
+          padding: const EdgeInsets.symmetric(
+            horizontal: AppSpacing.md,
+            vertical: AppSpacing.sm,
           ),
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 4,
-                    vertical: 1,
-                  ),
-                  decoration: BoxDecoration(
-                    color: _isElectronic
-                        ? AppColors.primary.withValues(alpha: 0.15)
-                        : AppColors.mutedForeground.withValues(alpha: 0.15),
-                    borderRadius: BorderRadius.circular(3),
-                  ),
-                  child: Text(
-                    isSalesNote
-                        ? 'NO FISCAL'
-                        : (_isElectronic ? 'e-CF' : 'FÍSICO'),
-                    style: TextStyle(
-                      fontSize: 9,
-                      fontWeight: FontWeight.bold,
+          decoration: BoxDecoration(
+            color: isSelected ? AppColors.primaryBg : AppColors.card,
+            borderRadius: BorderRadius.circular(AppRadius.md),
+            border: Border.all(
+              color: isSelected ? AppColors.primary : AppColors.border,
+              width: isSelected ? 2 : 1.5,
+            ),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 4,
+                      vertical: 1,
+                    ),
+                    decoration: BoxDecoration(
                       color: _isElectronic
+                          ? AppColors.primary.withValues(alpha: 0.15)
+                          : AppColors.mutedForeground.withValues(alpha: 0.15),
+                      borderRadius: BorderRadius.circular(3),
+                    ),
+                    child: Text(
+                      isSalesNote
+                          ? 'NO FISCAL'
+                          : (_isElectronic ? 'e-CF' : 'FÍSICO'),
+                      style: TextStyle(
+                        fontSize: 9,
+                        fontWeight: FontWeight.bold,
+                        color: _isElectronic
+                            ? AppColors.primary
+                            : AppColors.mutedForeground,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Text(
+                    code,
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                      color: isSelected
                           ? AppColors.primary
                           : AppColors.mutedForeground,
                     ),
                   ),
-                ),
-                const SizedBox(width: 6),
-                Text(
-                  code,
-                  style: TextStyle(
-                    fontSize: 11,
-                    fontWeight: FontWeight.w600,
-                    color: isSelected
-                        ? AppColors.primary
-                        : AppColors.mutedForeground,
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 2),
-            Text(
-              label,
-              style: TextStyle(
-                fontSize: 13,
-                fontWeight: isSelected ? FontWeight.w700 : FontWeight.w500,
-                color: isSelected
-                    ? AppColors.primary
-                    : AppColors.foreground,
+                ],
               ),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-            ),
-          ],
+              const SizedBox(height: 2),
+              Text(
+                label,
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: isSelected ? FontWeight.w700 : FontWeight.w500,
+                  color: isSelected
+                      ? AppColors.primary
+                      : AppColors.foreground,
+                ),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ],
+          ),
         ),
-      ),
-    );
+      );
   }
 }
 

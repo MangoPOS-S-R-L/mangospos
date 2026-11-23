@@ -1425,6 +1425,40 @@ class PurchasesRepository {
     );
   }
 
+  /// Lo que hace falta para emitir el comprobante de compras (E41/B11) de una
+  /// orden: nombre y RNC/cédula del proveedor, y si la compra quedó a crédito
+  /// (tiene cuenta por pagar). Best-effort: lo que no cargue se escribe a mano
+  /// en el diálogo.
+  Future<({String? supplierName, String? supplierRnc, bool onCredit})>
+  purchaseDocumentInfo({
+    required String orderId,
+    required String supplierId,
+  }) async {
+    String? name;
+    String? rnc;
+    var onCredit = false;
+    if (supplierId.isNotEmpty) {
+      try {
+        final row = await _client
+            .from('suppliers')
+            .select('name, rnc')
+            .eq('id', supplierId)
+            .maybeSingle();
+        name = row?['name']?.toString();
+        rnc = row?['rnc']?.toString();
+      } catch (_) {}
+    }
+    try {
+      final credits = await _client
+          .from('supplier_credits')
+          .select('id')
+          .eq('purchase_order_id', orderId)
+          .limit(1);
+      onCredit = (credits as List).isNotEmpty;
+    } catch (_) {}
+    return (supplierName: name, supplierRnc: rnc, onCredit: onCredit);
+  }
+
   /// Estados en los que una orden todavía admite mercancía. `received` y
   /// `cancelled` quedan fuera: la primera ya cerró, la segunda no debería
   /// recibir nada.

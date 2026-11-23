@@ -102,7 +102,10 @@ void main() {
       expect(canUseNcfType('E46'), isFalse);
       // Nota de débito: se envía desde 20261116_0003.
       expect(canUseNcfType('E33'), isTrue);
-      expect(canUseNcfType('E41'), isFalse);
+      // Compras y gastos menores: se envían desde 20261116_0006.
+      expect(canUseNcfType('E41'), isTrue);
+      expect(canUseNcfType('E43'), isTrue);
+      expect(canUseNcfType('E47'), isFalse);
       expect(canUseNcfType('E34'), isTrue);
       expect(canUseNcfType('E45'), isTrue);
       expect(canUseNcfType('B13'), isTrue);
@@ -140,7 +143,45 @@ void main() {
       expect(ncfTypeUsageHint('E33'), contains('notas de débito'));
       expect(ncfTypeUsageHint('B03'), contains('notas de débito'));
       expect(ncfTypeUsageHint('E46'), contains('todavía no'));
-      expect(ncfTypeUsageHint('B11'), contains('No sale en el cobro'));
+      expect(ncfTypeUsageHint('B11'), contains('Comprobante de compras'));
+      expect(ncfTypeUsageHint('E43'), contains('Gastos menores'));
+      expect(ncfTypeUsageHint('B12'), contains('No sale en el cobro'));
+    });
+
+    test('compras y gastos: no son ventas', () {
+      for (final code in ['B11', 'E41', 'B13', 'E43', 'B17', 'E47', '41']) {
+        expect(isExpenseNcfType(code), isTrue, reason: code);
+        expect(isSaleNcfType(code), isFalse, reason: code);
+      }
+      for (final code in ['B01', 'E32', 'E33', 'E34', 'B12', null]) {
+        expect(isExpenseNcfType(code), isFalse, reason: '$code');
+      }
+    });
+  });
+
+  group('negocio electrónico: no ofrecer papel (20261118_0002)', () {
+    test('cada tipo de venta en papel tiene su e-CF; B16 y lo demás no', () {
+      expect(electronicTwinOfPaperSale('01'), 'E31');
+      expect(electronicTwinOfPaperSale('B02'), 'E32');
+      expect(electronicTwinOfPaperSale('14'), 'E44');
+      expect(electronicTwinOfPaperSale('B15'), 'E45');
+      expect(electronicTwinOfPaperSale('B16'), isNull);
+      expect(electronicTwinOfPaperSale('E32'), isNull);
+      expect(electronicTwinOfPaperSale('B04'), isNull);
+    });
+
+    test('con E31/E32 activos, B01/B02 no se ofrecen; sin el e-CF, sí', () {
+      const ecf = ['B01', 'B02', 'B04', 'E31', 'E32', 'E34'];
+      expect(offeredSaleNcfType('B01', ecf), isFalse);
+      expect(offeredSaleNcfType('02', ecf), isFalse);
+      expect(offeredSaleNcfType('E31', ecf), isTrue);
+      expect(offeredSaleNcfType('32', ecf), isTrue);
+      // Notas: nunca al cobrar.
+      expect(offeredSaleNcfType('B04', ecf), isFalse);
+      expect(offeredSaleNcfType('E34', ecf), isFalse);
+      // Negocio en papel (o sin el e-CF de ese tipo): el B sigue.
+      expect(offeredSaleNcfType('B01', ['B01', 'B02']), isTrue);
+      expect(offeredSaleNcfType('B15', ['B15', 'E31', 'E32']), isTrue);
     });
   });
 }

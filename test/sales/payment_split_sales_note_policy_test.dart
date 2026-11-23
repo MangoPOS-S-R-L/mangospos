@@ -127,6 +127,8 @@ void main() {
   )
   model({
     String fiscalType = 'B02',
+    int limit = 3,
+    int count = 0,
     bool enabled = true,
     _Sales? sales,
     String? checkId,
@@ -141,7 +143,11 @@ void main() {
             initialize: false,
             fiscalType: fiscalType,
             checkId: checkId,
-            salesNotePolicy: SalesNotePolicy(enabled: enabled),
+            salesNotePolicy: SalesNotePolicy(
+              enabled: enabled,
+              notesBeforeInvoice: limit,
+              currentCount: count,
+            ),
             sessionResolver: ({bool skipLocal = false}) async => 'session',
             connectionStatus: () => true,
           ),
@@ -153,15 +159,18 @@ void main() {
     return (container.read(provider.notifier), container, provider);
   }
 
-  test('cash consumer final offers the note but never selects it', () {
-    final (vm, container, provider) = model();
+  test('cash consumer final defaults to notes until the configured quota', () {
+    final (vm, container, provider) = model(limit: 5, count: 4);
     expect(container.read(provider).salesNoteAvailable, isTrue);
-    expect(container.read(provider).salesNoteSelected, isFalse);
-    // Sin cupo: el cajero la puede elegir en cada cobro.
-    vm.setSalesNote(true);
     expect(container.read(provider).salesNoteSelected, isTrue);
-    vm.setSalesNote(false);
-    expect(container.read(provider).salesNoteSelected, isFalse);
+    expect(vm.salesNoteCycleMessage, contains('4 de 5'));
+
+    final (dueVm, dueContainer, dueProvider) = model(limit: 5, count: 5);
+    expect(dueContainer.read(dueProvider).salesNoteAvailable, isFalse);
+    expect(dueContainer.read(dueProvider).salesNoteSelected, isFalse);
+    dueVm.setSalesNote(true);
+    expect(dueContainer.read(dueProvider).salesNoteSelected, isFalse);
+    expect(dueVm.salesNoteCycleMessage, contains('Este cobro será factura'));
   });
 
   test('credit fiscal and disabled businesses always choose invoice', () {
@@ -188,9 +197,8 @@ void main() {
       expect(container.read(provider).salesNoteAvailable, isFalse);
       expect(container.read(provider).salesNoteSelected, isFalse);
       vm.setMethod(PaymentMethodType.cash, presetRemaining: false);
-      // Vuelve a estar disponible, pero no se elige sola.
       expect(container.read(provider).salesNoteAvailable, isTrue);
-      expect(container.read(provider).salesNoteSelected, isFalse);
+      expect(container.read(provider).salesNoteSelected, isTrue);
     }
 
     vm.setSalesNote(true);
@@ -205,8 +213,7 @@ void main() {
     vm.setMethod(PaymentMethodType.cash);
     vm.removeTransaction(cardId);
     expect(container.read(provider).salesNoteAvailable, isTrue);
-    expect(container.read(provider).salesNoteSelected, isFalse);
-    vm.setSalesNote(true);
+    expect(container.read(provider).salesNoteSelected, isTrue);
     vm.addTransaction();
     // Changing the active tab after fully loading cash does not change the
     // methods of the actual payment plan.
@@ -264,7 +271,7 @@ void main() {
   });
 
   for (final width in [500.0, 1400.0]) {
-    testWidgets('notes disappear on card at screen width $width', (
+    testWidgets('note stays visible but blocked on card at screen width $width', (
       tester,
     ) async {
       tester.view.physicalSize = Size(width, 1000);
@@ -306,7 +313,18 @@ void main() {
       expect(find.text('Nota de venta'), findsOneWidget);
       vm.setMethod(PaymentMethodType.card);
       await tester.pumpAndSettle();
-      expect(find.text('Nota de venta'), findsNothing);
+      // Con tarjeta la opción se sigue viendo, apagada y con el motivo.
+      expect(find.text('Nota de venta'), findsOneWidget);
+      expect(
+        find.text('La nota de venta es solo para cobros todo en efectivo.'),
+        findsOneWidget,
+      );
+      await tester.tap(find.text('Nota de venta'));
+      await tester.pumpAndSettle();
+      final container = ProviderScope.containerOf(
+        tester.element(find.byType(PaymentSplitDialog)),
+      );
+      expect(container.read(paymentSplitProvider(key)).salesNoteSelected, isFalse);
       expect(tester.takeException(), isNull);
     });
   }

@@ -270,7 +270,11 @@ class PaymentViewModel extends StateNotifier<PaymentState> {
         final features = await _ref
             .read(posSettingsRepositoryProvider)
             .getBusinessFeatures(businessId);
-        _salesNotePolicy = SalesNotePolicy(enabled: features.salesNoteEnabled);
+        _salesNotePolicy = SalesNotePolicy(
+          enabled: features.salesNoteEnabled,
+          notesBeforeInvoice: features.salesNoteLimit,
+          currentCount: features.salesNoteCount,
+        );
       } catch (_) {}
 
       // Si estamos cobrando una sub-cuenta y el cajero asignó cliente/NCF
@@ -315,6 +319,8 @@ class PaymentViewModel extends StateNotifier<PaymentState> {
         availableNcfTypes: availableNcfTypes,
         selectedNcfType: prefilledNcfType ?? (ecfEnabled ? 'E32' : 'B02'),
         salesNoteEnabled: _salesNotePolicy.enabled,
+        salesNoteLimit: _salesNotePolicy.notesBeforeInvoice,
+        salesNoteCount: _salesNotePolicy.currentCount,
         salesNoteAvailable: false,
         salesNoteSelected: false,
         customerId: prefilledCustomerId,
@@ -399,6 +405,10 @@ class PaymentViewModel extends StateNotifier<PaymentState> {
       if (current >= end) continue;
       types.add(type);
     }
+    // Negocio electrónico con secuencias de papel aún activas: el papel no se
+    // ofrece cuando está su e-CF (B01 salía al lado de E31). 20261118_0002.
+    final available = types.toList(growable: false);
+    types.removeWhere((t) => !offeredSaleNcfType(t, available));
 
     // Orden estable: B0x primero, luego E3x/E4x.
     final sortedTypes = types.toList()
@@ -530,12 +540,10 @@ class PaymentViewModel extends StateNotifier<PaymentState> {
       return;
     }
     if (state.salesNoteSelected || !state.salesNoteAvailable) return;
-    _applySalesNotePolicy(select: true);
+    _applySalesNotePolicy(selectDefault: true);
   }
 
-  /// Recalcula si la nota se puede elegir. Solo [select] (el toque del
-  /// cajero) la marca: cambiar de método o de comprobante nunca la elige sola.
-  void _applySalesNotePolicy({bool select = false}) {
+  void _applySalesNotePolicy({bool selectDefault = false}) {
     final available = _salesNotePolicy.allowsNote(
       fiscalType: state.selectedNcfType,
       paymentMethodCodes: [
@@ -545,8 +553,11 @@ class PaymentViewModel extends StateNotifier<PaymentState> {
     state = state.copyWith(
       error: state.error,
       salesNoteEnabled: _salesNotePolicy.enabled,
+      salesNoteLimit: _salesNotePolicy.notesBeforeInvoice,
+      salesNoteCount: _salesNotePolicy.currentCount,
       salesNoteAvailable: available,
-      salesNoteSelected: available && (select || state.salesNoteSelected),
+      salesNoteSelected:
+          available && (selectDefault || state.salesNoteSelected),
     );
   }
 
@@ -644,7 +655,7 @@ class PaymentViewModel extends StateNotifier<PaymentState> {
       // para forzar el clear en copyWith.
       selectedBankAccount: null,
     );
-    _applySalesNotePolicy();
+    _applySalesNotePolicy(selectDefault: true);
   }
 
   /// Selector usado por el modal cuando el método activo es

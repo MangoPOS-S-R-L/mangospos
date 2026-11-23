@@ -30,10 +30,16 @@ export interface FiscalDocument {
   alanube_document_id: string | null;
   issued_at: string | null;
   idempotency_key: string | null;
+  /** Cuenta dividida: la subcuenta que cobro este comprobante (20260513_0002). */
+  check_id?: string | null;
   /** Solo en notas de credito/debito: el comprobante que modifican. */
   related_document_id?: string | null;
   modification_code?: number | null;
   modification_reason?: string | null;
+  /** Compras/gastos menores (20261116_0006): TipoPago elegido (1 contado, 2 credito). */
+  payment_type?: number | null;
+  itbis_withheld?: number | null;
+  isr_withheld?: number | null;
 }
 
 /**
@@ -47,9 +53,52 @@ export interface ModifiedDocumentRef {
 
 /**
  * Tipos que llevan `sequenceDueDate`. E32 y la nota de credito E34 NO lo
- * llevan; la nota de debito E33 SI (en Alanube es obligatorio).
+ * llevan; la nota de debito E33 SI (en Alanube es obligatorio), y tambien
+ * compras E41 y gastos menores E43.
  */
-export const TYPES_WITH_SEQUENCE_DUE_DATE = ["E31", "E33", "E44", "E45"];
+export const TYPES_WITH_SEQUENCE_DUE_DATE = ["E31", "E33", "E41", "E43", "E44", "E45"];
+
+/** Una fila de `ncf_sequences` o un tramo de `ncf_sequence_tranches`. */
+export interface SequenceDueDateRow {
+  range_start: number;
+  range_end: number;
+  expiration_date: string | null;
+  is_active?: boolean | null;
+}
+
+/**
+ * Fecha de vencimiento de la autorizacion que emitio ESE e-NCF. La DGII la
+ * valida contra la autorizacion del rango (145 si no cuadra).
+ *
+ * Con tramos en cola (20261116_0007) la fila del tipo pasa de un tramo a otro;
+ * un e-CF del tramo viejo que salga despues (cola, reintento) debe llevar la
+ * fecha de SU tramo, que queda en el historial (`retired`). Se toma el rango
+ * mas ajustado que cubre el numero (la POS guarda filas «desde 1» que cubren
+ * de mas); empate: la fila viva. Si ninguno lo cubre, la fila activa.
+ */
+export function pickSequenceDueDate(
+  sequences: SequenceDueDateRow[],
+  tranches: SequenceDueDateRow[],
+  ncfNumber: string | null | undefined,
+): string | null {
+  if (sequences.length === 0 && tranches.length === 0) return null;
+  // Solo la secuencia: sin la serie ni el tipo (E32|0000004999). Antes se
+  // leia /(\d+)$/, que se lleva el «32» y nunca cuadraba con ningun rango.
+  const digits = /^[A-Z]\d{2}(\d+)$/i.exec((ncfNumber ?? "").trim());
+  const n = digits ? Number(digits[1]) : NaN;
+  const candidates = [
+    ...sequences.map((r) => ({ r, live: true })),
+    ...tranches.map((r) => ({ r, live: false })),
+  ].filter(({ r }) => Number.isFinite(n) && Number(r.range_start) <= n && n <= Number(r.range_end));
+  candidates.sort((a, b) => {
+    const span = (Number(a.r.range_end) - Number(a.r.range_start)) - (Number(b.r.range_end) - Number(b.r.range_start));
+    if (span !== 0) return span;
+    return a.live === b.live ? 0 : a.live ? -1 : 1;
+  });
+  const row = candidates[0]?.r ?? sequences.find((r) => r.is_active === true) ?? sequences[0] ?? null;
+  const raw = row?.expiration_date;
+  return raw ? String(raw).slice(0, 10) : null;
+}
 
 /**
  * Un comprobante anulado ANTES de llegar a la DGII no se envia: para la DGII
@@ -81,6 +130,9 @@ export function alanubeEndpointForNcfType(ncfType: string): string | null {
     case "E34": return "/credit-notes";
     // Nota de debito: suma un cargo a un e-CF ya aceptado (20261116_0003).
     case "E33": return "/debit-notes";
+    // Los que emite el negocio cuando compra o gasta (20261116_0006).
+    case "E41": return "/purchases";
+    case "E43": return "/minor-expenses";
     default: return null;
   }
 }
@@ -101,6 +153,15 @@ export function isDebitNoteType(ncfType: string): boolean {
 /** Notas de credito y debito: llevan informationReference. */
 export function isNoteType(ncfType: string): boolean {
   return isCreditNoteType(ncfType) || isDebitNoteType(ncfType);
+}
+
+/**
+ * Comprobante de compras (E41/B11) y gastos menores (E43/B13): los emite el
+ * negocio cuando compra o gasta. No tienen orden: sus lineas viven en
+ * fiscal_document_items y se arman con `buildExpenseDocumentPayload`.
+ */
+export function isExpenseDocumentType(ncfType: string): boolean {
+  return ncfType === "E41" || ncfType === "B11" || ncfType === "E43" || ncfType === "B13";
 }
 
 /** Largo maximo de `informationReference.reasonForModification` en Alanube. */
@@ -227,6 +288,28 @@ export function reconcileNonBillable(
   return ajustado > 0 ? ajustado : nonBillable;
 }
 
+/**
+ * Bloque `sender` del e-CF. Los textos van recortados al largo maximo del
+ * esquema e-CF. Alanube valida ese largo ANTES de mandar a la DGII y responde
+ * 400: el documento muere como rechazado y el e-NCF queda sin usar. Paso con
+ * 007 BAR & SNACK (2026-11-03): `businesses.branch_name` = "007 BAR & SNACK,
+ * S.R.L" (22) en `branchOffice` (max 20) tumbo 27 comprobantes seguidos.
+ */
+function senderPayloadFor(sender: Sender, stampDate: string): Record<string, unknown> {
+  const senderPayload: Record<string, unknown> = {
+    rnc: onlyDigits(sender.rnc),
+    companyName: clip(sender.companyName, 150),
+    address: clip(sender.address, 100),
+    stampDate,
+  };
+  if (sender.tradename) senderPayload.tradename = clip(sender.tradename, 150);
+  const branchOffice = branchOfficeFor(sender);
+  if (branchOffice) senderPayload.branchOffice = branchOffice;
+  const mail = cleanText(sender.mail ?? "");
+  if (mail) senderPayload.mail = mail;
+  return senderPayload;
+}
+
 export function buildAlanubePayload(
   doc: FiscalDocument,
   sender: Sender,
@@ -305,22 +388,7 @@ export function buildAlanubePayload(
     }
   }
 
-  // Los textos van recortados al largo maximo del esquema e-CF. Alanube valida
-  // ese largo ANTES de mandar a la DGII y responde 400: el documento muere
-  // como rechazado y el e-NCF queda sin usar. Paso con 007 BAR & SNACK
-  // (2026-11-03): `businesses.branch_name` = "007 BAR & SNACK, S.R.L" (22) en
-  // `branchOffice` (max 20) tumbo 27 comprobantes seguidos.
-  const senderPayload: Record<string, unknown> = {
-    rnc: onlyDigits(sender.rnc),
-    companyName: clip(sender.companyName, 150),
-    address: clip(sender.address, 100),
-    stampDate,
-  };
-  if (sender.tradename) senderPayload.tradename = clip(sender.tradename, 150);
-  const branchOffice = branchOfficeFor(sender);
-  if (branchOffice) senderPayload.branchOffice = branchOffice;
-  const mail = cleanText(sender.mail ?? "");
-  if (mail) senderPayload.mail = mail;
+  const senderPayload = senderPayloadFor(sender, stampDate);
 
   let buyer: Record<string, unknown> | undefined;
   if (buyerRequired || doc.customer_rnc || (doc.customer_name && doc.customer_name !== "Consumidor Final")) {
@@ -497,5 +565,118 @@ export function buildAlanubePayload(
   if (informationReference) payload.informationReference = informationReference;
   if (alanubeCompanyId) payload.company = { id: alanubeCompanyId };
 
+  return payload;
+}
+
+// ── Compras (E41) y gastos menores (E43) ────────────────────────────────────
+
+/** Una linea de fiscal_document_items de un comprobante de compras o gasto. */
+export interface ExpenseLine {
+  name: string;
+  quantity: number;
+  unitPrice: number;
+  /** Base, sin ITBIS. */
+  amount: number;
+  /** 18 o 0. */
+  itbisRate: number;
+  itbis: number;
+  /** 1 bien, 2 servicio. */
+  goodService: number;
+  itbisWithheld: number;
+  isrWithheld: number;
+}
+
+/**
+ * Payload de `/purchases` (E41) y `/minor-expenses` (E43). Va aparte del de
+ * ventas a proposito: los dos esquemas son distintos (Alanube DOM v1).
+ *
+ * E41: el `buyer` es el PROVEEDOR (rnc o cedula obligatorio); cada linea lleva
+ * `retention` (indicador 1 = el negocio es agente de retencion) con el ITBIS y
+ * el ISR retenidos de esa linea, y los totales `itbisTotalRetained` /
+ * `isrTotalRetention`. Sin `incomeType`: no es un ingreso.
+ *
+ * E43: sin `buyer` y TODO exento (`billingIndicator` 4 obligatorio): los
+ * totales son solo `totalAmount` y `exemptAmount`.
+ *
+ * Los montos salen de las lineas guardadas por fn_issue_expense_document, que
+ * ya los calculo y redondeo: aqui solo se declaran.
+ */
+export function buildExpenseDocumentPayload(
+  doc: FiscalDocument,
+  sender: Sender,
+  lines: ExpenseLine[],
+  alanubeCompanyId?: string | null,
+  sequenceDueDate?: string | null,
+): Record<string, unknown> {
+  const stampDate = (doc.issued_at ?? new Date().toISOString()).slice(0, 10);
+  const isPurchase = doc.ncf_type === "E41";
+
+  const taxable = r2(lines.filter((l) => l.itbisRate > 0).reduce((a, l) => a + l.amount, 0));
+  const exempt = r2(lines.filter((l) => !(l.itbisRate > 0)).reduce((a, l) => a + l.amount, 0));
+  const itbis = isPurchase ? r2(lines.reduce((a, l) => a + l.itbis, 0)) : 0;
+
+  const idDoc: Record<string, unknown> = {
+    encf: doc.ncf_number,
+    paymentType: doc.payment_type === 2 ? 2 : 1,
+  };
+  if (sequenceDueDate) idDoc.sequenceDueDate = sequenceDueDate.slice(0, 10);
+  // Mismo criterio que en ventas: las lineas declaran la base, sin ITBIS.
+  if (isPurchase && itbis > 0) idDoc.taxAmountIndicator = 0;
+
+  const itemDetails = lines.map((l, idx) => {
+    const item: Record<string, unknown> = {
+      lineNumber: idx + 1,
+      billingIndicator: isPurchase && l.itbisRate > 0 ? 1 : 4,
+    };
+    if (isPurchase) {
+      const retention: Record<string, unknown> = { indicatorAgentWithholdingPerception: 1 };
+      if (l.itbisWithheld > 0) retention.itbisAmountWithheld = r2(l.itbisWithheld);
+      // Alanube solo admite ISR retenido en lineas de servicio.
+      if (l.isrWithheld > 0 && l.goodService === 2) retention.isrAmountWithheld = r2(l.isrWithheld);
+      item.retention = retention;
+    }
+    item.itemName = clip(l.name || "Concepto", 80);
+    item.goodServiceIndicator = l.goodService === 2 ? 2 : 1;
+    item.quantityItem = l.quantity > 0 ? l.quantity : 1;
+    item.unitPriceItem = l.unitPrice;
+    item.itemAmount = r2(l.amount);
+    return item;
+  });
+
+  const totals: Record<string, unknown> = {
+    totalAmount: r2(taxable + exempt + itbis),
+  };
+  if (isPurchase) {
+    if (taxable > 0) {
+      totals.totalTaxedAmount = taxable;
+      totals.i1AmountTaxed = taxable;
+      totals.itbisS1 = 18;
+      totals.itbis1Total = itbis;
+      totals.itbisTotal = itbis;
+    }
+    if (exempt > 0) totals.exemptAmount = exempt;
+    const itbisRetained = r2(lines.reduce((a, l) => a + l.itbisWithheld, 0));
+    const isrRetained = r2(lines.reduce((a, l) => a + (l.goodService === 2 ? l.isrWithheld : 0), 0));
+    if (itbisRetained > 0) totals.itbisTotalRetained = itbisRetained;
+    if (isrRetained > 0) totals.isrTotalRetention = isrRetained;
+  } else {
+    // Obligatorio en el E43, y es todo el monto.
+    totals.exemptAmount = exempt;
+  }
+
+  const payload: Record<string, unknown> = {
+    idDoc,
+    sender: senderPayloadFor(sender, stampDate),
+    totals,
+    itemDetails,
+  };
+  if (isPurchase) {
+    // En el comprobante de compras el comprador del e-CF es el proveedor.
+    payload.buyer = {
+      rnc: onlyDigits(doc.customer_rnc),
+      companyName: clip(doc.customer_name || "Proveedor", 150),
+    };
+  }
+  if (alanubeCompanyId) payload.company = { id: alanubeCompanyId };
   return payload;
 }

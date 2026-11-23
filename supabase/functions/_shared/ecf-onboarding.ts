@@ -47,6 +47,31 @@ function clean(v: string | null | undefined): string | null {
   return t.length > 0 ? t : null;
 }
 
+/**
+ * Direccion del local (`businesses.address`). Es la que `emit-document` manda
+ * como direccion del emisor en cada e-CF (sin ella no emite) y la que sale en
+ * el ticket. Mismo tope que la fiscal: Alanube la recorta a 100.
+ */
+export function validateBusinessAddress(raw: string | null | undefined): Validation<string> {
+  const address = clean((raw ?? "").replace(/[\u0000-\u001f\u007f]+/g, " "));
+  if (address === null) {
+    return { ok: false, errors: ["Escribe la direccion del local."] };
+  }
+  if (address.length < 5) {
+    return { ok: false, errors: ["La direccion es demasiado corta."] };
+  }
+  if (address.length > MAX_ADDRESS_LENGTH) {
+    return {
+      ok: false,
+      errors: [
+        `La direccion tiene ${address.length} caracteres; Alanube acepta maximo ` +
+        `${MAX_ADDRESS_LENGTH}.`,
+      ],
+    };
+  }
+  return { ok: true, value: address };
+}
+
 export function validateTaxpayer(
   input: TaxpayerInput,
   opts: { forRegistration?: boolean } = {},
@@ -305,13 +330,16 @@ export function companyShareConflict(holders: CompanyHolder[], owner: CompanyHol
 // ── Secuencias e-NCF ───────────────────────────────────────────────────────
 
 /** Tipos que el panel deja cargar: los que `emit-document` sabe mandar (E33
- *  nota de debito desde 20261116_0003), mas la E34 que usan las anulaciones. */
-export const ONBOARDING_SEQUENCE_TYPES = ["E31", "E32", "E33", "E34", "E44", "E45"];
+ *  nota de debito desde 20261116_0003; E41 compras y E43 gastos menores desde
+ *  20261116_0006), mas la E34 que usan las anulaciones. */
+export const ONBOARDING_SEQUENCE_TYPES = ["E31", "E32", "E33", "E34", "E41", "E43", "E44", "E45"];
 
 /** e-NCF = E + 2 digitos de tipo + 10 de secuencia. */
 export const MAX_ECF_SEQUENCE = 9_999_999_999;
 
 export interface SequenceInput {
+  /** Corregir un tramo concreto cuando el tipo ya tiene varios (20261116_0007). */
+  id?: string | null;
   ncf_type?: string | null;
   range_start?: number | null;
   range_end?: number | null;
@@ -395,21 +423,8 @@ export function planSequenceWrite(
   }
 
   const exp = (input.expiration_date ?? "").trim();
-  if (exp.length === 0) {
-    if (TYPES_WITH_SEQUENCE_DUE_DATE.includes(type)) {
-      errors.push(
-        `${type} exige la fecha de vencimiento de la autorizacion: sin ella la ` +
-          `DGII rechaza con el codigo 145.`,
-      );
-    }
-  } else if (!isRealDate(exp)) {
-    errors.push("La fecha de vencimiento no es una fecha valida (AAAA-MM-DD).");
-  } else if (exp < today) {
-    errors.push(`La autorizacion vencio el ${exp}. Hay que solicitar una nueva a la DGII.`);
-  }
-
   const auth = (input.authorization_number ?? "").trim();
-  if (auth.length > 40) errors.push("El numero de autorizacion es demasiado largo.");
+  errors.push(...authorizationErrors(type, exp, auth, today));
 
   const lastUsed = input.last_used ?? null;
   if (lastUsed !== null && (!Number.isInteger(lastUsed) || lastUsed < 0)) {
@@ -459,6 +474,125 @@ export function planSequenceWrite(
         is_active: true,
         authorized_by: auth.length > 0 ? auth : null,
       },
+    },
+  };
+}
+
+/** Vencimiento y numero de la autorizacion de la DGII (cargar o repartir). */
+function authorizationErrors(type: string, exp: string, auth: string, today: string): string[] {
+  const errors: string[] = [];
+  if (exp.length === 0) {
+    if (TYPES_WITH_SEQUENCE_DUE_DATE.includes(type)) {
+      errors.push(
+        `${type} exige la fecha de vencimiento de la autorizacion: sin ella la ` +
+          `DGII rechaza con el codigo 145.`,
+      );
+    }
+  } else if (!isRealDate(exp)) {
+    errors.push("La fecha de vencimiento no es una fecha valida (AAAA-MM-DD).");
+  } else if (exp < today) {
+    errors.push(`La autorizacion vencio el ${exp}. Hay que solicitar una nueva a la DGII.`);
+  }
+  if (auth.length > 40) errors.push("El numero de autorizacion es demasiado largo.");
+  return errors;
+}
+
+// ── Repartir una autorizacion entre sucursales del mismo RNC ───────────────
+//
+// La DGII numera los e-NCF por RNC. Cuando autoriza mas, el rango se reparte:
+// cada sucursal recibe un tramo nuevo que entra en cola detras del que usa
+// (20261116_0007: generate_ncf salta solo al siguiente). La base vuelve a
+// validar todo y frena los cruces; esto da los mensajes claros antes.
+
+export interface SplitAllocationInput {
+  business_id?: string | null;
+  quantity?: number | null;
+}
+
+export interface SplitInput {
+  ncf_type?: string | null;
+  range_start?: number | null;
+  range_end?: number | null;
+  expiration_date?: string | null;
+  authorization_number?: string | null;
+  /** En orden: la primera sucursal recibe el principio del rango. */
+  allocations?: SplitAllocationInput[] | null;
+}
+
+export interface SplitRequest {
+  ncfType: string;
+  rangeStart: number;
+  rangeEnd: number;
+  expirationDate: string | null;
+  authorization: string | null;
+  allocations: Array<{ business_id: string; quantity: number }>;
+}
+
+/** Tope de sucursales por reparto (una familia real tiene 2 o 3). */
+export const MAX_SPLIT_BRANCHES = 50;
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function validateSplitInput(input: SplitInput, today: string): Validation<SplitRequest> {
+  const errors: string[] = [];
+  const type = (input.ncf_type ?? "").trim().toUpperCase();
+  if (!ONBOARDING_SEQUENCE_TYPES.includes(type)) {
+    errors.push(`Tipo de comprobante no soportado: "${input.ncf_type ?? ""}".`);
+  }
+
+  const start = input.range_start;
+  const end = input.range_end;
+  const rangeOk = Number.isInteger(start) && Number.isInteger(end) &&
+    (start as number) >= 1 && (end as number) <= MAX_ECF_SEQUENCE && (end as number) >= (start as number);
+  if (!rangeOk) errors.push("El rango autorizado no es valido (desde 1 o mas, y hasta mayor o igual que desde).");
+
+  const exp = (input.expiration_date ?? "").trim();
+  const auth = (input.authorization_number ?? "").trim();
+  errors.push(...authorizationErrors(type, exp, auth, today));
+
+  const raw = Array.isArray(input.allocations) ? input.allocations : [];
+  const allocations: SplitRequest["allocations"] = [];
+  if (raw.length === 0) {
+    errors.push("Falta decir cuantos numeros lleva cada sucursal.");
+  } else if (raw.length > MAX_SPLIT_BRANCHES) {
+    errors.push(`Demasiadas sucursales en un reparto (maximo ${MAX_SPLIT_BRANCHES}).`);
+  } else {
+    const seen = new Set<string>();
+    for (const a of raw) {
+      const id = (a?.business_id ?? "").trim().toLowerCase();
+      const qty = a?.quantity;
+      if (!UUID_RE.test(id) || !Number.isInteger(qty) || (qty as number) < 0) {
+        errors.push("Cada sucursal necesita su id y una cantidad entera, 0 o mas.");
+        break;
+      }
+      if (seen.has(id)) {
+        errors.push("Una sucursal aparece dos veces en el reparto.");
+        break;
+      }
+      seen.add(id);
+      allocations.push({ business_id: id, quantity: qty as number });
+    }
+    const sum = allocations.reduce((t, a) => t + a.quantity, 0);
+    if (allocations.length === raw.length) {
+      if (sum === 0) errors.push("El reparto no le da numeros a ninguna sucursal.");
+      if (rangeOk && sum > (end as number) - (start as number) + 1) {
+        errors.push(
+          `El reparto suma ${sum} y el rango autorizado tiene ${(end as number) - (start as number) + 1} numeros.`,
+        );
+      }
+    }
+  }
+
+  if (errors.length > 0) return { ok: false, errors };
+  return {
+    ok: true,
+    value: {
+      ncfType: type,
+      rangeStart: start as number,
+      rangeEnd: end as number,
+      expirationDate: exp.length > 0 ? exp : null,
+      authorization: auth.length > 0 ? auth : null,
+      allocations,
     },
   };
 }

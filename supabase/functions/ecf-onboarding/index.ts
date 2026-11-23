@@ -134,6 +134,7 @@ import {
   requestStage,
   SIGNED_AT_COLUMN,
   SequenceInput,
+  SplitInput,
   suggestEcfTypes,
   summarizeCompany,
   TaxpayerData,
@@ -143,6 +144,8 @@ import {
   validateEnablingXml,
   validateRequestContact,
   validateRequestDetails,
+  validateBusinessAddress,
+  validateSplitInput,
   validateTaxpayer,
 } from "../_shared/ecf-onboarding.ts";
 
@@ -196,10 +199,16 @@ interface RequestBody {
   business_id?: string;
   external_request_id?: string;
   data?: TaxpayerInput;
+  /** save_business_address: la direccion del local. */
+  address?: string;
   details?: RequestDetailsInput;
   alanube_company_id?: string;
   certificate?: CertificateInput;
   sequence?: SequenceInput;
+  /** split_authorization: el rango que dio la DGII y cuanto lleva cada sucursal. */
+  split?: SplitInput;
+  /** cancel_tranche: el tramo en cola que se quita. */
+  tranche_id?: string;
   enabled?: boolean;
   kind?: string;
   xml?: Omit<EnablingXmlInput, "kind">;
@@ -452,6 +461,8 @@ Deno.serve(async (req: Request) => {
         return await actionSaveData(ctx);
       case "sync_fiscal":
         return await actionSyncFiscal(ctx);
+      case "save_business_address":
+        return await actionSaveBusinessAddress(ctx);
       case "find_company":
         return await actionFindCompany(ctx);
       case "link_company":
@@ -462,6 +473,12 @@ Deno.serve(async (req: Request) => {
         return await actionSaveCertificate(ctx);
       case "save_sequence":
         return await actionSaveSequence(ctx);
+      case "authorization_overview":
+        return await actionAuthorizationOverview(ctx);
+      case "split_authorization":
+        return await actionSplitAuthorization(ctx);
+      case "cancel_tranche":
+        return await actionCancelTranche(ctx);
       case "set_ecf_enabled":
         return await actionSetEcfEnabled(ctx);
       case "postulation_info":
@@ -539,6 +556,7 @@ async function actionStatus(ctx: Ctx): Promise<Response> {
   for (const r of [bizRes, fsRes, seqRes, settingsRes]) {
     if (r.error) throw new HttpError(500, "db_error", "No se pudo leer el estado", r.error.message);
   }
+  const queuedTranches = businessId ? await loadQueuedTranches(service, businessId) : [];
 
   const fiscal = fsRes.data as
     | { rnc: string | null; business_legal_name: string | null; ecf_enabled: boolean | null; default_ncf_type: string | null }
@@ -589,6 +607,7 @@ async function actionStatus(ctx: Ctx): Promise<Response> {
       }
       : null,
     sequences: seqRes.data ?? [],
+    queued_tranches: queuedTranches,
     alanube_settings: settingsRes.data,
     company,
     company_error: companyError,
@@ -647,6 +666,38 @@ async function actionSyncFiscal(ctx: Ctx): Promise<Response> {
     after: { rnc: onboarding.rnc, business_legal_name: onboarding.legal_name },
   });
   return jsonResponse({ ok: true });
+}
+
+/**
+ * Direccion del local (`businesses.address`) desde el panel. Sin ella el
+ * preflight da rojo («El negocio no tiene direccion») y emit-document aborta:
+ * la manda como direccion del emisor en cada e-CF. Antes solo se podia
+ * escribir desde la POS.
+ */
+async function actionSaveBusinessAddress(ctx: Ctx): Promise<Response> {
+  const { service, owner, userId, body } = ctx;
+  const businessId = businessIdOf(ctx);
+  const v = validateBusinessAddress(body.address);
+  if (!v.ok) throw new HttpError(422, "invalid_data", v.errors.join(" "), v.errors);
+
+  const { data: before, error: readErr } = await service
+    .from("businesses")
+    .select("address")
+    .eq("id", businessId)
+    .maybeSingle();
+  if (readErr) throw new HttpError(500, "db_error", "No se pudo leer el negocio", readErr.message);
+
+  const { error } = await service
+    .from("businesses")
+    .update({ address: v.value })
+    .eq("id", businessId);
+  if (error) throw new HttpError(500, "db_error", "No se pudo guardar la direccion", error.message);
+
+  await audit(service, userId, owner, "save_business_address", {
+    before: (before as { address: string | null } | null)?.address ?? null,
+    after: v.value,
+  });
+  return jsonResponse({ ok: true, address: v.value });
 }
 
 async function actionFindCompany(ctx: Ctx): Promise<Response> {
@@ -927,17 +978,26 @@ async function actionSaveSequence(ctx: Ctx): Promise<Response> {
       .eq("ncf_type", type)
     : { data: [], error: null };
   if (readErr) throw new HttpError(500, "db_error", "No se pudo leer la secuencia", readErr.message);
-  if ((rows ?? []).length > 1) {
+  const all = (rows ?? []) as Array<ExistingSequence & Record<string, unknown>>;
+  // Con tramos en cola (20261116_0007) un tipo tiene varias filas: se corrige
+  // la que el panel indica por id. Sin id solo vale si hay una sola.
+  const wantedId = (input.id ?? "").trim();
+  let existing: (ExistingSequence & Record<string, unknown>) | null = null;
+  if (wantedId) {
+    existing = all.find((r) => r.id === wantedId) ?? null;
+    if (!existing) throw new HttpError(404, "sequence_not_found", `Ese tramo ${type} ya no existe. Recarga.`);
+  } else if (all.length > 1) {
     throw new HttpError(
       409,
       "duplicate_sequences",
-      `El negocio tiene ${rows!.length} secuencias ${type}. Deja una sola en la POS antes de cargar la autorizacion.`,
+      `El negocio ya tiene ${all.length} tramos ${type}. Corrige el tramo que toca, o carga lo nuevo con «Repartir autorizacion».`,
     );
+  } else {
+    existing = all[0] ?? null;
   }
-  const existing = (rows ?? [])[0] ?? null;
 
   const today = new Date().toLocaleDateString("en-CA", { timeZone: "America/Santo_Domingo" });
-  const plan = planSequenceWrite(input, existing as ExistingSequence | null, today);
+  const plan = planSequenceWrite(input, existing, today);
   if (!plan.ok) throw new HttpError(422, "invalid_sequence", plan.errors.join(" "), plan.errors);
 
   const w = plan.value;
@@ -957,6 +1017,105 @@ async function actionSaveSequence(ctx: Ctx): Promise<Response> {
     write: w,
   });
   return jsonResponse({ ok: true, kind: w.kind });
+}
+
+/** Sucursales con el mismo RNC: sus tramos E y lo que emitio cada una en 30 dias. */
+async function actionAuthorizationOverview(ctx: Ctx): Promise<Response> {
+  const businessId = businessIdOf(ctx);
+  const { data, error } = await ctx.service.rpc("fn_ecf_authorization_overview", { p_business_id: businessId });
+  if (error) {
+    if (error.code === "42883" || error.code === "PGRST202") {
+      throw new HttpError(409, "migration_missing", "Falta aplicar 20261116_0007 (tramos e-NCF en cola).");
+    }
+    throw new HttpError(500, "db_error", "No se pudo leer el resumen de secuencias", error.message);
+  }
+  return jsonResponse(data ?? { rnc: null, branches: [] });
+}
+
+/**
+ * Reparte un rango que autorizo la DGII entre las sucursales del RNC: un tramo
+ * nuevo por sucursal, en cola detras del que usa (20261116_0007). Todo o nada.
+ */
+async function actionSplitAuthorization(ctx: Ctx): Promise<Response> {
+  const { service, owner, userId, body } = ctx;
+  const businessId = businessIdOf(ctx);
+  const today = new Date().toLocaleDateString("en-CA", { timeZone: "America/Santo_Domingo" });
+  const v = validateSplitInput(body.split ?? {}, today);
+  if (!v.ok) throw new HttpError(422, "invalid_split", v.errors.join(" "), v.errors);
+  const r = v.value;
+
+  const { data, error } = await service.rpc("fn_ecf_split_authorization", {
+    p_business_id: businessId,
+    p_ncf_type: r.ncfType,
+    p_range_start: r.rangeStart,
+    p_range_end: r.rangeEnd,
+    p_expiration_date: r.expirationDate,
+    p_authorization: r.authorization,
+    p_allocations: r.allocations,
+    p_actor: userId,
+  });
+  if (error) {
+    // 23P01: cruce con lo que una sucursal tiene por emitir o ya emitio (el
+    // mensaje dice cual y que numeros). 22023: validacion de la base.
+    if (error.code === "23P01") throw new HttpError(409, "sequence_overlap", error.message, error.hint ?? null);
+    if (error.code === "22023") throw new HttpError(422, "invalid_split", error.message);
+    if (error.code === "42883" || error.code === "PGRST202") {
+      throw new HttpError(409, "migration_missing", "Falta aplicar 20261116_0007 (tramos e-NCF en cola).");
+    }
+    throw new HttpError(500, "db_error", "No se pudo repartir la autorizacion", error.message);
+  }
+
+  await audit(service, userId, owner, "split_authorization", { request: r, result: data });
+  return jsonResponse(data);
+}
+
+/** Tramos en cola del negocio (20261116_0007). Sin la migracion: ninguno. */
+async function loadQueuedTranches(service: SupabaseClient, businessId: string): Promise<unknown[]> {
+  const { data, error } = await service
+    .from("ncf_sequence_tranches")
+    .select("id, ncf_type, range_start, range_end, expiration_date, authorized_by, created_at")
+    .eq("business_id", businessId)
+    .eq("status", "queued")
+    .order("ncf_type")
+    .order("range_start");
+  if (error) {
+    if (isMissingRelation(error)) return [];
+    throw new HttpError(500, "db_error", "No se pudieron leer los tramos en cola", error.message);
+  }
+  return data ?? [];
+}
+
+function isMissingRelation(error: { code?: string; message?: string }): boolean {
+  return error.code === "42P01" || error.code === "PGRST205" ||
+    /does not exist|could not find the table/i.test(error.message ?? "");
+}
+
+/** Quita un tramo que todavia esta en cola (p. ej. un rango mal copiado). */
+async function actionCancelTranche(ctx: Ctx): Promise<Response> {
+  const { service, owner, userId, body } = ctx;
+  const businessId = businessIdOf(ctx);
+  const id = (body.tranche_id ?? "").trim();
+  if (!/^[0-9a-f-]{36}$/i.test(id)) throw new HttpError(422, "invalid_request", "Falta el tramo a quitar.");
+
+  const { data, error } = await service
+    .from("ncf_sequence_tranches")
+    .update({ status: "cancelled", cancelled_at: new Date().toISOString() })
+    .eq("id", id)
+    .eq("business_id", businessId)
+    .eq("status", "queued")
+    .select("id, ncf_type, range_start, range_end");
+  if (error) {
+    if (isMissingRelation(error)) {
+      throw new HttpError(409, "migration_missing", "Falta aplicar 20261116_0007 (tramos e-NCF en cola).");
+    }
+    throw new HttpError(500, "db_error", "No se pudo quitar el tramo", error.message);
+  }
+  const row = (data ?? [])[0];
+  if (!row) {
+    throw new HttpError(409, "tranche_not_queued", "Ese tramo ya no esta en cola (la caja ya lo empezo a usar, o ya se quito).");
+  }
+  await audit(service, userId, owner, "cancel_tranche", row);
+  return jsonResponse({ ok: true, tranche: row });
 }
 
 async function actionSetEcfEnabled(ctx: Ctx): Promise<Response> {

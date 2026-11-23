@@ -5025,9 +5025,8 @@ class _CartView extends ConsumerWidget {
                           ),
                           child: Builder(
                             builder: (context) {
-                              final activeSequences = orderState.fiscalSequences
-                                  .where((sequence) => sequence.activo)
-                                  .toList(growable: false);
+                              final activeSequences =
+                                  _offeredSequences(orderState.fiscalSequences);
                               // En cuentas divididas cada sub-cuenta puede
                               // emitir un comprobante distinto: si hay una
                               // seleccionada con override, ese manda; si no,
@@ -5265,10 +5264,9 @@ class _CartView extends ConsumerWidget {
                             ),
                             child: Builder(
                               builder: (context) {
-                                final activeSequences = orderState
-                                    .fiscalSequences
-                                    .where((sequence) => sequence.activo)
-                                    .toList(growable: false);
+                                final activeSequences = _offeredSequences(
+                                  orderState.fiscalSequences,
+                                );
                                 // En cuentas divididas cada sub-cuenta puede
                                 // emitir un comprobante distinto: si hay una
                                 // seleccionada con override, ese manda; si no,
@@ -7771,6 +7769,18 @@ class _CartView extends ConsumerWidget {
         ),
       );
     }
+  }
+
+  /// Lo que se ofrece en el selector de comprobante: secuencias activas de
+  /// VENTA, sin el papel cuando está su e-CF equivalente (en un negocio
+  /// electrónico «Crédito Fiscal (01)» emitía B01). Espejo del trigger
+  /// 20261118_0002, que además lo corrige en el servidor.
+  List<FiscalNcfSequence> _offeredSequences(List<FiscalNcfSequence> all) {
+    final active = all.where((s) => s.activo).toList(growable: false);
+    final codes = [for (final s in active) s.ncfType];
+    return active
+        .where((s) => offeredSaleNcfType(s.ncfType, codes))
+        .toList(growable: false);
   }
 
   String _getNcfLabel(String tipo) {

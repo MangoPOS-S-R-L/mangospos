@@ -4242,6 +4242,77 @@ class SalesRepository {
     return List<Map<String, dynamic>>.from(rows as List);
   }
 
+  /// Emite un comprobante de compras (E41/B11) o de gastos menores (E43/B13)
+  /// (20261116_0006). [kind]: `purchase` | `minor_expense`. Con
+  /// [purchaseOrderId] le pone el NCF emitido a la compra y a su CxP.
+  /// [requestId] hace idempotente el botón. Devuelve el jsonb del servidor
+  /// (`status`: issued | already_issued | no_sequence | invalid | ...).
+  Future<Map<String, dynamic>> issueExpenseDocument({
+    required String businessId,
+    required String kind,
+    required List<Map<String, dynamic>> lines,
+    String? supplierName,
+    String? supplierRnc,
+    String? purchaseOrderId,
+    int paymentType = 1,
+    double itbisWithheldPct = 0,
+    double isrWithheldPct = 0,
+    required String requestId,
+  }) async {
+    final res = await _client.rpc(
+      'fn_issue_expense_document',
+      params: {
+        'p_business_id': businessId,
+        'p_kind': kind,
+        'p_lines': lines,
+        'p_supplier_name': supplierName,
+        'p_supplier_rnc': supplierRnc,
+        'p_purchase_order_id': purchaseOrderId,
+        'p_payment_type': paymentType,
+        'p_itbis_withheld_pct': itbisWithheldPct,
+        'p_isr_withheld_pct': isrWithheldPct,
+        'p_request_id': requestId,
+      },
+    );
+    return Map<String, dynamic>.from(res as Map);
+  }
+
+  /// Comprobantes de compras y gastos menores emitidos, los más recientes
+  /// primero (20261116_0006).
+  Future<List<Map<String, dynamic>>> listExpenseDocuments(
+    String businessId, {
+    int limit = 200,
+  }) async {
+    final rows = await _client
+        .from('fiscal_documents')
+        .select(
+          'id, ncf_type, ncf_number, customer_name, customer_rnc, total, '
+          'status, issued_at, is_electronic, ecf_status, last_error, '
+          'payment_type, itbis_withheld, isr_withheld, purchase_order_id',
+        )
+        .eq('business_id', businessId)
+        .inFilter('ncf_type', const ['E41', 'B11', 'E43', 'B13'])
+        .order('issued_at', ascending: false)
+        .limit(limit);
+    return List<Map<String, dynamic>>.from(rows as List);
+  }
+
+  /// Líneas de un comprobante de compras / gasto menor, con bien o servicio y
+  /// lo retenido por línea.
+  Future<List<Map<String, dynamic>>> getExpenseDocumentItems(
+    String documentId,
+  ) async {
+    final rows = await _client
+        .from('fiscal_document_items')
+        .select(
+          'id, product_name, quantity, unit_price, tax_rate, tax_amount, total, '
+          'good_service, itbis_withheld, isr_withheld',
+        )
+        .eq('document_id', documentId)
+        .order('id', ascending: true);
+    return List<Map<String, dynamic>>.from(rows as List);
+  }
+
   /// Comprobante del negocio con ese NCF, con el pago COMPLETADO que lo cobró
   /// (`payment_id`, `payment_check_id`): lo que hace falta para anular la
   /// venta y emitirle la nota de crédito. Null si no existe.

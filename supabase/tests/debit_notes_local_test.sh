@@ -33,6 +33,10 @@ create table public.fiscal_documents(
   related_document_id uuid, modification_code smallint, modification_reason text,
   issued_by uuid, idempotency_key text, issued_at timestamptz default now(),
   constraint fiscal_documents_business_id_ncf_number_key unique (business_id, ncf_number));
+-- Como en prod (20260513_0002): un solo comprobante activo por orden/subcuenta.
+create unique index idx_fd_unique_active_per_scope
+  on public.fiscal_documents (order_id, coalesce(check_id, '00000000-0000-0000-0000-000000000000'::uuid))
+  where status = 'active';
 create unique index idx_fiscal_docs_idempotency on public.fiscal_documents (business_id, idempotency_key)
   where idempotency_key is not null;
 create table public.fiscal_document_items(
@@ -105,7 +109,7 @@ begin
   perform test_assert((select taxable_amount = 100 and tax_exempt = 50.50 and itbis_amount = 18 and subtotal = 150.50
        and total = 168.50 and related_document_id = e31 and modification_code = 3 and modification_reason = 'Faltó cobrar el servicio'
        and customer_rnc = '131999999' and customer_name = 'CLIENTE SRL' and payment_id is null
-       and order_id = 'a0000000-0000-0000-0000-000000000001' and is_electronic and status = 'active'
+       and order_id is null and check_id is null and is_electronic and status = 'active'
        from fiscal_documents where id = (r->>'debit_note_id')::uuid), 'montos, cliente y referencia guardados');
   perform test_assert((select count(*) = 2 and sum(total) = 168.50 and bool_and(quantity = 1)
        and count(*) filter (where is_tax_exempt and tax_rate = 0 and tax_amount = 0 and unit_price = 50.50) = 1

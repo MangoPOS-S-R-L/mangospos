@@ -2,9 +2,13 @@ import { assertEquals } from "https://deno.land/std@0.208.0/assert/mod.ts";
 import {
   alanubeEndpointForNcfType,
   buildAlanubePayload,
+  buildExpenseDocumentPayload,
   cancelledBeforeSendError,
+  ExpenseLine,
   FiscalDocument,
+  isExpenseDocumentType,
   OrderItem,
+  pickSequenceDueDate,
   Sender,
   TYPES_WITH_SEQUENCE_DUE_DATE,
 } from "./ecf-payload.ts";
@@ -887,4 +891,184 @@ Deno.test("E33 declara SOLO las lineas del cargo, con su ITBIS y lo exento", () 
   // El comprador del original (credito fiscal) va en la nota.
   assertEquals((p.buyer as Record<string, unknown>).rnc, "131999999");
   assertEquals((p.company as Record<string, unknown>).id, "01COMPANY");
+});
+
+// ── Compras (E41) y gastos menores (E43) — 20261116_0006 ───────────────────
+
+const servicio: ExpenseLine = {
+  name: "Mantenimiento de nevera",
+  quantity: 1,
+  unitPrice: 1000,
+  amount: 1000,
+  itbisRate: 18,
+  itbis: 180,
+  goodService: 2,
+  itbisWithheld: 180,
+  isrWithheld: 100,
+};
+const pescado: ExpenseLine = {
+  name: "Pescado",
+  quantity: 2.5,
+  unitPrice: 300,
+  amount: 750,
+  itbisRate: 0,
+  itbis: 0,
+  goodService: 1,
+  itbisWithheld: 0,
+  isrWithheld: 0,
+};
+
+function compra(over: Partial<FiscalDocument> = {}): FiscalDocument {
+  return doc({
+    order_id: null,
+    ncf_type: "E41",
+    ncf_number: "E410000000001",
+    customer_rnc: "001-1234567-8",
+    customer_name: "Juan Perez",
+    subtotal: 1750,
+    tax_exempt: 750,
+    taxable_amount: 1000,
+    itbis_amount: 180,
+    service_fee: 0,
+    total: 1930,
+    payment_type: 2,
+    ...over,
+  });
+}
+
+Deno.test("E41/E43: endpoints, vencimiento y tipo de documento", () => {
+  assertEquals(alanubeEndpointForNcfType("E41"), "/purchases");
+  assertEquals(alanubeEndpointForNcfType("E43"), "/minor-expenses");
+  assertEquals(TYPES_WITH_SEQUENCE_DUE_DATE.includes("E41"), true);
+  assertEquals(TYPES_WITH_SEQUENCE_DUE_DATE.includes("E43"), true);
+  for (const t of ["E41", "B11", "E43", "B13"]) assertEquals(isExpenseDocumentType(t), true);
+  for (const t of ["E31", "E32", "E33", "E34"]) assertEquals(isExpenseDocumentType(t), false);
+});
+
+Deno.test("E41: el comprador es el proveedor, con su cedula solo en numeros", () => {
+  const p = buildExpenseDocumentPayload(compra(), sender, [servicio, pescado], "01COMPANY", "2027-12-31");
+  assertEquals(p.buyer, { rnc: "00112345678", companyName: "Juan Perez" });
+  assertEquals(p.company, { id: "01COMPANY" });
+  const idDoc = p.idDoc as Record<string, unknown>;
+  assertEquals(idDoc, {
+    encf: "E410000000001",
+    paymentType: 2,
+    sequenceDueDate: "2027-12-31",
+    taxAmountIndicator: 0,
+  });
+});
+
+Deno.test("E41: retencion por linea; el bien lleva el indicador sin montos", () => {
+  const p = buildExpenseDocumentPayload(compra(), sender, [servicio, pescado], null, "2027-12-31");
+  const items = p.itemDetails as Array<Record<string, unknown>>;
+  assertEquals(items[0], {
+    lineNumber: 1,
+    billingIndicator: 1,
+    retention: { indicatorAgentWithholdingPerception: 1, itbisAmountWithheld: 180, isrAmountWithheld: 100 },
+    itemName: "Mantenimiento de nevera",
+    goodServiceIndicator: 2,
+    quantityItem: 1,
+    unitPriceItem: 1000,
+    itemAmount: 1000,
+  });
+  assertEquals(items[1].billingIndicator, 4);
+  assertEquals(items[1].retention, { indicatorAgentWithholdingPerception: 1 });
+  assertEquals(items[1].goodServiceIndicator, 1);
+  assertEquals(items[1].quantityItem, 2.5);
+});
+
+Deno.test("E41: totales con gravado, exento, ITBIS y lo retenido", () => {
+  const p = buildExpenseDocumentPayload(compra(), sender, [servicio, pescado], null, "2027-12-31");
+  assertEquals(p.totals, {
+    totalAmount: 1930,
+    totalTaxedAmount: 1000,
+    i1AmountTaxed: 1000,
+    itbisS1: 18,
+    itbis1Total: 180,
+    itbisTotal: 180,
+    exemptAmount: 750,
+    itbisTotalRetained: 180,
+    isrTotalRetention: 100,
+  });
+});
+
+Deno.test("E41 de contado y sin retenciones: sin totales retenidos ni ISR en bienes", () => {
+  const bienConIsr = { ...pescado, isrWithheld: 15 };
+  const p = buildExpenseDocumentPayload(compra({ payment_type: 1 }), sender, [bienConIsr], null, "2027-12-31");
+  assertEquals((p.idDoc as Record<string, unknown>).paymentType, 1);
+  assertEquals((p.idDoc as Record<string, unknown>).taxAmountIndicator, undefined);
+  const items = p.itemDetails as Array<Record<string, unknown>>;
+  assertEquals(items[0].retention, { indicatorAgentWithholdingPerception: 1 });
+  assertEquals(p.totals, { totalAmount: 750, exemptAmount: 750 });
+});
+
+Deno.test("E43: sin comprador, todo exento, sin retencion ni incomeType", () => {
+  const gasto = compra({
+    ncf_type: "E43",
+    ncf_number: "E430000000001",
+    customer_rnc: null,
+    customer_name: "Gastos menores",
+    payment_type: 1,
+  });
+  const parqueo: ExpenseLine = { ...pescado, name: "Parqueo", quantity: 1, unitPrice: 150, amount: 150, goodService: 2 };
+  const p = buildExpenseDocumentPayload(gasto, sender, [parqueo], "01COMPANY", "2027-12-31");
+  assertEquals(p.buyer, undefined);
+  assertEquals(p.idDoc, { encf: "E430000000001", paymentType: 1, sequenceDueDate: "2027-12-31" });
+  assertEquals(p.totals, { totalAmount: 150, exemptAmount: 150 });
+  assertEquals((p.itemDetails as Array<Record<string, unknown>>)[0], {
+    lineNumber: 1,
+    billingIndicator: 4,
+    itemName: "Parqueo",
+    goodServiceIndicator: 2,
+    quantityItem: 1,
+    unitPriceItem: 150,
+    itemAmount: 150,
+  });
+});
+
+Deno.test("refactor del sender: el payload de ventas sigue igual", () => {
+  const p = buildAlanubePayload(doc(), { ...sender, branchOffice: "Sucursal Gurabo", mail: "a@b.do" }, [itemLocal], null);
+  assertEquals(p.sender, {
+    rnc: "133328828",
+    companyName: "Tropella Coffee SRL",
+    address: "GREGORIO LUPERON, No. B 4, GURABO",
+    stampDate: "2026-08-29",
+    tradename: "Tropella Coffee",
+    branchOffice: "Sucursal Gurabo",
+    mail: "a@b.do",
+  });
+});
+
+
+// ── Vencimiento por tramo (20261116_0007) ───────────────────────────────────
+
+Deno.test("pickSequenceDueDate: un e-CF del tramo viejo lleva SU vencimiento", () => {
+  const row = { range_start: 10001, range_end: 14000, expiration_date: "2027-12-31", is_active: true };
+  const retired = { range_start: 1, range_end: 5000, expiration_date: "2026-12-31" };
+  assertEquals(pickSequenceDueDate([row], [retired], "E320000004999"), "2026-12-31");
+  assertEquals(pickSequenceDueDate([row], [retired], "E320000010500"), "2027-12-31");
+});
+
+Deno.test("pickSequenceDueDate: fila de la POS «desde 1» no tapa al tramo exacto", () => {
+  const posRow = { range_start: 1, range_end: 14000, expiration_date: "2027-12-31", is_active: true };
+  const retired = { range_start: 1, range_end: 5000, expiration_date: "2026-12-31" };
+  const promoted = { range_start: 10001, range_end: 14000, expiration_date: "2027-06-30" };
+  assertEquals(pickSequenceDueDate([posRow], [retired, promoted], "E320000004999"), "2026-12-31");
+  assertEquals(pickSequenceDueDate([posRow], [retired, promoted], "E320000010001"), "2027-06-30");
+});
+
+Deno.test("pickSequenceDueDate: empate gana la fila viva; nadie lo cubre, la activa", () => {
+  const row = { range_start: 10001, range_end: 14000, expiration_date: "2027-12-31", is_active: true };
+  const promoted = { range_start: 10001, range_end: 14000, expiration_date: "2027-01-01" };
+  assertEquals(pickSequenceDueDate([row], [promoted], "E320000010002"), "2027-12-31");
+  assertEquals(pickSequenceDueDate([row], [], "E320000099999"), "2027-12-31");
+  assertEquals(pickSequenceDueDate([], [], "E320000000001"), null);
+  assertEquals(pickSequenceDueDate([{ ...row, expiration_date: null }], [], "E320000010002"), null);
+});
+
+Deno.test("pickSequenceDueDate: lee la secuencia sin el tipo (papel también)", () => {
+  const a = { range_start: 1, range_end: 100, expiration_date: "2026-12-31", is_active: false };
+  const b = { range_start: 101, range_end: 200, expiration_date: "2027-12-31", is_active: true };
+  assertEquals(pickSequenceDueDate([a, b], [], "E310000000050"), "2026-12-31");
+  assertEquals(pickSequenceDueDate([a, b], [], "B0100000150"), "2027-12-31");
 });

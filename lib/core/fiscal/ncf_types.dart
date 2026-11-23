@@ -109,12 +109,36 @@ const Set<String> _saleCodes = {
 /// True si [code] puede elegirse al cobrar. Acepta el código pelado ('15').
 bool isSaleNcfType(String? code) => _saleCodes.contains(fullNcfCode(code));
 
+/// El e-CF que reemplaza a un comprobante de venta en papel. Espejo de
+/// fn_payments_paper_sale_type_to_electronic (20261118_0002). B16
+/// (exportación) no tiene: la app todavía no envía E46.
+String? electronicTwinOfPaperSale(String? code) => switch (fullNcfCode(code)) {
+      'B01' => 'E31',
+      'B02' => 'E32',
+      'B14' => 'E44',
+      'B15' => 'E45',
+      _ => null,
+    };
+
+/// Si [code] se ofrece al cobrar, dado lo que el negocio tiene disponible
+/// ([availableCodes], con o sin serie). Fuera los que no son de venta, y el
+/// de papel cuando está su e-CF equivalente: en un negocio electrónico
+/// «Crédito Fiscal (01)» al lado de «Elect. Crédito Fiscal (31)» emitía B01
+/// (AGORA, ECOBAR, MEDIO TIEMPO, 16-nov-2026).
+bool offeredSaleNcfType(String? code, Iterable<String?> availableCodes) {
+  if (!isSaleNcfType(code)) return false;
+  final twin = electronicTwinOfPaperSale(code);
+  if (twin == null) return true;
+  return !availableCodes.any((c) => fullNcfCode(c) == twin);
+}
+
 /// e-CF que la app sabe enviar a la DGII. Espejo de
 /// `alanubeEndpointForNcfType` en `supabase/functions/_shared/ecf-payload.ts`:
 /// si se agrega un tipo allá, se agrega aquí. E33 (nota de débito) desde el
-/// 16-nov-2026 (20261116_0003).
+/// 16-nov-2026 (20261116_0003); E41 (compras) y E43 (gastos menores) desde
+/// 20261116_0006.
 const Set<String> _emittableElectronicCodes = {
-  'E31', 'E32', 'E33', 'E34', 'E44', 'E45',
+  'E31', 'E32', 'E33', 'E34', 'E41', 'E43', 'E44', 'E45',
 };
 
 /// True si el tipo se puede usar: todo el papel, y de los e-CF solo los que
@@ -124,6 +148,14 @@ bool canUseNcfType(String? code) {
   if (full == null) return false;
   if (!isElectronicNcf(full)) return _paperSuffixes.contains(full.substring(1));
   return _emittableElectronicCodes.contains(full);
+}
+
+/// Comprobantes que emite el negocio cuando COMPRA o GASTA (compras 11/41,
+/// gastos menores 13/43, pagos al exterior 17/47). No son ventas: van al 606,
+/// nunca a los reportes de ventas ni al 607.
+bool isExpenseNcfType(String? code) {
+  final suffix = fullNcfCode(code)?.substring(1);
+  return const {'11', '13', '17', '41', '43', '47'}.contains(suffix);
 }
 
 /// Notas de débito/crédito: modifican otro comprobante, no son una venta.
@@ -163,6 +195,14 @@ String? ncfTypeUsageHint(String? code) {
   if (suffix == '03' || suffix == '33') {
     return 'Se usa en las notas de débito: cargos que se suman a una '
         'factura ya emitida, desde Notas de crédito y débito.';
+  }
+  if (suffix == '11' || suffix == '41') {
+    return 'Comprobante de compras: lo emite el negocio cuando le compra a '
+        'alguien sin NCF, desde la compra o desde Compras y gastos menores.';
+  }
+  if (suffix == '13' || suffix == '43') {
+    return 'Gastos menores: parqueos, peajes y gastos chiquitos sin factura, '
+        'desde Compras y gastos menores.';
   }
   return 'No sale en el cobro: es un comprobante que no se usa para '
       'facturar ventas.';

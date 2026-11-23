@@ -1013,8 +1013,23 @@ class SalesViewModel extends Notifier<CurrentOrderState> {
     final activeSequences = sequences
         .where((sequence) => sequence.activo)
         .toList(growable: false);
-    final currentType = _normalizeFiscalTypeValue(source.fiscalType);
-    final defaultType = _cachedDefaultFiscalType;
+    final activeCodes = [for (final s in activeSequences) s.ncfType];
+    // Negocio electrónico con secuencias de papel aún activas: un tipo B de
+    // venta se lee como su e-CF («02» → «32»). Antes la orden quedaba en «02»,
+    // una subcuenta sin tipo propio lo heredaba y salía B02 (LA PENDA,
+    // B0200171149, 15-nov-2026). El trigger 20261118_0002 lo cubre igual.
+    String preferElectronic(String tipo) {
+      final twin = electronicTwinOfPaperSale(tipo);
+      if (twin == null) return tipo;
+      return activeCodes.any((c) => fullNcfCode(c) == twin)
+          ? twin.substring(1)
+          : tipo;
+    }
+
+    final currentType = preferElectronic(
+      _normalizeFiscalTypeValue(source.fiscalType),
+    );
+    final defaultType = preferElectronic(_cachedDefaultFiscalType);
 
     final currentMatches = activeSequences.any(
       (sequence) => _matchesFiscalSequenceType(sequence, currentType),
@@ -1032,8 +1047,14 @@ class SalesViewModel extends Notifier<CurrentOrderState> {
       return currentType;
     }
 
-    if (activeSequences.isNotEmpty) {
-      return activeSequences.first.tipo;
+    // Sin predefinido: el primer tipo de VENTA que se ofrece (antes era la
+    // primera secuencia activa, que por orden alfabético podía ser B01 o
+    // una nota).
+    final offered = activeSequences.where(
+      (s) => offeredSaleNcfType(s.ncfType, activeCodes),
+    );
+    if (offered.isNotEmpty) {
+      return offered.first.tipo;
     }
 
     return '';

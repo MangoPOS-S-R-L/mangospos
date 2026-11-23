@@ -1656,6 +1656,12 @@ class ReportsRepository {
             .eq('business_id', businessId),
       );
     }
+    // Compras y gastos menores (E41/B11, E43/B13 — 20261116_0006) los emite el
+    // negocio cuando COMPRA: no son ventas. Fuera del reporte entero (totales,
+    // tipos y detalle), vengan del RPC o del camino directo.
+    rows = rows
+        .where((d) => !isExpenseNcfType(d['ncf_type']?.toString()))
+        .toList(growable: false);
     // Forma de pago de cada comprobante. Arranca ya (solo depende de `rows`)
     // y corre mientras se arma el resto; no lanza.
     final paymentMethodByDocFuture = _paymentMethodByDocument(rows);

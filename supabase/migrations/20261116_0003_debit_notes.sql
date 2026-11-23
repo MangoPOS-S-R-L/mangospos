@@ -182,7 +182,10 @@ begin
         is_electronic, related_document_id, modification_code, modification_reason,
         issued_by, idempotency_key
       ) values (
-        v_doc.business_id, v_doc.order_id, v_doc.check_id,
+        -- Sin order_id ni check_id: idx_fd_unique_active_per_scope (20260513_0002)
+        -- admite un solo comprobante activo por orden/subcuenta, y el original
+        -- sigue activo. La nota llega a él por related_document_id.
+        v_doc.business_id, null, null,
         -- Sin payment_id: la nota no cobra (el cobro va aparte).
         null, v_doc.customer_id,
         v_note_type, v_ncf, v_seq.id,

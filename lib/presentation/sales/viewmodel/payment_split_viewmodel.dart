@@ -823,7 +823,11 @@ class PaymentSplitViewModel extends StateNotifier<PaymentSplitState> {
             .read(posSettingsRepositoryProvider)
             .getBusinessFeatures(businessId);
         if (!mounted) return;
-        _salesNotePolicy = SalesNotePolicy(enabled: features.salesNoteEnabled);
+        _salesNotePolicy = SalesNotePolicy(
+          enabled: features.salesNoteEnabled,
+          notesBeforeInvoice: features.salesNoteLimit,
+          currentCount: features.salesNoteCount,
+        );
         if (_canEdit) {
           _applySalesNotePolicy(resetSelection: true);
         }
@@ -906,13 +910,36 @@ class PaymentSplitViewModel extends StateNotifier<PaymentSplitState> {
       fiscalType: _effectiveFiscalType,
       paymentMethodCodes: _plannedMethodCodes,
     );
-    // Nunca se elige sola: solo el toque del cajero (setSalesNote) la marca.
-    // Con [resetSelection] el cobro vuelve a arrancar con factura.
+    final selectByDefault = resetSelection || !state.salesNoteAvailable;
     state = state.copyWith(
       salesNoteAvailable: available,
       salesNoteSelected:
-          available && !resetSelection && state.salesNoteSelected,
+          available &&
+          (selectByDefault
+              ? _salesNotePolicy.shouldSelectNote(
+                  fiscalType: _effectiveFiscalType,
+                  paymentMethodCodes: _plannedMethodCodes,
+                )
+              : state.salesNoteSelected),
     );
+  }
+
+  /// Solo el efectivo de consumidor final participa en este ciclo.
+  String? get salesNoteCycleMessage {
+    final methods = _plannedMethodCodes.toList();
+    final eligible =
+        _salesNotePolicy.enabled &&
+        SalesNotePolicy.isConsumerFinal(_effectiveFiscalType) &&
+        methods.isNotEmpty &&
+        methods.every((code) => code == 'cash');
+    if (!eligible) return null;
+    final count = _salesNotePolicy.currentCount;
+    final limit = _salesNotePolicy.notesBeforeInvoice;
+    if (!state.salesNoteAvailable) {
+      return 'Se utilizaron $count de $limit notas de venta. '
+          'Este cobro será factura.';
+    }
+    return 'Notas de venta: $count de $limit. Después, factura.';
   }
 
   /// True cuando la serie del comprobante es electronica (Exx / e-CF).

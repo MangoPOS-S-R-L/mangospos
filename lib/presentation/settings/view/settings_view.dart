@@ -468,6 +468,14 @@ class _SettingsViewState extends ConsumerState<SettingsView> {
             route: AppRoutes.settingsCreditNotes,
           ),
           _SettingsOption(
+            title: 'Compras y gastos menores',
+            subtitle:
+                'Comprobantes de compras a informales y de gastos menores',
+            icon: Icons.receipt_long_rounded,
+            color: Color(0xFFE0F2FE),
+            route: AppRoutes.settingsExpenseDocuments,
+          ),
+          _SettingsOption(
             title: 'Monitor de Ventas',
             subtitle: 'Visualización en tiempo real',
             icon: Icons.monitor_rounded,
