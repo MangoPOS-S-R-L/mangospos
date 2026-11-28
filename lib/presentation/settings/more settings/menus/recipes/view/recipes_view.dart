@@ -7,8 +7,10 @@ import '../../../../../../../core/inventory/unit_conversion.dart';
 import 'package:mangopos/presentation/inventory/view/widgets/unit_dropdown.dart';
 import '../../../../../../../app/router/routes.dart';
 import '../../../../../../../app/theme/mango_tokens.dart';
+import '../state/recipe_alerts.dart';
 import '../state/recipes_state.dart';
 import '../viewmodel/recipes_viewmodel.dart';
+import 'production_recipes_section.dart';
 import 'widgets/searchable_select_field.dart';
 
 /// Minúsculas y sin tildes, para que «jamon» encuentre «Jamón».
@@ -29,6 +31,12 @@ class RecipesView extends ConsumerStatefulWidget {
 class _RecipesViewState extends ConsumerState<RecipesView> {
   final _searchCtrl = TextEditingController();
   String _query = '';
+
+  /// Solo las recetas con alertas (se prende tocando la tarjeta).
+  bool _onlyAlerts = false;
+
+  /// Platos del menú o recetas de producción (insumo → insumo).
+  bool _production = false;
 
   @override
   void initState() {
@@ -83,7 +91,23 @@ class _RecipesViewState extends ConsumerState<RecipesView> {
       0,
       (sum, recipe) => sum + recipe.totalCost,
     );
-    final visible = _filter(state.recipes);
+    final productById = {for (final p in state.menuProducts) p.id: p};
+    final alertsById = {
+      for (final r in state.recipes)
+        r.id: recipeAlerts(
+          r,
+          product: productById[r.menuItemId],
+          money: currency.format,
+        ),
+    };
+    final withAlerts = alertsById.values.where((a) => a.isNotEmpty).length;
+    final orphans = trackedWithoutRecipe(state.menuProducts, state.recipes);
+    final filtered = _filter(state.recipes);
+    final visible = _onlyAlerts
+        ? filtered
+            .where((r) => alertsById[r.id]?.isNotEmpty ?? false)
+            .toList(growable: false)
+        : filtered;
 
     return Scaffold(
       backgroundColor: MangoTokens.background,
@@ -99,9 +123,49 @@ class _RecipesViewState extends ConsumerState<RecipesView> {
                   onRefresh: state.saving
                       ? null
                       : () => ref.read(recipesViewModelProvider).refresh(),
-                  onAdd: state.saving ? null : () => _openRecipeDialog(),
+                  onAdd: state.saving
+                      ? null
+                      : () => _production
+                          ? _openProductionDialog()
+                          : _openRecipeDialog(),
+                ),
+                const SizedBox(height: 16),
+                SegmentedButton<bool>(
+                  segments: [
+                    ButtonSegment(
+                      value: false,
+                      icon: const Icon(Icons.restaurant_menu, size: 18),
+                      label: Text('Platos del menú (${state.recipes.length})'),
+                    ),
+                    ButtonSegment(
+                      value: true,
+                      icon: const Icon(Icons.blender_outlined, size: 18),
+                      label: Text(
+                        'Producción (${state.productionRecipes.length})',
+                      ),
+                    ),
+                  ],
+                  selected: {_production},
+                  onSelectionChanged: (v) =>
+                      setState(() => _production = v.first),
                 ),
                 const SizedBox(height: 24),
+                if (_production)
+                  ProductionRecipesSection(
+                    recipes: state.productionRecipes,
+                    available: state.productionAvailable,
+                    loading: state.loading,
+                    currency: currency,
+                    error: state.error,
+                    onAdd: state.saving ? null : () => _openProductionDialog(),
+                    onEdit: state.saving
+                        ? null
+                        : (r) => _openProductionDialog(initial: r),
+                    onDelete: state.saving
+                        ? null
+                        : (r) => _confirmDeleteProduction(r),
+                  )
+                else ...[
                 Wrap(
                   spacing: 16,
                   runSpacing: 16,
@@ -117,12 +181,33 @@ class _RecipesViewState extends ConsumerState<RecipesView> {
                       valueColor: MangoTokens.info,
                     ),
                     _KpiCard(
-                      label: 'Costo teorico total',
+                      label: 'Costo teórico total',
                       value: currency.format(totalCost),
                       valueColor: MangoTokens.success,
                     ),
+                    _KpiCard(
+                      label: _onlyAlerts
+                          ? 'Con alertas · viendo solo estas'
+                          : 'Con alertas · toca para filtrar',
+                      value: '$withAlerts',
+                      valueColor: withAlerts > 0
+                          ? MangoTokens.warning
+                          : MangoTokens.success,
+                      onTap: withAlerts == 0 && !_onlyAlerts
+                          ? null
+                          : () => setState(() => _onlyAlerts = !_onlyAlerts),
+                    ),
                   ],
                 ),
+                if (orphans.isNotEmpty) ...[
+                  const SizedBox(height: 16),
+                  _OrphanProducts(
+                    products: orphans,
+                    onCreate: state.saving
+                        ? null
+                        : (product) => _openRecipeDialog(menuItemId: product.id),
+                  ),
+                ],
                 if (state.error != null) ...[
                   const SizedBox(height: 16),
                   Container(
@@ -169,7 +254,7 @@ class _RecipesViewState extends ConsumerState<RecipesView> {
                       ),
                     ),
                   ),
-                  if (_query.trim().isNotEmpty) ...[
+                  if (_query.trim().isNotEmpty || _onlyAlerts) ...[
                     const SizedBox(height: 8),
                     Text(
                       '${visible.length} de ${state.recipes.length} recetas',
@@ -201,7 +286,9 @@ class _RecipesViewState extends ConsumerState<RecipesView> {
                         ? Padding(
                             padding: const EdgeInsets.all(32),
                             child: Text(
-                              'Ninguna receta coincide con «${_query.trim()}».',
+                              _query.trim().isEmpty
+                                  ? 'Ninguna receta con alertas.'
+                                  : 'Ninguna receta coincide con «${_query.trim()}».',
                               style: const TextStyle(color: MangoTokens.mutedForeground),
                             ),
                           )
@@ -213,10 +300,23 @@ class _RecipesViewState extends ConsumerState<RecipesView> {
                                     child: _RecipeCard(
                                       recipe: recipe,
                                       currency: currency,
+                                      alerts: alertsById[recipe.id] ?? const [],
+                                      foodCost: foodCostPct(
+                                        recipe,
+                                        productById[recipe.menuItemId],
+                                      ),
+                                      onEnableDeduction: state.saving
+                                          ? null
+                                          : () => _confirmEnableDeduction(recipe),
                                       onEdit: state.saving
                                           ? null
                                           : () => _openRecipeDialog(
                                                 initialRecipe: recipe,
+                                              ),
+                                      onCopy: state.saving
+                                          ? null
+                                          : () => _openRecipeDialog(
+                                                copyFrom: recipe,
                                               ),
                                       onDelete: state.saving
                                           ? null
@@ -228,6 +328,7 @@ class _RecipesViewState extends ConsumerState<RecipesView> {
                           ),
                   ),
                 ),
+                ],
               ],
             ),
           ),
@@ -246,7 +347,11 @@ class _RecipesViewState extends ConsumerState<RecipesView> {
     );
   }
 
-  Future<void> _openRecipeDialog({RecipeSummary? initialRecipe}) async {
+  Future<void> _openRecipeDialog({
+    RecipeSummary? initialRecipe,
+    String? menuItemId,
+    RecipeSummary? copyFrom,
+  }) async {
     final state = ref.read(recipesViewModelProvider).state;
     final result = await showDialog<_RecipeFormResult>(
       context: context,
@@ -254,18 +359,97 @@ class _RecipesViewState extends ConsumerState<RecipesView> {
       builder: (_) => _RecipeFormDialog(
         menuProducts: state.menuProducts,
         inventoryItems: state.inventoryItems,
+        recipes: state.recipes,
         initialRecipe: initialRecipe,
+        initialMenuItemId: menuItemId,
+        copyFrom: copyFrom,
       ),
     );
 
     if (result == null) return;
 
     await ref.read(recipesViewModelProvider).saveRecipe(
-      menuItemId: result.menuItemId,
+      menuItemId: result.targetId,
+      yieldQuantity: result.yieldQuantity,
+      instructions: result.instructions,
+      ingredients: result.ingredients,
+      enableDeduction: result.enableDeduction,
+    );
+  }
+
+  Future<void> _openProductionDialog({ProductionRecipe? initial}) async {
+    final state = ref.read(recipesViewModelProvider).state;
+    final result = await showDialog<_RecipeFormResult>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => _RecipeFormDialog(
+        production: true,
+        menuProducts: const [],
+        inventoryItems: state.inventoryItems,
+        productionRecipes: state.productionRecipes,
+        initialProduction: initial,
+      ),
+    );
+    if (result == null) return;
+    await ref.read(recipesViewModelProvider).saveProductionRecipe(
+      itemId: result.targetId,
       yieldQuantity: result.yieldQuantity,
       instructions: result.instructions,
       ingredients: result.ingredients,
     );
+  }
+
+  Future<void> _confirmDeleteProduction(ProductionRecipe recipe) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Eliminar receta de producción'),
+        content: Text(
+          'Se elimina la receta de «${recipe.itemName}». Las órdenes de '
+          'producción ya creadas no cambian: guardaron sus cantidades.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Cancelar'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Eliminar'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    await ref
+        .read(recipesViewModelProvider)
+        .deleteProductionRecipe(recipe.itemId);
+  }
+
+  /// Dice qué cambia antes de hacerlo: desde ahora cada venta descuenta.
+  Future<void> _confirmEnableDeduction(RecipeSummary recipe) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Activar descuento'),
+        content: Text(
+          'Desde ahora, cada venta de «${recipe.menuItemName}» descuenta sus '
+          'ingredientes del inventario. Las ventas anteriores no se tocan.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Cancelar'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Activar'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    await ref.read(recipesViewModelProvider).enableDeduction(recipe.menuItemId);
   }
 
   Future<void> _confirmDelete(RecipeSummary recipe) async {
@@ -346,15 +530,26 @@ class _KpiCard extends StatelessWidget {
   final String label;
   final String value;
   final Color valueColor;
+  final VoidCallback? onTap;
 
   const _KpiCard({
     required this.label,
     required this.value,
     required this.valueColor,
+    this.onTap,
   });
 
   @override
   Widget build(BuildContext context) {
+    final card = _card();
+    if (onTap == null) return card;
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      child: GestureDetector(onTap: onTap, child: card),
+    );
+  }
+
+  Widget _card() {
     return Container(
       width: 240,
       padding: const EdgeInsets.all(20),
@@ -379,13 +574,25 @@ class _KpiCard extends StatelessWidget {
 class _RecipeCard extends StatelessWidget {
   final RecipeSummary recipe;
   final NumberFormat currency;
+  final List<RecipeAlert> alerts;
+
+  /// Costo de lo que descuenta una venta ÷ precio, en %. null sin precio.
+  final double? foodCost;
+  final VoidCallback? onEnableDeduction;
   final VoidCallback? onEdit;
+
+  /// Abre una receta NUEVA con estos ingredientes, para otro plato (P5).
+  final VoidCallback? onCopy;
   final VoidCallback? onDelete;
 
   const _RecipeCard({
     required this.recipe,
     required this.currency,
+    this.alerts = const [],
+    this.foodCost,
+    this.onEnableDeduction,
     required this.onEdit,
+    this.onCopy,
     required this.onDelete,
   });
 
@@ -434,6 +641,12 @@ class _RecipeCard extends StatelessWidget {
                 ),
                 const SizedBox(width: 8),
                 TextButton.icon(
+                  onPressed: onCopy,
+                  icon: const Icon(Icons.copy_outlined),
+                  label: const Text('Copiar a otro plato'),
+                ),
+                const SizedBox(width: 8),
+                TextButton.icon(
                   onPressed: onDelete,
                   icon: const Icon(Icons.delete_outline),
                   label: const Text('Eliminar'),
@@ -449,8 +662,23 @@ class _RecipeCard extends StatelessWidget {
                 Text('Ingredientes: ${recipe.ingredients.length}'),
                 Text('Costo total: ${currency.format(recipe.totalCost)}'),
                 Text('Costo x rendimiento: ${currency.format(recipe.costPerYield)}'),
+                if (foodCost != null)
+                  Text('Costo / precio: ${foodCost!.toStringAsFixed(1)}%'),
               ],
             ),
+            if (alerts.isNotEmpty) ...[
+              const SizedBox(height: 12),
+              for (final alert in alerts) _AlertLine(alert: alert),
+              if (alerts.any((a) => a.kind == RecipeAlertKind.notDeducting))
+                Padding(
+                  padding: const EdgeInsets.only(top: 4),
+                  child: FilledButton.tonalIcon(
+                    onPressed: onEnableDeduction,
+                    icon: const Icon(Icons.inventory_2_outlined, size: 18),
+                    label: const Text('Activar descuento'),
+                  ),
+                ),
+            ],
             if (recipe.instructions.trim().isNotEmpty) ...[
               const SizedBox(height: 12),
               Text(
@@ -472,7 +700,7 @@ class _RecipeCard extends StatelessWidget {
                       ),
                     ),
                     Text(
-                      '${ingredient.quantity.toStringAsFixed(2)} ${ingredient.unit}',
+                      '${formatUnitQty(ingredient.quantity)} ${ingredient.unit}',
                       style: MangoTokens.label(),
                     ),
                     const SizedBox(width: 16),
@@ -491,17 +719,95 @@ class _RecipeCard extends StatelessWidget {
   }
 }
 
+class _AlertLine extends StatelessWidget {
+  final RecipeAlert alert;
+
+  const _AlertLine({required this.alert});
+
+  @override
+  Widget build(BuildContext context) {
+    final isError = alert.level == RecipeAlertLevel.error;
+    final color = isError ? MangoTokens.destructive : MangoTokens.warning;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 6),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(
+            isError ? Icons.error_outline : Icons.warning_amber_rounded,
+            size: 18,
+            color: color,
+          ),
+          const SizedBox(width: 8),
+          Expanded(child: Text(alert.message, style: MangoTokens.body())),
+        ],
+      ),
+    );
+  }
+}
+
+/// Productos Inventariables que se venden sin descontar nada: no tienen
+/// receta ni insumo ligado.
+class _OrphanProducts extends StatelessWidget {
+  final List<RecipeMenuProduct> products;
+  final void Function(RecipeMenuProduct product)? onCreate;
+
+  const _OrphanProducts({required this.products, required this.onCreate});
+
+  @override
+  Widget build(BuildContext context) {
+    final n = products.length;
+    return Container(
+      decoration: BoxDecoration(
+        color: MangoTokens.card,
+        borderRadius: BorderRadius.circular(MangoTokens.radius),
+        border: Border.all(color: MangoTokens.warning.withValues(alpha: 0.5)),
+      ),
+      child: ExpansionTile(
+        shape: const Border(),
+        leading: const Icon(Icons.warning_amber_rounded, color: MangoTokens.warning),
+        title: Text(
+          n == 1
+              ? '1 producto Inventariable sin receta'
+              : '$n productos Inventariables sin receta',
+          style: MangoTokens.body().copyWith(fontWeight: FontWeight.w700),
+        ),
+        subtitle: const Text(
+          'Se venden sin descontar nada: no tienen receta ni insumo ligado.',
+        ),
+        children: [
+          for (final p in products)
+            ListTile(
+              dense: true,
+              title: Text(p.name),
+              trailing: TextButton(
+                onPressed: onCreate == null ? null : () => onCreate!(p),
+                child: const Text('Crear receta'),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
 class _RecipeFormResult {
-  final String menuItemId;
+  /// Producto del menú (receta de plato) o insumo que se produce.
+  final String targetId;
   final double yieldQuantity;
   final String? instructions;
   final List<RecipeDraftIngredient> ingredients;
 
+  /// Marcar el producto Inventariable al guardar, para que sus ventas
+  /// descuenten la receta.
+  final bool enableDeduction;
+
   const _RecipeFormResult({
-    required this.menuItemId,
+    required this.targetId,
     required this.yieldQuantity,
     required this.instructions,
     required this.ingredients,
+    this.enableDeduction = false,
   });
 }
 
@@ -510,10 +816,34 @@ class _RecipeFormDialog extends StatefulWidget {
   final List<RecipeInventoryItem> inventoryItems;
   final RecipeSummary? initialRecipe;
 
+  /// Producto ya elegido para una receta nueva («Crear receta» desde la
+  /// lista de Inventariables sin receta).
+  final String? initialMenuItemId;
+
+  /// Todas las recetas: para copiar ingredientes y para avisar qué producto
+  /// ya tiene la suya.
+  final List<RecipeSummary> recipes;
+
+  /// Receta NUEVA que arranca con los ingredientes de esta (P5).
+  final RecipeSummary? copyFrom;
+
+  /// Receta de PRODUCCIÓN: el destino es un insumo, no un plato (P6).
+  final bool production;
+  final ProductionRecipe? initialProduction;
+
+  /// Para avisar qué insumo ya tiene receta de producción.
+  final List<ProductionRecipe> productionRecipes;
+
   const _RecipeFormDialog({
     required this.menuProducts,
     required this.inventoryItems,
+    this.recipes = const [],
     this.initialRecipe,
+    this.initialMenuItemId,
+    this.copyFrom,
+    this.production = false,
+    this.initialProduction,
+    this.productionRecipes = const [],
   });
 
   @override
@@ -524,31 +854,106 @@ class _RecipeFormDialogState extends State<_RecipeFormDialog> {
   final _yieldController = TextEditingController(text: '1');
   final _instructionsController = TextEditingController();
   String? _menuItemId;
+
+  /// Insumo que se produce (solo en recetas de producción).
+  String? _targetItemId;
   final List<_IngredientDraftRow> _rows = <_IngredientDraftRow>[];
+
+  bool get _editing =>
+      widget.initialRecipe != null || widget.initialProduction != null;
+
+  /// Solo se ofrece si el producto no está marcado Inventariable.
+  bool _enableDeduction = true;
+
+  /// Por qué no se guardó (antes el botón no hacía nada y no decía nada).
+  String? _formError;
+
+  /// Receta de la que salieron los ingredientes, para decirlo.
+  String? _copiedFrom;
+
+  /// Ingredientes que no se copiaron porque el insumo está inactivo o ya no
+  /// existe: el editor no los ofrece y se guardarían en otra unidad.
+  int _skippedOnCopy = 0;
+
+  /// Sin redondear a 2 decimales: 1 oz guardada como 0.0625 lb volvía como
+  /// «0.06» y al guardar la receta se perdía un 4 %.
+  static String _qtyText(double v) {
+    var s = v.toStringAsFixed(6);
+    if (s.contains('.')) {
+      while (s.endsWith('0')) {
+        s = s.substring(0, s.length - 1);
+      }
+      if (s.endsWith('.')) s = s.substring(0, s.length - 1);
+    }
+    return s;
+  }
 
   @override
   void initState() {
     super.initState();
     final initial = widget.initialRecipe;
-    _menuItemId = initial?.menuItemId ??
-        (widget.menuProducts.isEmpty ? null : widget.menuProducts.first.id);
-    if (initial != null) {
-      _yieldController.text = initial.yieldQuantity.toStringAsFixed(2);
-      _instructionsController.text = initial.instructions;
-      for (final ingredient in initial.ingredients) {
+    final production = widget.initialProduction;
+    // Una receta nueva arranca SIN producto: con el primero de la lista
+    // preseleccionado, guardar sin mirar reemplazaba la receta de ese plato.
+    _menuItemId = initial?.menuItemId ?? widget.initialMenuItemId;
+    _targetItemId = production?.itemId;
+    final yieldQty = initial?.yieldQuantity ?? production?.yieldQuantity;
+    final ingredients = initial?.ingredients ?? production?.ingredients;
+    if (yieldQty != null) {
+      _yieldController.text = _qtyText(yieldQty);
+      _instructionsController.text =
+          initial?.instructions ?? production?.instructions ?? '';
+      for (final ingredient in ingredients ?? const <RecipeIngredientEntry>[]) {
         _rows.add(
           _IngredientDraftRow(
             inventoryItemId: ingredient.inventoryItemId,
-            quantity: ingredient.quantity.toStringAsFixed(2),
+            quantity: _qtyText(ingredient.quantity),
             unit: ingredient.unit,
           ),
         );
       }
     }
+    final template = widget.copyFrom;
+    if (initial == null && template != null) _applyTemplate(template);
     if (_rows.isEmpty) {
       _rows.add(_IngredientDraftRow());
     }
   }
+
+  /// Pone los ingredientes, el rendimiento y las instrucciones de [template]
+  /// en esta receta. Reemplaza las filas: copiar es empezar de esa receta.
+  void _applyTemplate(RecipeSummary template) {
+    for (final row in _rows) {
+      row.dispose();
+    }
+    final usable = [
+      for (final ingredient in template.ingredients)
+        if (_itemById(ingredient.inventoryItemId) != null) ingredient,
+    ];
+    _skippedOnCopy = template.ingredients.length - usable.length;
+    _rows
+      ..clear()
+      ..addAll([
+        for (final ingredient in usable)
+          _IngredientDraftRow(
+            inventoryItemId: ingredient.inventoryItemId,
+            quantity: _qtyText(ingredient.quantity),
+            unit: ingredient.unit,
+          ),
+      ]);
+    if (_rows.isEmpty) _rows.add(_IngredientDraftRow());
+    _yieldController.text = _qtyText(template.yieldQuantity);
+    if (_instructionsController.text.trim().isEmpty) {
+      _instructionsController.text = template.instructions;
+    }
+    _copiedFrom = template.menuItemName;
+  }
+
+  /// El producto elegido ya tiene receta (y no es la que se está editando).
+  bool get _replacesRecipe =>
+      widget.initialRecipe == null &&
+      _menuItemId != null &&
+      widget.recipes.any((r) => r.menuItemId == _menuItemId);
 
   @override
   void dispose() {
@@ -563,31 +968,102 @@ class _RecipeFormDialogState extends State<_RecipeFormDialog> {
   @override
   Widget build(BuildContext context) {
     return AlertDialog(
-      title: Text(widget.initialRecipe == null ? 'Nueva receta' : 'Editar receta'),
+      title: Text(
+        widget.production
+            ? (_editing
+                ? 'Editar receta de producción'
+                : 'Nueva receta de producción')
+            : (_editing ? 'Editar receta' : 'Nueva receta'),
+      ),
       content: SizedBox(
         width: 720,
         child: SingleChildScrollView(
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
+              if (widget.production) ..._productionTarget() else ...[
               SearchableSelectField<RecipeMenuProduct>(
                 labelText: 'Producto',
                 hintText: 'Busca el producto por nombre...',
                 items: widget.menuProducts,
                 selected: _productById(_menuItemId),
                 labelOf: (product) => product.name,
-                subtitleOf: (product) =>
-                    product.isActive ? null : 'Producto inactivo',
+                subtitleOf: (product) => [
+                  if (!product.isActive) 'Producto inactivo',
+                  if (widget.initialRecipe == null &&
+                      widget.recipes.any((r) => r.menuItemId == product.id))
+                    'Ya tiene receta',
+                ].join(' · ').nullIfEmpty,
                 // El producto de una receta ya creada no se puede cambiar.
                 enabled: widget.initialRecipe == null,
-                onSelected: (product) =>
-                    setState(() => _menuItemId = product.id),
+                onSelected: (product) => setState(() {
+                  _menuItemId = product.id;
+                  _formError = null;
+                }),
               ),
+              if (_replacesRecipe)
+                Padding(
+                  padding: const EdgeInsets.only(top: 6),
+                  child: Text(
+                    '«${_productById(_menuItemId)?.name}» ya tiene receta: al '
+                    'guardar, esta la reemplaza.',
+                    style: const TextStyle(color: MangoTokens.warning),
+                  ),
+                ),
+              if (widget.initialRecipe == null) ...[
+                const SizedBox(height: 12),
+                SearchableSelectField<RecipeSummary>(
+                  labelText: 'Copiar ingredientes de otra receta (opcional)',
+                  hintText: 'Busca la receta por plato...',
+                  items: widget.recipes,
+                  selected: null,
+                  labelOf: (recipe) => recipe.menuItemName,
+                  subtitleOf: (recipe) =>
+                      '${recipe.ingredients.length} ingrediente(s)',
+                  onSelected: (recipe) =>
+                      setState(() => _applyTemplate(recipe)),
+                ),
+                if (_copiedFrom != null)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 6),
+                    child: Text(
+                      'Ingredientes copiados de «$_copiedFrom». Ajusta lo que '
+                      'cambie en este plato.'
+                      '${_skippedOnCopy > 0 ? ' $_skippedOnCopy ingrediente(s) '
+                          'inactivo(s) no se copiaron.' : ''}',
+                      style: MangoTokens.label(),
+                    ),
+                  ),
+              ],
+              ],
+              if (_productById(_menuItemId)?.isInventoryTracked == false)
+                CheckboxListTile(
+                  value: _enableDeduction,
+                  contentPadding: EdgeInsets.zero,
+                  controlAffinity: ListTileControlAffinity.leading,
+                  title: const Text('Descontar estos ingredientes en cada venta'),
+                  subtitle: const Text(
+                    'El producto no está marcado Inventariable: sin esto, sus '
+                    'ventas no descuentan la receta.',
+                  ),
+                  onChanged: (v) => setState(() => _enableDeduction = v ?? false),
+                ),
               const SizedBox(height: 12),
               TextField(
                 controller: _yieldController,
                 keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                decoration: const InputDecoration(labelText: 'Rendimiento'),
+                decoration: widget.production
+                    ? InputDecoration(
+                        labelText: 'Produce (en '
+                            '${unitShortLabel(_itemById(_targetItemId)?.unit ?? 'unidad')})',
+                        helperText: 'Cuánto sale de esta receta, en la unidad '
+                            'del insumo que se produce.',
+                      )
+                    : const InputDecoration(
+                        labelText: 'Rendimiento',
+                        helperText: 'Cada venta descuenta la receta completa: '
+                            'escribe las cantidades de UNA porción.',
+                      ),
               ),
               const SizedBox(height: 12),
               TextField(
@@ -615,6 +1091,14 @@ class _RecipeFormDialogState extends State<_RecipeFormDialog> {
               ),
               const SizedBox(height: 8),
               ..._buildRows(),
+              if (_formError != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: Text(
+                    _formError!,
+                    style: const TextStyle(color: MangoTokens.destructive),
+                  ),
+                ),
             ],
           ),
         ),
@@ -632,6 +1116,44 @@ class _RecipeFormDialogState extends State<_RecipeFormDialog> {
     );
   }
 
+  /// Selector del insumo que se produce, con aviso si ya tiene receta.
+  List<Widget> _productionTarget() {
+    final taken = {for (final r in widget.productionRecipes) r.itemId};
+    final target = _itemById(_targetItemId);
+    return [
+      SearchableSelectField<RecipeInventoryItem>(
+        labelText: 'Insumo que se produce',
+        hintText: 'Ej. pollo porcionado, salsa de la casa...',
+        items: widget.inventoryItems,
+        selected: target,
+        labelOf: (item) => item.name,
+        subtitleOf: (item) => [
+          unitShortLabel(item.unit),
+          if (!_editing && taken.contains(item.id)) 'Ya tiene receta',
+        ].join(' · '),
+        keywordsOf: (item) => [item.sku],
+        enabled: !_editing,
+        onSelected: (item) => setState(() {
+          _targetItemId = item.id;
+          _formError = null;
+          // Si ya estaba como ingrediente, se quita: no puede ser las dos cosas.
+          for (final row in _rows) {
+            if (row.inventoryItemId == item.id) row.inventoryItemId = null;
+          }
+        }),
+      ),
+      if (!_editing && target != null && taken.contains(target.id))
+        Padding(
+          padding: const EdgeInsets.only(top: 6),
+          child: Text(
+            '«${target.name}» ya tiene receta de producción: al guardar, esta '
+            'la reemplaza.',
+            style: const TextStyle(color: MangoTokens.warning),
+          ),
+        ),
+    ];
+  }
+
   List<Widget> _buildRows() {
     return List<Widget>.generate(_rows.length, (index) {
       final row = _rows[index];
@@ -645,7 +1167,12 @@ class _RecipeFormDialogState extends State<_RecipeFormDialog> {
               child: SearchableSelectField<RecipeInventoryItem>(
                 labelText: 'Insumo',
                 hintText: 'Busca por nombre o SKU...',
-                items: widget.inventoryItems,
+                // Un insumo no es ingrediente de sí mismo.
+                items: widget.production && _targetItemId != null
+                    ? widget.inventoryItems
+                        .where((i) => i.id != _targetItemId)
+                        .toList(growable: false)
+                    : widget.inventoryItems,
                 selected: _itemById(row.inventoryItemId),
                 labelOf: (item) => item.name,
                 subtitleOf: (item) => item.sku.trim().isEmpty
@@ -768,11 +1295,19 @@ class _RecipeFormDialogState extends State<_RecipeFormDialog> {
       );
 
   void _submit() {
-    final menuItemId = _menuItemId;
-    if (menuItemId == null || menuItemId.isEmpty) return;
+    final menuItemId = widget.production ? _targetItemId : _menuItemId;
+    if (menuItemId == null || menuItemId.isEmpty) {
+      setState(() => _formError = widget.production
+          ? 'Elige el insumo que se produce.'
+          : 'Elige el producto de la receta.');
+      return;
+    }
 
     final yieldQuantity = double.tryParse(_yieldController.text.trim()) ?? 0;
-    if (yieldQuantity <= 0) return;
+    if (yieldQuantity <= 0) {
+      setState(() => _formError = 'El rendimiento tiene que ser mayor que 0.');
+      return;
+    }
 
     // Convertimos cada ingrediente a la UNIDAD BASE del insumo al guardar, para
     // que el descuento de stock (que opera en unidad base) sea correcto.
@@ -798,16 +1333,23 @@ class _RecipeFormDialogState extends State<_RecipeFormDialog> {
       );
     }
 
-    if (ingredients.isEmpty) return;
+    if (ingredients.isEmpty) {
+      setState(() => _formError =
+          'Agrega al menos un ingrediente con cantidad mayor que 0.');
+      return;
+    }
 
     Navigator.of(context).pop(
       _RecipeFormResult(
-        menuItemId: menuItemId,
+        targetId: menuItemId,
         yieldQuantity: yieldQuantity,
         instructions: _instructionsController.text.trim().isEmpty
             ? null
             : _instructionsController.text.trim(),
         ingredients: ingredients,
+        enableDeduction: !widget.production &&
+            _productById(menuItemId)?.isInventoryTracked == false &&
+            _enableDeduction,
       ),
     );
   }
@@ -833,4 +1375,8 @@ class _IngredientDraftRow {
     quantity.dispose();
     unit.dispose();
   }
+}
+
+extension on String {
+  String? get nullIfEmpty => isEmpty ? null : this;
 }

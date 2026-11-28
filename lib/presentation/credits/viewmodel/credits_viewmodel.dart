@@ -6,6 +6,7 @@ import 'package:mangopos/data/repositories/cashier_repository.dart';
 import 'package:mangopos/data/repositories/credits_repository.dart';
 import 'package:mangopos/data/utils/business_id_resolver.dart';
 import 'package:mangopos/services/session/session_controller.dart';
+import '../state/credit_ncf_change.dart';
 import '../state/credit_payment_receipt.dart';
 import 'package:mangopos/core/utils/friendly_error.dart';
 
@@ -34,6 +35,10 @@ class CreditsViewModel extends ChangeNotifier {
   List<Map<String, dynamic>> _receivables = [];
   List<Map<String, dynamic>> _payables = [];
 
+  /// Sube con cada carga; una recarga silenciosa que termina después de otra
+  /// más nueva no pisa ese resultado.
+  int _loadGeneration = 0;
+
   CreditsViewModel(this._repository, {bool Function()? canOperateAnyDevice})
     : _canOperateAnyDevice = canOperateAnyDevice;
 
@@ -44,6 +49,7 @@ class CreditsViewModel extends ChangeNotifier {
   List<Map<String, dynamic>> get payables => _payables;
 
   Future<void> init() async {
+    _loadGeneration++;
     _isLoading = true;
     _error = null;
     notifyListeners();
@@ -64,6 +70,7 @@ class CreditsViewModel extends ChangeNotifier {
 
   Future<void> reload() async {
     if (_businessId == null) return init();
+    _loadGeneration++;
     _isLoading = true;
     notifyListeners();
     try {
@@ -77,15 +84,80 @@ class CreditsViewModel extends ChangeNotifier {
     }
   }
 
+  /// Recarga sin spinner (abono o crédito hecho en otro equipo): conserva
+  /// filtros y grupos abiertos de la pantalla y, si falla, lo que ya se ve.
+  Future<void> refreshSilently() async {
+    final bid = _businessId;
+    if (bid == null || _isLoading) return;
+    final generation = ++_loadGeneration;
+    try {
+      final lists = await _fetchLists(bid);
+      if (generation != _loadGeneration || bid != _businessId) return;
+      _receivables = lists.receivables;
+      _payables = lists.payables;
+      _error = null;
+      notifyListeners();
+    } catch (e) {
+      debugPrint('Recarga silenciosa de créditos falló: $e');
+    }
+  }
+
   Future<void> _fetchAll() async {
     final bid = _businessId;
     if (bid == null) return;
+    final lists = await _fetchLists(bid);
+    _receivables = lists.receivables;
+    _payables = lists.payables;
+  }
+
+  Future<
+    ({
+      List<Map<String, dynamic>> receivables,
+      List<Map<String, dynamic>> payables,
+    })
+  >
+  _fetchLists(String bid) async {
     final results = await Future.wait([
       _repository.getReceivables(bid),
       _repository.getPayables(bid),
     ]);
-    _receivables = results[0];
-    _payables = results[1];
+    await _attachInvoices(results[0]);
+    return (receivables: results[0], payables: results[1]);
+  }
+
+  /// Pone en cada CxC abierta su comprobante (`invoice`) y el NCF (`ncf`,
+  /// que la tarjeta ya pinta). Informativo: si falla, la lista sale igual.
+  Future<void> _attachInvoices(List<Map<String, dynamic>> credits) async {
+    final open = credits.where((c) {
+      final status = c['status'] as String?;
+      return status != 'paid' && status != 'cancelled';
+    }).toList(growable: false);
+    if (open.isEmpty) return;
+    try {
+      final invoices = await _repository.getReceivableInvoices(open);
+      for (final c in open) {
+        final row = invoices['${c['id']}'];
+        if (row == null) continue;
+        final info = CreditInvoiceInfo.fromRow(row);
+        c['invoice'] = info;
+        if (info.ncf.isNotEmpty) c['ncf'] = info.ncf;
+      }
+    } catch (e) {
+      debugPrint('credits: no se pudieron leer los comprobantes: $e');
+    }
+  }
+
+  /// Lo que debe hoy un cliente sumando todas sus facturas abiertas, sin
+  /// importar el filtro de la pantalla: es lo que reparte el abono al total.
+  double customerOpenBalance(String customerId) {
+    double total = 0;
+    for (final c in _receivables) {
+      if (c['customer_id'] != customerId) continue;
+      final status = c['status'] as String?;
+      if (status == 'paid' || status == 'cancelled') continue;
+      total += ((c['balance'] as num?) ?? 0).toDouble();
+    }
+    return total;
   }
 
   /// Vencida = con saldo y due_date pasada (status overdue solo derivado).
@@ -153,6 +225,62 @@ class CreditsViewModel extends ChangeNotifier {
     final payment = result['payment'];
     if (payment is! Map) return null;
     return CreditPaymentReceipt.fromRpc(Map<String, dynamic>.from(payment));
+  }
+
+  /// Abono al total de un cliente: el servidor lo reparte del crédito que
+  /// vence primero al último y devuelve UN recibo con las facturas cubiertas.
+  Future<CreditPaymentReceipt> registerCustomerAbono({
+    required String customerId,
+    required double amount,
+    required String paymentMethodCode,
+    String? reference,
+  }) async {
+    final sessionId = await _resolveCashSessionId(
+      requiredForCash: paymentMethodCode == 'cash',
+    );
+    final result = await _repository.registerCustomerAbono(
+      customerId: customerId,
+      amount: amount,
+      paymentMethodCode: paymentMethodCode,
+      reference: reference,
+      sessionId: sessionId,
+    );
+    await reload();
+    return CreditPaymentReceipt.fromCustomerAbono(result);
+  }
+
+  Future<({List<String> types, bool ecfEnabled})> loadSaleNcfOptions() async {
+    final bid = _businessId;
+    if (bid == null) return (types: const <String>[], ecfEnabled: false);
+    return _repository.getSaleNcfOptions(bid);
+  }
+
+  /// Cambia el comprobante de una venta a crédito. Los e-CF nuevos (la nota
+  /// E34 y la factura) se mandan a la DGII enseguida; si no alcanza, quedan
+  /// en la cola.
+  Future<CreditNcfChangeResult> changeCreditNcfType({
+    required String creditId,
+    required String newType,
+    String? customerRnc,
+    String? customerName,
+    String? reason,
+  }) async {
+    final map = await _repository.changeCreditNcfType(
+      creditId: creditId,
+      newType: newType,
+      customerRnc: customerRnc,
+      customerName: customerName,
+      reason: reason,
+    );
+    final result = CreditNcfChangeResult.fromMap(map);
+    if (result.isElectronic) {
+      await Future.wait([
+        if (result.noteId != null) _repository.pushEcfNow(result.noteId!),
+        if (result.newId.isNotEmpty) _repository.pushEcfNow(result.newId),
+      ]);
+    }
+    await reload();
+    return result;
   }
 
   /// Pago/abono a una CxP. El efectivo sale de caja solo si hay caja abierta.

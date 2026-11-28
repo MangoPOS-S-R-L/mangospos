@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:mangopos/app/router/routes.dart';
 import 'package:mangopos/app/theme/mango_tokens.dart';
+import 'package:mangopos/core/realtime/live_refresh.dart';
 import 'package:mangopos/data/models/menu.dart';
 
 import '../viewmodel/menus_viewmodel.dart';
@@ -15,12 +16,24 @@ class MenusView extends ConsumerStatefulWidget {
   ConsumerState<MenusView> createState() => _MenusViewState();
 }
 
-class _MenusViewState extends ConsumerState<MenusView> {
+class _MenusViewState extends ConsumerState<MenusView> with LiveRefreshMixin {
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      ref.read(menusVmProvider.notifier).load(businessId: widget.businessId);
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      final vm = ref.read(menusVmProvider.notifier);
+      await vm.load(businessId: widget.businessId);
+      if (!mounted) return;
+      // Los conteos de productos salen de menu_item_links (sin business_id):
+      // esos los cubre la recarga al volver a la sección o al frente.
+      final bid = vm.resolvedBusinessId;
+      startLiveRefresh(
+        name: 'settings_menus',
+        tables: [
+          if (bid != null && bid != 'auto') LiveTable('menus', businessId: bid),
+        ],
+        onRefresh: vm.refreshSilently,
+      );
     });
   }
 

@@ -2,17 +2,23 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
 import 'package:mangopos/core/currency/business_currency_provider.dart';
+import 'package:mangopos/core/realtime/live_refresh.dart';
 import 'package:mangopos/core/theme/app_colors.dart';
 import 'package:mangopos/core/theme/app_radius.dart';
 import 'package:mangopos/core/theme/app_spacing.dart';
 import 'package:mangopos/core/utils/app_toast.dart';
+import 'package:mangopos/data/datasources/queries/credits_queries.dart';
 import 'package:mangopos/presentation/credits/viewmodel/credits_viewmodel.dart';
 import 'package:mangopos/services/session/session_controller.dart';
 
 import 'package:mangopos/presentation/cashier/utils/invoice_reprint.dart';
 
+import '../state/credit_ncf_change.dart';
 import '../state/credit_payment_receipt.dart';
+import '../state/customer_credit_group.dart';
 import '../utils/credit_payment_printing.dart';
+import 'widgets/change_credit_ncf_dialog.dart';
+import 'widgets/customer_credit_group_card.dart';
 
 /// Sección Créditos: cuentas por cobrar (ventas a crédito) y cuentas por
 /// pagar (compras a crédito a proveedores), con abonos e historial.
@@ -26,12 +32,15 @@ class CreditsView extends ConsumerStatefulWidget {
 enum _CreditFilter { open, overdue, all }
 
 class _CreditsViewState extends ConsumerState<CreditsView>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, LiveRefreshMixin {
   late final TabController _tabController;
   final TextEditingController _searchController = TextEditingController();
   String _search = '';
   _CreditFilter _filter = _CreditFilter.open;
   String? _lastBusinessId;
+
+  /// Clientes abiertos en Cuentas por Cobrar (se ven sus facturas).
+  final Set<String> _expandedGroups = {};
 
   @override
   void initState() {
@@ -40,9 +49,31 @@ class _CreditsViewState extends ConsumerState<CreditsView>
     _tabController.addListener(() {
       if (mounted) setState(() {});
     });
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      ref.read(creditsViewModelProvider).init();
-    });
+    // Se anota ya el negocio: si no, el primer build lo ve "cambiado" y
+    // pide una segunda carga encima de esta.
+    _lastBusinessId = ref.read(sessionProvider).activeBusinessId;
+    WidgetsBinding.instance.addPostFrameCallback((_) => _load());
+  }
+
+  /// Carga y deja escuchando los créditos del negocio: un abono o una CxC
+  /// hecha en otro equipo aparece sola, sin salir de la pantalla.
+  /// `credit_payments` no tiene business_id; el abono igual llega porque
+  /// baja el saldo de `customer_credits`.
+  Future<void> _load() async {
+    final vm = ref.read(creditsViewModelProvider);
+    await vm.init();
+    if (!mounted) return;
+    final businessId = vm.businessId;
+    if (businessId == null) return;
+    startLiveRefresh(
+      name: 'credits',
+      tables: [
+        LiveTable('customer_credits', businessId: businessId),
+        LiveTable('supplier_credits', businessId: businessId),
+        LiveTable('customers', businessId: businessId),
+      ],
+      onRefresh: vm.refreshSilently,
+    );
   }
 
   @override
@@ -65,7 +96,7 @@ class _CreditsViewState extends ConsumerState<CreditsView>
         if (mounted) {
           _searchController.clear();
           _search = '';
-          ref.read(creditsViewModelProvider).init();
+          _load();
         }
       });
     }
@@ -156,7 +187,7 @@ class _CreditsViewState extends ConsumerState<CreditsView>
                     decoration: InputDecoration(
                       hintText: isPayablesTab
                           ? 'Buscar por proveedor o número de factura'
-                          : 'Buscar por cliente',
+                          : 'Buscar por cliente o NCF',
                       prefixIcon: const Icon(Icons.search,
                           color: AppColors.mutedForeground),
                       border: OutlineInputBorder(
@@ -228,8 +259,10 @@ class _CreditsViewState extends ConsumerState<CreditsView>
       final q = _search.toLowerCase();
       final party = _partyName(c, isPayable: isPayable);
       final invoice = c['invoice_number'] as String?;
+      final ncf = c['ncf'] as String?;
       return (party ?? '').toLowerCase().contains(q) ||
-          (invoice ?? '').toLowerCase().contains(q);
+          (invoice ?? '').toLowerCase().contains(q) ||
+          (ncf ?? '').toLowerCase().contains(q);
     }).toList(growable: false);
   }
 
@@ -249,30 +282,231 @@ class _CreditsViewState extends ConsumerState<CreditsView>
         ),
       );
     }
+    if (!isPayable) return _buildReceivableGroups(filtered);
     return ListView.separated(
       itemCount: filtered.length,
       separatorBuilder: (_, _) => const SizedBox(height: AppSpacing.md),
       itemBuilder: (context, index) =>
-          _CreditCard(
-            credit: filtered[index],
-            isPayable: isPayable,
-            onAbono: () => _openAbonoDialog(
-              filtered[index],
-              isPayable: isPayable,
-            ),
-            onHistory: () => _openHistoryDialog(
-              filtered[index],
-              isPayable: isPayable,
-            ),
-            onCancel: () => _confirmCancel(
-              filtered[index],
-              isPayable: isPayable,
-            ),
-            onReprintInvoice: isPayable
-                ? null
-                : () => _reprintCreditInvoice(filtered[index]),
-          ),
+          _creditCard(filtered[index], isPayable: true),
     );
+  }
+
+  Widget _creditCard(Map<String, dynamic> credit, {required bool isPayable}) {
+    return _CreditCard(
+      credit: credit,
+      isPayable: isPayable,
+      onAbono: () => _openAbonoDialog(credit, isPayable: isPayable),
+      onHistory: () => _openHistoryDialog(credit, isPayable: isPayable),
+      onCancel: () => _confirmCancel(credit, isPayable: isPayable),
+      onReprintInvoice: isPayable ? null : () => _reprintCreditInvoice(credit),
+      onChangeNcf: isPayable || !_canChangeNcf()
+          ? null
+          : () => _changeCreditNcf(credit),
+    );
+  }
+
+  /// Cuentas por Cobrar: una tarjeta por cliente con la suma de lo que debe.
+  /// El cliente con una sola factura se ve como antes.
+  Widget _buildReceivableGroups(List<Map<String, dynamic>> filtered) {
+    final groups = groupReceivablesByCustomer(filtered);
+    final currency = currentBusinessCurrencyOrFallback(ref);
+    final canAbonar =
+        ref.read(sessionProvider.notifier).hasPermission('creditos.abonar');
+    return ListView.separated(
+      itemCount: groups.length,
+      separatorBuilder: (_, _) => const SizedBox(height: AppSpacing.md),
+      itemBuilder: (context, index) {
+        final group = groups[index];
+        if (group.credits.length == 1 || group.customerId == null) {
+          return Column(
+            children: [
+              for (final c in group.credits) ...[
+                if (c != group.credits.first)
+                  const SizedBox(height: AppSpacing.md),
+                _creditCard(c, isPayable: false),
+              ],
+            ],
+          );
+        }
+        final expanded = _expandedGroups.contains(group.key);
+        final anyPartial = group.openCredits.any((c) => c['status'] == 'partial');
+        return CustomerCreditGroupCard(
+          group: group,
+          currency: currency,
+          expanded: expanded,
+          onToggle: () => setState(() {
+            if (!_expandedGroups.remove(group.key)) {
+              _expandedGroups.add(group.key);
+            }
+          }),
+          onAbono: canAbonar && group.isOpen
+              ? () => _openCustomerAbonoDialog(group)
+              : null,
+          statusChip: _StatusChip(
+            status: !group.isOpen
+                ? (group.credits.every((c) => c['status'] == 'cancelled')
+                    ? 'cancelled'
+                    : 'paid')
+                : (anyPartial ? 'partial' : 'pending'),
+            overdue: group.hasOverdue,
+          ),
+          creditBuilder: (c) => _creditCard(c, isPayable: false),
+        );
+      },
+    );
+  }
+
+  /// Abono al total del cliente: el servidor lo reparte del crédito que
+  /// vence primero al último y devuelve un solo recibo.
+  Future<void> _openCustomerAbonoDialog(CustomerCreditGroup group) async {
+    final vm = ref.read(creditsViewModelProvider);
+    final customerId = group.customerId;
+    if (customerId == null) return;
+    final total = vm.customerOpenBalance(customerId);
+    final result = await showDialog<_AbonoResult>(
+      context: context,
+      builder: (_) => _AbonoDialog(
+        credit: {
+          'balance': total,
+          'customers': {'name': group.name},
+        },
+        isPayable: false,
+        note: 'Se aplica primero a la factura que vence primero. '
+            'Sale un solo recibo con el detalle.',
+      ),
+    );
+    if (result == null || !mounted) return;
+    try {
+      final receipt = await vm.registerCustomerAbono(
+        customerId: customerId,
+        amount: result.amount,
+        paymentMethodCode: result.methodCode,
+        reference: result.reference,
+      );
+      if (!mounted) return;
+      // El abono YA está cobrado: si el recibo no sale, falló la impresión.
+      AppToast.success(
+        context,
+        receipt.code.isEmpty
+            ? 'Abono registrado.'
+            : 'Abono ${receipt.code} registrado en '
+                '${receipt.lines.length} factura${receipt.lines.length == 1 ? '' : 's'}.',
+      );
+      await CreditPaymentPrinting.printThermal(context, ref, receipt: receipt);
+    } catch (e) {
+      if (mounted) AppToast.error(context, _friendlyError(e));
+    }
+  }
+
+  /// Mismo permiso que anular un pago (lo valida también el servidor).
+  bool _canChangeNcf() {
+    final session = ref.read(sessionProvider);
+    if (session.isOwner) return true;
+    final role = session.activeRole;
+    if (role == PosRole.administrador || role == PosRole.supervisor) {
+      return true;
+    }
+    return ref.read(sessionProvider.notifier).hasPermission('pagos.anular_pago');
+  }
+
+  /// Cambiar el comprobante de la venta (B02 → B01, E32 → E31…).
+  Future<void> _changeCreditNcf(Map<String, dynamic> credit) async {
+    final vm = ref.read(creditsViewModelProvider);
+    final current = CreditInvoiceInfo.of(credit);
+    if (current != null &&
+        ncfChangeEffect(current) == NcfChangeEffect.waitDgii) {
+      AppToast.info(context, ncfChangeExplanation(current, ''));
+      return;
+    }
+
+    ({List<String> types, bool ecfEnabled}) options;
+    Map<String, dynamic>? customer;
+    try {
+      final customerId = credit['customer_id'] as String?;
+      final results = await Future.wait<Object?>([
+        vm.loadSaleNcfOptions(),
+        if (customerId != null)
+          ref.read(creditsRepositoryProvider).getCustomerFiscalData(customerId),
+      ]);
+      options = results[0] as ({List<String> types, bool ecfEnabled});
+      customer = results.length > 1
+          ? results[1] as Map<String, dynamic>?
+          : null;
+    } catch (e) {
+      if (mounted) AppToast.error(context, creditNcfChangeErrorMessage(e));
+      return;
+    }
+    if (!mounted) return;
+
+    final targets = ncfChangeTargets(
+      currentType: current?.type ?? '',
+      currentIsElectronic: current?.isElectronic ?? options.ecfEnabled,
+      availableTypes: options.types,
+      ecfEnabled: options.ecfEnabled,
+    );
+    if (targets.isEmpty) {
+      AppToast.info(
+        context,
+        'No hay otro comprobante de venta con números disponibles. '
+        'Revisa las secuencias en Comprobantes.',
+      );
+      return;
+    }
+
+    String? pick(Object? v) {
+      final s = v?.toString().trim() ?? '';
+      return s.isEmpty ? null : s;
+    }
+
+    final request = await showDialog<ChangeCreditNcfRequest>(
+      context: context,
+      builder: (_) => ChangeCreditNcfDialog(
+        current: current,
+        targets: targets,
+        customerLabel: _partyName(credit, isPayable: false) ?? 'Cliente',
+        initialRnc: pick(customer?['tax_id']) ?? pick(current?.customerRnc),
+        initialName: pick(customer?['legal_name']) ??
+            pick(customer?['name']) ??
+            pick(current?.customerName),
+      ),
+    );
+    if (request == null || !mounted) return;
+
+    try {
+      final result = await vm.changeCreditNcfType(
+        creditId: credit['id'] as String,
+        newType: request.type,
+        customerRnc: request.rnc,
+        customerName: request.name,
+        reason: request.reason,
+      );
+      if (!mounted) return;
+      final print = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Comprobante cambiado'),
+          content: Text(result.summary),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Listo'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Imprimir factura nueva'),
+            ),
+          ],
+        ),
+      );
+      if (print == true && mounted) {
+        await _reprintCreditInvoice({
+          ...credit,
+          'fiscal_document_id': result.newId,
+        });
+      }
+    } catch (e) {
+      if (mounted) AppToast.error(context, creditNcfChangeErrorMessage(e));
+    }
   }
 
   Future<void> _openAbonoDialog(
@@ -510,6 +744,11 @@ String _friendlyError(Object e) {
   if (msg.contains('CREDIT_ALREADY_CLOSED')) {
     return 'Este crédito ya está saldado o cancelado.';
   }
+  if (msg.contains(CreditsQueries.rpcRegisterCustomerAbono) &&
+      (msg.contains('PGRST202') || msg.contains('Could not find'))) {
+    return 'Este servidor todavía no tiene el abono al total '
+        '(falta la actualización 20261123_0005).';
+  }
   return 'Error: $msg';
 }
 
@@ -599,6 +838,9 @@ class _CreditCard extends ConsumerWidget {
   final VoidCallback onHistory;
   final VoidCallback onCancel;
 
+  /// Solo CxC y con permiso: cambiar el comprobante de la venta.
+  final VoidCallback? onChangeNcf;
+
   const _CreditCard({
     required this.credit,
     required this.isPayable,
@@ -606,6 +848,7 @@ class _CreditCard extends ConsumerWidget {
     this.onReprintInvoice,
     required this.onHistory,
     required this.onCancel,
+    this.onChangeNcf,
   });
 
   /// Cancelar (condonar) solo para quien el RLS deja escribir:
@@ -749,6 +992,7 @@ class _CreditCard extends ConsumerWidget {
               if (value == 'history') onHistory();
               if (value == 'cancel') onCancel();
               if (value == 'invoice') onReprintInvoice?.call();
+              if (value == 'ncf') onChangeNcf?.call();
             },
             itemBuilder: (_) => [
               const PopupMenuItem(
@@ -763,6 +1007,14 @@ class _CreditCard extends ConsumerWidget {
                 const PopupMenuItem(
                   value: 'invoice',
                   child: Text('Reimprimir factura'),
+                ),
+              // B02 → B01 cuando el cliente vuelve pidiendo crédito fiscal
+              // (o E32 → E31). Con nota de crédito si el viejo ya cuenta
+              // para la DGII. 20261123_0006.
+              if (isOpen && onChangeNcf != null)
+                const PopupMenuItem(
+                  value: 'ncf',
+                  child: Text('Cambiar comprobante…'),
                 ),
               // Cancelar (condonar) solo para quien el RLS deja escribir:
               // CxC = owner/admin; CxP = también supervisor (manager).
@@ -835,7 +1087,14 @@ class _AbonoDialog extends ConsumerStatefulWidget {
   final Map<String, dynamic> credit;
   final bool isPayable;
 
-  const _AbonoDialog({required this.credit, required this.isPayable});
+  /// Aclaración bajo el saldo (abono al total del cliente).
+  final String? note;
+
+  const _AbonoDialog({
+    required this.credit,
+    required this.isPayable,
+    this.note,
+  });
 
   @override
   ConsumerState<_AbonoDialog> createState() => _AbonoDialogState();
@@ -881,6 +1140,16 @@ class _AbonoDialogState extends ConsumerState<_AbonoDialog> {
               '${party ?? ''} · Saldo ${currency.formatAmount(_balance)}',
               style: const TextStyle(color: AppColors.mutedForeground),
             ),
+            if (widget.note != null) ...[
+              const SizedBox(height: AppSpacing.xs),
+              Text(
+                widget.note!,
+                style: const TextStyle(
+                  fontSize: 12,
+                  color: AppColors.mutedForeground,
+                ),
+              ),
+            ],
             const SizedBox(height: AppSpacing.lg),
             TextField(
               controller: _amountCtrl,

@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:mangopos/services/session/session_controller.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
@@ -28,6 +29,23 @@ class MenusVm extends Notifier<MenusState> {
       );
     } catch (e, st) {
       state = state.copyWith(data: AsyncError(e, st));
+    }
+  }
+
+  /// Negocio ya resuelto por [load] (null hasta la primera carga).
+  String? get resolvedBusinessId => _businessId;
+
+  /// Recarga por detrás (cambios hechos en otro equipo, LiveRefresh): sin
+  /// pasar por loading, conserva búsqueda y selección; si falla, queda la
+  /// lista que había.
+  Future<void> refreshSilently() async {
+    final bid = _businessId;
+    if (bid == null || bid.isEmpty || bid == 'auto') return;
+    try {
+      final res = await _repo.list(bid, search: state.search);
+      state = state.copyWith(data: AsyncData(res));
+    } catch (e) {
+      debugPrint('MenusVm: recarga en segundo plano falló: $e');
     }
   }
 

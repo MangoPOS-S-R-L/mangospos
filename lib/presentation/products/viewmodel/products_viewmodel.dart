@@ -138,17 +138,25 @@ class ProductsViewModel extends ChangeNotifier {
   Map<String, List<Map<String, dynamic>>> get printAreasByProduct =>
       _printAreasByProduct;
   bool get isLoading => _isLoading;
+
+  /// Negocio de la última carga buena.
+  String? get businessId => _businessId;
   String? get error => _error;
   String get searchQuery => _searchQuery;
   String? get selectedCategoryFilterId => _selectedCategoryFilterId;
   String? get selectedMenuFilterId => _selectedMenuFilterId;
   String? get selectedPrintAreaFilterId => _selectedPrintAreaFilterId;
 
-  Future<void> init({String? businessId}) async {
+  /// [silent]: recarga por detrás (cambio desde otro equipo, vuelta a la
+  /// sección). Sin spinner, con la lista a la vista, y si falla la lista
+  /// queda como estaba.
+  Future<void> init({String? businessId, bool silent = false}) async {
     final generation = ++_loadGeneration;
-    _isLoading = true;
-    _error = null;
-    notifyListeners();
+    if (!silent) {
+      _isLoading = true;
+      _error = null;
+      notifyListeners();
+    }
 
     try {
       final resolvedBusinessId = businessId?.trim().isNotEmpty == true
@@ -172,7 +180,9 @@ class ProductsViewModel extends ChangeNotifier {
           _repository.getProductsCatalog(resolvedBusinessId);
       final areasFuture =
           _repository.getPrintAreasByProduct(resolvedBusinessId);
+      final presentationsFuture = _fetchPresentations(resolvedBusinessId);
       final results = await Future.wait<dynamic>([catalogFuture, areasFuture]);
+      final presentations = await presentationsFuture;
       if (generation != _loadGeneration) return;
 
       final catalog = results[0]
@@ -194,10 +204,11 @@ class ProductsViewModel extends ChangeNotifier {
       _applyStockAcrossWarehouses();
       unawaited(_refreshStockAcrossWarehouses());
       // El RPC `get_products_catalog` puede no exponer `presentation`.
-      // Merge defensivo: traemos id+presentation aparte para que el editor
-      // prellene la etiqueta y NO la borre al re-guardar. Best-effort: si la
-      // columna aún no existe (migración no aplicada), se ignora.
-      await _mergePresentations(resolvedBusinessId, generation);
+      // Merge defensivo: traemos id+presentation aparte (en paralelo con el
+      // catálogo) para que el editor prellene la etiqueta y NO la borre al
+      // re-guardar.
+      _mergePresentations(presentations);
+      _error = null;
       if (businessChanged) {
         _searchQuery = '';
         _selectedCategoryFilterId = null;
@@ -207,8 +218,11 @@ class ProductsViewModel extends ChangeNotifier {
       _sanitizeFilters();
     } catch (e) {
       if (generation != _loadGeneration) return;
-      _error = FriendlyError.humanize('Error cargando productos: $e');
       debugPrint('Error initializing ProductsViewModel: $e');
+      // Por detrás y con la lista a la vista: se queda la lista, sin aviso.
+      if (!silent || _products.isEmpty) {
+        _error = FriendlyError.humanize('Error cargando productos: $e');
+      }
     } finally {
       if (generation == _loadGeneration) {
         _isLoading = false;
@@ -257,29 +271,32 @@ class ProductsViewModel extends ChangeNotifier {
       _selectedMenuFilterId != null ||
       _selectedPrintAreaFilterId != null;
 
-  /// Trae `id, presentation` de menu_items y lo mergea en `_products`. El
-  /// RPC del catálogo no siempre expone la columna; sin esto, editar un
-  /// producto mostraría la etiqueta vacía y al re-guardar la borraría.
-  /// Best-effort: si la columna no existe (migración pendiente), se ignora.
-  Future<void> _mergePresentations(String businessId, int generation) async {
+  /// Trae `id → presentation` de menu_items. El RPC del catálogo no siempre
+  /// expone la columna; sin esto, editar un producto mostraría la etiqueta
+  /// vacía y al re-guardar la borraría. Best-effort: si la columna no existe
+  /// (migración pendiente) o falla, devuelve vacío.
+  Future<Map<String, dynamic>> _fetchPresentations(String businessId) async {
     try {
       final rows = await _supabase
           .from('menu_items')
           .select('id, presentation')
           .eq('business_id', businessId);
-      if (generation != _loadGeneration) return;
-      final byId = <String, dynamic>{
+      return <String, dynamic>{
         for (final r in (rows as List))
           (r as Map)['id'].toString(): r['presentation'],
       };
-      for (final p in _products) {
-        final id = p['id']?.toString();
-        if (id != null && byId.containsKey(id)) {
-          p['presentation'] = byId[id];
-        }
-      }
     } catch (_) {
       // Columna inexistente o sin permisos: la etiqueta no es crítica.
+      return const {};
+    }
+  }
+
+  void _mergePresentations(Map<String, dynamic> byId) {
+    for (final p in _products) {
+      final id = p['id']?.toString();
+      if (id != null && byId.containsKey(id)) {
+        p['presentation'] = byId[id];
+      }
     }
   }
 

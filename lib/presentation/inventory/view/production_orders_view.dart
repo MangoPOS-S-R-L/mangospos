@@ -565,7 +565,7 @@ class _CreateProductionOrderDialogState
         ),
         const SizedBox(height: 4),
         const Text(
-          'Solo se listan inventory items que tienen receta de producción.',
+          'Solo se listan los insumos que tienen receta de producción.',
           style: TextStyle(fontSize: 12, color: MangoColors.muted),
         ),
         const SizedBox(height: 16),
@@ -578,9 +578,9 @@ class _CreateProductionOrderDialogState
               border: Border.all(color: const Color(0xFFFFD7B5)),
             ),
             child: const Text(
-              'No tienes inventory items con receta de producción. Crea una '
-              'receta primero (en /menu/recipes selecciona un inventory_item '
-              'como target).',
+              'Ningún insumo tiene receta de producción todavía. Créala en '
+              'Configuración › Recetas › Producción: qué insumos entran y cuánto '
+              'sale del lote.',
               style: TextStyle(fontSize: 12),
             ),
           )

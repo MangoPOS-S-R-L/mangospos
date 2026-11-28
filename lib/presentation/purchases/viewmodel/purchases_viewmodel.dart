@@ -530,34 +530,105 @@ class PurchasesViewModel extends ChangeNotifier {
     return _repository.requiresGoodsReceipt(businessId);
   }
 
+  /// Sube con cada recarga normal y con cada página extra: una recarga
+  /// silenciosa que vuelve después de alguna de ellas trae datos viejos (otro
+  /// filtro, menos páginas) y se descarta.
+  int _reloadGeneration = 0;
+
   Future<void> _reload() async {
+    _reloadGeneration++;
     final businessId = _state.businessId;
     if (businessId == null) {
       throw Exception('No hay negocio activo.');
     }
 
+    final data = await _fetchList(
+      businessId: businessId,
+      status: _state.selectedStatus,
+      limit: PurchasesState.ordersPageSize,
+    );
+
+    _state = _state.copyWith(
+      loading: false,
+      suppliers: data.suppliers,
+      warehouses: data.warehouses,
+      inventoryItems: data.inventoryItems,
+      orders: data.orders,
+      ordersHasMore: data.orders.length == PurchasesState.ordersPageSize,
+      totalsByStatus: data.totals,
+      clearError: true,
+    );
+    notifyListeners();
+  }
+
+  /// Lo que cambió en otro equipo (Realtime, volver a la sección, volver la
+  /// app al frente): relee sin spinner y conserva el filtro y las páginas ya
+  /// cargadas. Si falla, la lista queda como estaba. Con otra carga o un
+  /// guardado en curso no hace nada: esa ya trae lo último.
+  Future<void> refreshSilently() async {
+    final businessId = _state.businessId;
+    if (businessId == null || _state.loading || _state.saving) return;
+    if (_state.ordersLoadingMore) return;
+    final generation = _reloadGeneration;
+    final limit = _state.orders.length > PurchasesState.ordersPageSize
+        ? _state.orders.length
+        : PurchasesState.ordersPageSize;
+    try {
+      final data = await _fetchList(
+        businessId: businessId,
+        status: _state.selectedStatus,
+        limit: limit,
+      );
+      if (generation != _reloadGeneration ||
+          businessId != _state.businessId ||
+          _state.loading) {
+        return;
+      }
+      _state = _state.copyWith(
+        suppliers: data.suppliers,
+        warehouses: data.warehouses,
+        inventoryItems: data.inventoryItems,
+        orders: data.orders,
+        ordersHasMore: data.orders.length == limit,
+        totalsByStatus: data.totals,
+      );
+      notifyListeners();
+    } catch (e) {
+      debugPrint('[compras] recarga silenciosa falló: $e');
+    }
+  }
+
+  Future<
+    ({
+      List<PurchaseSupplier> suppliers,
+      List<PurchaseWarehouse> warehouses,
+      List<PurchaseInventoryItem> inventoryItems,
+      List<PurchaseOrderSummary> orders,
+      Map<String, double> totals,
+    })
+  >
+  _fetchList({
+    required String businessId,
+    required String? status,
+    required int limit,
+  }) async {
     final suppliers = await _repository.getSuppliers(businessId);
     final warehouses = await _repository.getWarehouses(businessId);
     final inventoryItems = await _repository.getInventoryItems(businessId);
     final orders = await _repository.getOrders(
       businessId: businessId,
-      status: _state.selectedStatus,
-      limit: PurchasesState.ordersPageSize,
+      status: status,
+      limit: limit,
       offset: 0,
     );
     final totals = await _repository.getOrderTotalsByStatus(businessId);
-
-    _state = _state.copyWith(
-      loading: false,
+    return (
       suppliers: suppliers,
       warehouses: warehouses,
       inventoryItems: inventoryItems,
       orders: orders,
-      ordersHasMore: orders.length == PurchasesState.ordersPageSize,
-      totalsByStatus: totals,
-      clearError: true,
+      totals: totals,
     );
-    notifyListeners();
   }
 
   /// Carga la siguiente página de órdenes y la concatena a la lista actual.
@@ -567,6 +638,7 @@ class PurchasesViewModel extends ChangeNotifier {
     if (businessId == null) return;
     if (_state.ordersLoadingMore || _state.loading) return;
     if (!_state.ordersHasMore) return;
+    _reloadGeneration++;
     _state = _state.copyWith(ordersLoadingMore: true, clearError: true);
     notifyListeners();
     try {

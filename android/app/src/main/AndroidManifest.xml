@@ -43,7 +43,23 @@
             android:name=".PrinterForegroundService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
+
+        <!-- Actualizaciones: comparte con el instalador de Android solo el
+             APK que la app bajó y verificó (files/updates). Ver
+             UpdateInstaller.kt. -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.updates"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/update_paths" />
+        </provider>
     </application>
+
+    <!-- Actualizaciones: abrir el instalador del sistema con el APK nuevo. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
 
     <!-- Network -->
     <uses-permission android:name="android.permission.INTERNET"/>

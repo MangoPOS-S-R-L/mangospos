@@ -18,6 +18,10 @@ import 'package:supabase_flutter/supabase_flutter.dart' show Supabase;
 import '../../../../core/inventory/item_presentations.dart';
 import '../../../../data/repositories/item_presentations_repository.dart';
 import 'item_presentations_editor.dart';
+import '../../../../core/inventory/unit_change.dart';
+import '../../../../core/utils/app_toast.dart';
+import 'change_unit_dialog.dart';
+import 'merge_items_dialog.dart';
 
 class ItemFormDialog extends StatefulWidget {
   final String businessId;
@@ -46,6 +50,12 @@ class ItemFormDialog extends StatefulWidget {
   /// conteo, para sumarlo a la sesión— lo recibe por acá.
   final void Function(Map<String, dynamic> created)? onCreated;
 
+  /// «Cambiar unidad…» y «Fusionar con otro insumo…» en la ficha. Apagado
+  /// desde el conteo: el cambio convierte lo contado en el servidor y la
+  /// pantalla del conteo no relee sus líneas (se haría con la sesión abierta
+  /// y los números viejos); la fusión, con el conteo abierto, no se permite.
+  final bool allowUnitChange;
+
   const ItemFormDialog({
     super.key,
     required this.businessId,
@@ -55,6 +65,7 @@ class ItemFormDialog extends StatefulWidget {
     this.focusBarcode = false,
     this.initialBarcode,
     this.onCreated,
+    this.allowUnitChange = true,
   });
 
   @override
@@ -79,8 +90,15 @@ class _ItemFormDialogState extends State<ItemFormDialog> {
   late String _itemClassification;
   // Secciones del selector según lo GUARDADO: una unidad fuera del catálogo
   // («bolsa» como base) queda en «Actual» aunque se elija otra.
-  late final List<UnitSection> _baseSections;
-  late final List<UnitSection> _purchaseSections;
+  late List<UnitSection> _baseSections;
+  late List<UnitSection> _purchaseSections;
+  // La unidad tal como está GUARDADA («LIBRA»), no la del selector («lb»).
+  // En edición la unidad no se cambia en el selector: se cambia con
+  // «Cambiar unidad», que convierte en el servidor (20261123_0001).
+  late String _savedUnit;
+  // Sube con cada cambio de unidad: rehace los selectores con los datos nuevos.
+  int _unitRevision = 0;
+  String? _unitChangeNote;
   // Equivalencia propia: 1 [unidad base] = N [otra unidad] (1 ea = 200 g).
   late final TextEditingController _conversionFactorCtrl;
   String _conversionUnit = '';
@@ -132,6 +150,7 @@ class _ItemFormDialogState extends State<ItemFormDialog> {
     _descCtrl = TextEditingController(text: e?.description ?? '');
     _baseSections = baseUnitSections(current: e?.unit);
     _purchaseSections = purchaseUnitSections(current: e?.purchaseUnit);
+    _savedUnit = e?.unit ?? '';
     // «gr», «CAJAS» o «LIBRA» arrancan como su unidad del catálogo. Es la misma
     // unidad con otro nombre: ninguna cantidad cambia.
     _unitCtrl = TextEditingController(
@@ -407,10 +426,110 @@ class _ItemFormDialogState extends State<ItemFormDialog> {
           _saving = false;
           _error = e is InventoryConversionUnsupportedException
               ? e.message
-              : FriendlyError.from(e);
+              : unitChangeErrorMessage('$e') ?? FriendlyError.from(e);
         });
       }
     }
+  }
+
+  /// «Cambiar unidad…» bajo la unidad base, y lo que hizo el último cambio.
+  Widget _changeUnitRow() {
+    return Padding(
+      padding: const EdgeInsets.only(top: 4),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Wrap(
+            spacing: 8,
+            children: [
+              TextButton.icon(
+                onPressed: _saving ? null : _changeUnit,
+                icon: const Icon(Icons.swap_horiz, size: 18),
+                label: const Text('Cambiar unidad…'),
+              ),
+              TextButton.icon(
+                onPressed: _saving ? null : _merge,
+                icon: const Icon(Icons.merge_type, size: 18),
+                label: const Text('Fusionar con otro insumo…'),
+              ),
+            ],
+          ),
+          if (_unitChangeNote != null)
+            Text(
+              _unitChangeNote!,
+              style: TextStyle(fontSize: 12, color: AppColors.mutedForeground),
+            ),
+        ],
+      ),
+    );
+  }
+
+  /// Junta este insumo con su duplicado (DH P4). La fusión cambia en el
+  /// servidor costo, código y empaque del que se queda, así que la ficha
+  /// abierta queda vieja: se cierra y la lista se recarga.
+  Future<void> _merge() async {
+    final itemId = _itemIdForUpdate;
+    if (itemId == null) return;
+    final name = _nameCtrl.text.trim();
+    final result = await showMergeItemsDialog(
+      context,
+      repo: widget.repo,
+      businessId: widget.businessId,
+      itemId: itemId,
+      itemName: name.isEmpty ? (widget.edit?.name ?? '') : name,
+    );
+    if (result == null || !mounted) return;
+    AppToast.success(context, result.summary);
+    Navigator.pop(context, true);
+  }
+
+  /// Cambia la unidad en el servidor (convierte existencia, costo, recetas…)
+  /// y trae a la ficha los valores ya convertidos. Lo demás que se esté
+  /// editando se conserva y se guarda con «Guardar».
+  Future<void> _changeUnit() async {
+    final itemId = _itemIdForUpdate;
+    if (itemId == null) return;
+    final name = _nameCtrl.text.trim();
+    final result = await showChangeUnitDialog(
+      context,
+      repo: widget.repo,
+      itemId: itemId,
+      itemName: name.isEmpty ? (widget.edit?.name ?? '') : name,
+      currentUnit: _savedUnit.trim().isEmpty ? _unitCtrl.text : _savedUnit,
+      conversionUnit: _conversion?.unit,
+      conversionFactor: _conversion?.factor,
+    );
+    if (result == null || !mounted) return;
+    String precise(double v) =>
+        v == v.roundToDouble() ? v.toInt().toString() : v.toString();
+    setState(() {
+      _savedUnit = result.unit;
+      _baseSections = baseUnitSections(current: result.unit);
+      _purchaseSections = purchaseUnitSections(current: result.purchaseUnit);
+      _unitCtrl.text =
+          unitSelectionValue(_baseSections, result.unit, fallback: result.unit);
+      _purchaseUnitCtrl.text = unitSelectionValue(
+        _purchaseSections,
+        result.purchaseUnit,
+        fallback: '',
+      );
+      _packSizeCtrl.text = result.packSize != 1 ? precise(result.packSize) : '';
+      _costCtrl.text = precise(result.cost);
+      _minStockCtrl.text = precise(result.minStock);
+      _maxStockCtrl.text =
+          result.maxStock == null ? '' : precise(result.maxStock!);
+      if (_conversionKnown) {
+        _conversionUnit = result.conversionUnit;
+        _conversionFactorCtrl.text = result.conversionFactor > 0
+            ? precise(result.conversionFactor)
+            : '';
+      }
+      _unitRevision++;
+      _unitChangeNote = result.summary;
+    });
+    // Las presentaciones también se convirtieron: la copia de la ficha quedó vieja.
+    _presentationsTouched = false;
+    _loadPresentations();
   }
 
   @override
@@ -464,6 +583,7 @@ class _ItemFormDialogState extends State<ItemFormDialog> {
                 children: [
                   Expanded(
                     child: DropdownButtonFormField<String>(
+                      key: ValueKey('base|$_unitRevision'),
                       initialValue: _unitCtrl.text,
                       isExpanded: true,
                       decoration: const InputDecoration(
@@ -472,9 +592,13 @@ class _ItemFormDialogState extends State<ItemFormDialog> {
                       items: unitDropdownItems(_baseSections),
                       selectedItemBuilder:
                           unitDropdownSelectedBuilder(_baseSections),
-                      onChanged: (v) {
-                        if (v != null) setState(() => _unitCtrl.text = v);
-                      },
+                      // En edición se cambia con «Cambiar unidad»: un cambio
+                      // suelto dejaría recetas, costo y existencia en la vieja.
+                      onChanged: _isEdit
+                          ? null
+                          : (v) {
+                              if (v != null) setState(() => _unitCtrl.text = v);
+                            },
                     ),
                   ),
                   const SizedBox(width: 12),
@@ -492,6 +616,7 @@ class _ItemFormDialogState extends State<ItemFormDialog> {
                   ),
                 ],
               ),
+              if (_isEdit && widget.allowUnitChange) _changeUnitRow(),
               const SizedBox(height: 12),
               // Empaque de compra: en qué se compra (caja, saco, libra) y cuánto
               // trae en la unidad base («24 ea / Caja»). Si se compra en una
@@ -503,6 +628,7 @@ class _ItemFormDialogState extends State<ItemFormDialog> {
                 children: [
                   Expanded(
                     child: DropdownButtonFormField<String>(
+                      key: ValueKey('purchase|$_unitRevision'),
                       initialValue: _purchaseUnitCtrl.text,
                       isExpanded: true,
                       decoration: const InputDecoration(
@@ -787,7 +913,11 @@ class _ItemFormDialogState extends State<ItemFormDialog> {
       ),
       actions: [
         TextButton(
-          onPressed: _saving ? null : () => Navigator.pop(context),
+          // Si ya se cambió la unidad, eso quedó guardado: quien abrió la
+          // ficha tiene que refrescar aunque se cancele lo demás.
+          onPressed: _saving
+              ? null
+              : () => Navigator.pop(context, _unitRevision > 0 ? true : null),
           child: const Text('Cancelar'),
         ),
         FilledButton(

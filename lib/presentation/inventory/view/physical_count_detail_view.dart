@@ -111,6 +111,10 @@ class _PhysicalCountDetailViewState
   List<InventoryItemSummary> _catalogoParaEscaneo = const [];
   Map<String, InventoryItemSummary> _catalogoPorId = const {};
 
+  /// Códigos que solo están en el PRODUCTO ligado al insumo (bebidas y
+  /// mercancía que se vende tal cual). Vacío hasta que carguen.
+  List<LinkedBarcode> _codigosDeProductos = const [];
+
   @override
   void dispose() {
     _searchCtrl.dispose();
@@ -129,6 +133,24 @@ class _PhysicalCountDetailViewState
     // No bloquea la pantalla: el conteo se puede empezar mientras carga, y
     // si falla se sigue con el respaldo por SKU.
     Future.microtask(() => ref.read(inventoryViewModelProvider).init());
+    Future.microtask(_cargarCodigosDeProductos);
+  }
+
+  /// Sin esto, escanear una botella cuyo código está solo en el producto
+  /// decía «No encontrado» y ofrecía darla de alta OTRA vez. Si falla, la
+  /// pistola sigue con los códigos del insumo.
+  Future<void> _cargarCodigosDeProductos() async {
+    try {
+      final businessId = ref.read(inventoryViewModelProvider).state.businessId ??
+          await resolveBusinessIdOrNull(Supabase.instance.client, 'auto');
+      if (businessId == null) return;
+      final links = await ref
+          .read(inventoryRepositoryProvider)
+          .getLinkedProductBarcodes(businessId);
+      if (mounted) setState(() => _codigosDeProductos = links);
+    } catch (e) {
+      debugPrint('[conteo] códigos de productos sin cargar: $e');
+    }
   }
 
   Future<void> _load() async {
@@ -393,7 +415,7 @@ class _PhysicalCountDetailViewState
           'Hacelo solo si este conteo cubre TODO el almacén. Si estás '
           'contando por partes, cancelá: lo que dejes en blanco conserva su '
           'existencia actual, que es lo correcto en un conteo parcial.\n\n'
-          'Todavía podés corregir cualquier línea antes de completar.',
+          'Todavía puedes corregir cualquier línea antes de completar.',
         ),
         actions: [
           TextButton(
@@ -533,8 +555,8 @@ class _PhysicalCountDetailViewState
       // número sigue escrito en el campo y parece que sí entró.
       AppToast.error(
         context,
-        'NO se guardó el conteo de ${line.itemName}. Revisá la conexión y '
-        'volvé a escribirlo.',
+        'NO se guardó el conteo de ${line.itemName}. Revisa la conexión y '
+        'vuelve a escribirlo.',
       );
     }
   }
@@ -991,6 +1013,7 @@ class _PhysicalCountDetailViewState
         repo: repo,
         edit: ficha,
         focusBarcode: sinCodigo,
+        allowUnitChange: false,
       ),
     );
     _dialogOpen = false;
@@ -1080,7 +1103,7 @@ class _PhysicalCountDetailViewState
         title: const Text('No encontrado'),
         content: Text(
           'Ningún artículo con el código "$code".\n\n'
-          '¿Qué querés dar de alta con ese código y agregar al conteo?',
+          '¿Qué quieres dar de alta con ese código y agregar al conteo?',
         ),
         actions: [
           TextButton(
@@ -1170,7 +1193,7 @@ class _PhysicalCountDetailViewState
       if (productsVm.categories.isEmpty) {
         AppToast.warning(
           context,
-          'No hay categorías de producto todavía. Creá una en Productos.',
+          'No hay categorías de producto todavía. Crea una en Productos.',
         );
         return;
       }
@@ -1246,6 +1269,8 @@ class _PhysicalCountDetailViewState
               packSize: packSize,
             );
             await _sumarProductoAlConteo(creado, name);
+            // El código quedó en el producto: que la pistola ya lo conozca.
+            unawaited(_cargarCodigosDeProductos());
           } catch (e) {
             if (mounted) {
               AppToast.error(context, 'No se pudo crear "$name": $e');
@@ -1294,7 +1319,7 @@ class _PhysicalCountDetailViewState
     if (productId == null || productId.isEmpty) {
       AppToast.warning(
         context,
-        '"$nombre" se creó, pero no se pudo agregar al conteo. Buscalo tras '
+        '"$nombre" se creó, pero no se pudo agregar al conteo. Búscalo tras '
         'volver a abrir la sesión.',
       );
       return;
@@ -1495,6 +1520,7 @@ class _PhysicalCountDetailViewState
     return InventoryScanListener(
       enabled: !_loading && !_busy,
       items: _catalogoParaEscaneo,
+      linkedCodes: _codigosDeProductos,
       onItem: (item) => _aislarLinea(item.id, item.name),
       onUnresolved: _escaneoSinCatalogo,
       child: PopScope(

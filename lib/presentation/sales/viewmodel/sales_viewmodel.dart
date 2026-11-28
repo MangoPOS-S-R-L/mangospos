@@ -9900,6 +9900,8 @@ class SalesViewModel extends Notifier<CurrentOrderState> {
       refreshOrder(clearIfPaid: clearIfPaid);
     }
 
+    var joinedOnce = false;
+
     _realtimeChannel!
         .onPostgresChanges(
           event: PostgresChangeEvent.all,
@@ -9957,7 +9959,14 @@ class SalesViewModel extends Notifier<CurrentOrderState> {
             refreshOwnOrder();
           },
         )
-        .subscribe();
+        .subscribe((status, _) {
+          if (status != RealtimeSubscribeStatus.subscribed) return;
+          // Re-unión tras una caída (wifi, app al fondo): lo que otro equipo
+          // hizo en la cuenta mientras tanto no llegó por el canal. Se
+          // recarga como si hubiera llegado cualquiera de los 4 eventos.
+          if (joinedOnce) refreshOwnOrder(clearIfPaid: true);
+          joinedOnce = true;
+        });
   }
 
   String? _courtesyProductKey(OrderItem item) {

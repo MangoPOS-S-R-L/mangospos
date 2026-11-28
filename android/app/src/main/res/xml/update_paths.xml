@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Lo que la app comparte con el instalador de Android: solo el APK que
+     bajó a files/updates (path_provider: getApplicationSupportDirectory).
+     Ver UpdateInstaller.kt. -->
+<paths>
+    <files-path name="updates" path="updates/" />
+</paths>

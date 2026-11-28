@@ -4,6 +4,8 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import '../../core/inventory/item_merge.dart';
+import '../../core/inventory/unit_change.dart';
 import '../../core/network/connectivity_service.dart';
 import '../../core/offline/inventory_offline_cache.dart';
 import '../../core/offline/offline_pos_service.dart';
@@ -1024,6 +1026,35 @@ class InventoryRepository {
     );
   }
 
+  /// Códigos de barras de los PRODUCTOS de venta ligados a un insumo
+  /// (`menu_items.inventory_item_id`). La pistola de inventario los toma como
+  /// del propio insumo: en la mercancía que se vende tal cual, el código suele
+  /// estar solo en el producto.
+  Future<List<({String code, String itemId})>> getLinkedProductBarcodes(
+    String businessId,
+  ) async {
+    const page = 1000;
+    final out = <({String code, String itemId})>[];
+    for (var offset = 0;; offset += page) {
+      final rows = await _client
+          .from('menu_items')
+          .select('barcode, inventory_item_id')
+          .eq('business_id', businessId)
+          .not('inventory_item_id', 'is', null)
+          .not('barcode', 'is', null)
+          .order('id')
+          .range(offset, offset + page - 1);
+      for (final row in rows) {
+        final code = row['barcode']?.toString().trim() ?? '';
+        final itemId = row['inventory_item_id']?.toString() ?? '';
+        if (code.isNotEmpty && itemId.isNotEmpty) {
+          out.add((code: code, itemId: itemId));
+        }
+      }
+      if (rows.length < page) return out;
+    }
+  }
+
   /// Insumos del negocio con el stock DESGLOSADO por bodega (Insumos v2).
   ///
   /// A diferencia de [getItems] —que devuelve lo PRESENTE en una bodega—
@@ -1934,6 +1965,104 @@ class InventoryRepository {
           .update(data)
           .eq('id', itemId),
     );
+  }
+
+  /// Lo que depende de la unidad del insumo y lo que impide cambiarla
+  /// (mig 20261123_0001). Es la vista previa del diálogo «Cambiar unidad».
+  Future<UnitChangePreview> getUnitChangePreview(String itemId) async {
+    final res = await _client.rpc(
+      'fn_inventory_item_unit_dependents',
+      params: {'p_item_id': itemId},
+    );
+    return UnitChangePreview.fromMap(Map<String, dynamic>.from(res as Map));
+  }
+
+  /// Cambia la unidad base convirtiendo existencia, costo, recetas, empaques,
+  /// compras pendientes y conteos abiertos. [factor] = unidades nuevas por 1
+  /// vieja (lb → oz = 16; 1 = solo corregir el nombre). La unidad NO se
+  /// cambia por [updateItem]: el servidor lo impide si hay algo que convertir.
+  Future<UnitChangeResult> changeItemUnit({
+    required String itemId,
+    required String newUnit,
+    required double factor,
+    String? reason,
+  }) async {
+    final res = await _client.rpc(
+      'fn_inventory_item_change_unit',
+      params: {
+        'p_item_id': itemId,
+        'p_new_unit': newUnit,
+        'p_factor': factor,
+        'p_reason': (reason == null || reason.trim().isEmpty) ? null : reason.trim(),
+      },
+    );
+    return UnitChangeResult.fromMap(Map<String, dynamic>.from(res as Map));
+  }
+
+  /// Insumos activos con los que se puede fusionar uno (DH P4): id, nombre,
+  /// unidad, SKU y código, ordenados por nombre.
+  Future<List<({String id, String name, String unit, String sku, String barcode})>>
+      getMergeCandidates(String businessId) async {
+    const page = 1000;
+    final out =
+        <({String id, String name, String unit, String sku, String barcode})>[];
+    for (var from = 0;; from += page) {
+      final rows = await _client
+          .from(InventoryQueries.tableInventoryItems)
+          .select('id, name, unit, sku, barcode')
+          .eq('business_id', businessId)
+          .eq('is_active', true)
+          .order('name')
+          .order('id')
+          .range(from, from + page - 1);
+      final list = rows as List;
+      for (final row in list) {
+        final r = row as Map;
+        out.add((
+          id: '${r['id']}',
+          name: '${r['name'] ?? ''}',
+          unit: '${r['unit'] ?? ''}',
+          sku: '${r['sku'] ?? ''}',
+          barcode: '${r['barcode'] ?? ''}',
+        ));
+      }
+      if (list.length < page) break;
+    }
+    return out;
+  }
+
+  /// Vista previa de la fusión: [dropId] pasa a [keepId] (mig 20261123_0003).
+  Future<ItemMergePreview> getItemMergePreview({
+    required String keepId,
+    required String dropId,
+  }) async {
+    final res = await _client.rpc(
+      'fn_inventory_items_merge_preview',
+      params: {'p_keep': keepId, 'p_drop': dropId},
+    );
+    return ItemMergePreview.fromMap(Map<String, dynamic>.from(res as Map));
+  }
+
+  /// Fusiona [dropId] en [keepId]: existencia, recetas, modificadores,
+  /// productos, compras pendientes, suplidores y presentaciones pasan a
+  /// [keepId]; [dropId] queda inactivo con su historial. [factor] = unidades
+  /// de [keepId] por 1 de [dropId] (1 si están en la misma unidad).
+  Future<ItemMergeResult> mergeItems({
+    required String keepId,
+    required String dropId,
+    required double factor,
+    String? reason,
+  }) async {
+    final res = await _client.rpc(
+      'fn_inventory_items_merge',
+      params: {
+        'p_keep': keepId,
+        'p_drop': dropId,
+        'p_factor': factor,
+        'p_reason': (reason == null || reason.trim().isEmpty) ? null : reason.trim(),
+      },
+    );
+    return ItemMergeResult.fromMap(Map<String, dynamic>.from(res as Map));
   }
 
   /// Activa/desactiva un insumo (soft-delete). Update mínimo de `is_active`

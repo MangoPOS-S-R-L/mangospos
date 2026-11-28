@@ -26,6 +26,7 @@ import '../../../app/widgets/skeleton_loading.dart';
 import '../../../core/currency/business_currency.dart';
 import '../../../core/currency/business_currency_provider.dart';
 import '../../../core/inventory/pack_conversion.dart';
+import '../../../core/realtime/live_refresh.dart';
 import '../../../core/theme/app_breakpoints.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/theme/app_radius.dart';
@@ -106,7 +107,8 @@ class InventoryItemsView extends ConsumerStatefulWidget {
   ConsumerState<InventoryItemsView> createState() => _InventoryItemsViewState();
 }
 
-class _InventoryItemsViewState extends ConsumerState<InventoryItemsView> {
+class _InventoryItemsViewState extends ConsumerState<InventoryItemsView>
+    with LiveRefreshMixin {
   bool _loading = true;
   bool _refreshing = false;
 
@@ -212,12 +214,80 @@ class _InventoryItemsViewState extends ConsumerState<InventoryItemsView> {
           .ensureRestored(businessId, validIds: visible.map((w) => w.id));
 
       await _load();
+      if (mounted) _startLive();
     } catch (e) {
       if (!mounted) return;
       setState(() {
         _loading = false;
         _error = FriendlyError.from(e);
       });
+    }
+  }
+
+  /// Negocio + bodegas que escucha el canal; si cambian, se re-arma.
+  String? _liveKey;
+
+  /// Insumos, bodegas y existencias cambiados en otro equipo (ventas,
+  /// ajustes, compras) llegan solos. `inventory_stock` no tiene
+  /// `business_id`: se filtra por cada bodega visible.
+  void _startLive() {
+    final businessId = _businessId;
+    if (businessId == null) return;
+    final warehouseIds = _warehouseIds;
+    final key = '$businessId|${([...warehouseIds]..sort()).join(',')}';
+    if (key == _liveKey) return;
+    _liveKey = key;
+    startLiveRefresh(
+      name: 'insumos',
+      tables: [
+        LiveTable('inventory_items', businessId: businessId),
+        LiveTable('warehouses', businessId: businessId),
+        for (final id in warehouseIds)
+          LiveTable('inventory_stock', businessId: id, column: 'warehouse_id'),
+      ],
+      onRefresh: _refreshSilently,
+    );
+  }
+
+  /// Sube con cada `_load`: una recarga silenciosa que vuelve después de una
+  /// normal trae datos más viejos y se descarta.
+  int _loadGeneration = 0;
+
+  /// Lo que cambió en otro equipo (Realtime, volver a la sección, volver la
+  /// app al frente): relee bodegas y matriz sin esqueleto ni barra, y
+  /// conserva búsqueda, filtros, scroll y la fila desplegada. Si falla, o sin
+  /// red (el repositorio devuelve la copia local), queda lo que había.
+  Future<void> _refreshSilently() async {
+    final businessId = _businessId;
+    if (businessId == null || !mounted) return;
+    if (_loading || _refreshing || _awaitingFresh) return;
+    final generation = _loadGeneration;
+    try {
+      final warehouses = await _repo.getWarehouses(businessId);
+      final visible = warehouses
+          .where((w) => w.name != '__IN_TRANSIT__')
+          .toList(growable: false);
+      final matrix = await _repo.getItemsMatrix(
+        businessId: businessId,
+        warehouseIds: visible.map((w) => w.id).toList(growable: false),
+      );
+      if (!mounted || matrix.fromCache) return;
+      if (generation != _loadGeneration || businessId != _businessId) return;
+      await ref
+          .read(inventoryWarehouseScopeProvider.notifier)
+          .ensureRestored(businessId, validIds: visible.map((w) => w.id));
+      if (!mounted) return;
+      final expanded = _expandedItemId;
+      setState(() {
+        _warehouses = visible;
+        _matrix = matrix;
+        _error = null;
+        _lastMovements.clear();
+      });
+      if (expanded != null) unawaited(_loadLastMovements(expanded));
+      _startLive();
+    } catch (e) {
+      debugPrint('[insumos] recarga silenciosa falló: $e');
     }
   }
 
@@ -257,6 +327,7 @@ class _InventoryItemsViewState extends ConsumerState<InventoryItemsView> {
   }
 
   Future<void> _load() async {
+    _loadGeneration++;
     final businessId = _businessId;
     if (businessId == null) {
       setState(() => _loading = false);

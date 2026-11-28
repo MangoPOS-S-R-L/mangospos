@@ -832,6 +832,7 @@ class MenuBrowserViewModel extends StateNotifier<MenuBrowserState> {
       }
       // Stock disponible por producto. Lo cargamos después del catálogo
       // (no bloqueante: si la vista no existe o falla, ignoramos).
+      _stockBusinessId = businessId;
       unawaited(_loadStockMap());
       // Suscribir a cambios de stock en tiempo real para que los badges
       // se actualicen cuando otra tablet venda/reciba inventario.
@@ -841,6 +842,27 @@ class MenuBrowserViewModel extends StateNotifier<MenuBrowserState> {
         loading: false,
         error: 'No se pudieron cargar categorias: $e',
       );
+    }
+  }
+
+  /// Negocio del mapa de existencias; lo fija [loadAll].
+  String? _stockBusinessId;
+
+  /// Existencias de UN negocio (`get_menu_items_stock`, 20261128_0001).
+  /// Antes se leía la vista sin filtro en cada cambio de stock de cada
+  /// equipo: la base armaba las existencias de toda la plataforma (~1 s,
+  /// la consulta más cara de prod). Si la función aún no existe (migración
+  /// sin aplicar), cae a la vista como antes.
+  Future<List<dynamic>> _readStockRows(String businessId) async {
+    try {
+      return await _client
+          .rpc('get_menu_items_stock', params: {'_business_id': businessId})
+          .select('menu_item_id, available_units');
+    } on PostgrestException catch (e) {
+      if (e.code != 'PGRST202') rethrow;
+      return await _client
+          .from('v_menu_items_stock')
+          .select('menu_item_id, available_units');
     }
   }
 
@@ -854,12 +876,12 @@ class MenuBrowserViewModel extends StateNotifier<MenuBrowserState> {
   /// con recetas 1:1; los productos no tracked NO aparecen en el mapa y
   /// no muestran badge en la UI.
   Future<void> _loadStockMap() async {
+    final businessId = _stockBusinessId;
+    if (businessId == null) return;
     try {
-      final rows = await _client
-          .from('v_menu_items_stock')
-          .select('menu_item_id, available_units');
+      final rows = await _readStockRows(businessId);
       final map = <String, num>{};
-      for (final row in (rows as List)) {
+      for (final row in rows) {
         final m = Map<String, dynamic>.from(row as Map);
         final id = m['menu_item_id']?.toString();
         final units = m['available_units'];

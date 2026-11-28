@@ -7,6 +7,34 @@
 // historial— y un `payment['metodo']` mal escrito en cualquiera de las tres
 // imprime un recibo en blanco sin fallar.
 
+/// Una factura que cubrió un abono al total del cliente (20261123_0005).
+class CreditPaymentReceiptLine {
+  final String creditId;
+  final String? ncf;
+  final DateTime? soldAt;
+  final double amount;
+  final double balanceAfter;
+
+  const CreditPaymentReceiptLine({
+    required this.creditId,
+    required this.amount,
+    required this.balanceAfter,
+    this.ncf,
+    this.soldAt,
+  });
+
+  bool get isSettled => balanceAfter <= 0.009;
+
+  factory CreditPaymentReceiptLine.fromMap(Map<String, dynamic> json) =>
+      CreditPaymentReceiptLine(
+        creditId: (json['credit_id'] ?? '').toString(),
+        ncf: CreditPaymentReceipt._trimOrNull(json['ncf']),
+        soldAt: DateTime.tryParse(json['sold_at']?.toString() ?? '')?.toLocal(),
+        amount: CreditPaymentReceipt._toDouble(json['amount']),
+        balanceAfter: CreditPaymentReceipt._toDouble(json['balance_after']),
+      );
+}
+
 class CreditPaymentReceipt {
   /// Número del recibo (AB-00001). Vacío en los abonos anteriores a la
   /// migración 20260902_0002, que nunca se numeraron.
@@ -35,6 +63,10 @@ class CreditPaymentReceipt {
 
   final DateTime createdAt;
 
+  /// Abono al total: las facturas que cubrió, en el orden en que se pagaron.
+  /// Vacío en el abono a una sola factura.
+  final List<CreditPaymentReceiptLine> lines;
+
   const CreditPaymentReceipt({
     required this.code,
     required this.paymentId,
@@ -48,6 +80,7 @@ class CreditPaymentReceipt {
     required this.originalAmount,
     required this.creditStatus,
     required this.createdAt,
+    this.lines = const [],
   });
 
   bool get isSettled => creditStatus == 'paid' || balanceAfter <= 0.009;
@@ -69,6 +102,31 @@ class CreditPaymentReceipt {
       originalAmount: _toDouble(json['original_amount']),
       creditStatus: (json['credit_status'] ?? 'partial').toString(),
       createdAt: _toDate(json['created_at']),
+    );
+  }
+
+  /// Desde lo que devuelve `fn_register_customer_abono` (abono al total del
+  /// cliente): un solo número de recibo para todas las facturas que cubrió.
+  factory CreditPaymentReceipt.fromCustomerAbono(Map<String, dynamic> json) {
+    final lines = [
+      for (final l in (json['lines'] as List? ?? const []))
+        if (l is Map) CreditPaymentReceiptLine.fromMap(Map<String, dynamic>.from(l)),
+    ];
+    final first = (json['lines'] as List?)?.whereType<Map>().firstOrNull;
+    return CreditPaymentReceipt(
+      code: (json['code'] ?? '').toString(),
+      paymentId: (first?['payment_id'] ?? '').toString(),
+      creditId: lines.isEmpty ? '' : lines.first.creditId,
+      amount: _toDouble(json['amount']),
+      methodCode: (json['method_code'] ?? 'cash').toString(),
+      methodName: (json['method_name'] ?? 'Efectivo').toString(),
+      reference: _trimOrNull(json['reference']),
+      customerName: _trimOrNull(json['customer_name']),
+      balanceAfter: _toDouble(json['balance_after']),
+      originalAmount: _toDouble(json['original_amount']),
+      creditStatus: _toDouble(json['balance_after']) <= 0.009 ? 'paid' : 'partial',
+      createdAt: _toDate(json['created_at']),
+      lines: lines,
     );
   }
 

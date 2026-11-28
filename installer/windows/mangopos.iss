@@ -62,7 +62,7 @@ Name: "{autoprograms}\{#AppName}\Reparar red y TLS"; Filename: "{app}\Support\Re
 
 [Run]
 Filename: "{cmd}"; Parameters: "/c sc config W32Time start= auto >nul 2>&1 && net start W32Time >nul 2>&1 && w32tm /resync /force >nul 2>&1"; Flags: runhidden waituntilterminated
-Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\Support\Purge-MangoPOS-LocalState.ps1"""; Flags: runhidden waituntilterminated; StatusMsg: "Limpiando datos locales obsoletos..."
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\Support\Purge-MangoPOS-LocalState.ps1"""; Flags: runhidden waituntilterminated; StatusMsg: "Limpiando datos locales obsoletos..."; Check: ShouldPurgeLocalState
 Filename: "{cmd}"; Parameters: "/c taskkill /F /IM mangopos-agent.exe /T >nul 2>&1"; Flags: runhidden waituntilterminated; Check: ShouldInstallAgent
 Filename: "{cmd}"; Parameters: "/c taskkill /F /IM mangopos-agent-service.exe /T >nul 2>&1"; Flags: runhidden waituntilterminated; Check: ShouldInstallAgent
 Filename: "{app}\Agent\{#AgentServiceWrapper}"; Parameters: "stop"; Flags: runhidden waituntilterminated; Check: ShouldStopExistingAgentService
@@ -76,6 +76,10 @@ Filename: "{cmd}"; Parameters: "/c netsh advfirewall firewall add rule name=""Ma
 Filename: "{app}\Agent\{#AgentServiceWrapper}"; Parameters: "install"; Flags: runhidden waituntilterminated; Check: ShouldInstallAgent
 Filename: "{app}\Agent\{#AgentServiceWrapper}"; Parameters: "start"; Flags: runhidden waituntilterminated; StatusMsg: "Iniciando agente LAN de impresion..."; Check: ShouldInstallAgent
 Filename: "{app}\Support\Diagnose-MangoPOS.cmd"; Flags: shellexec postinstall skipifsilent; Tasks: rundiagnostics; Description: "Ejecutar diagnostico de conectividad"
+; Actualizacion automatica (lib/core/update/app_update_installer.dart): la app
+; corre este instalador en silencio con /relaunch=1 y se cierra; al terminar,
+; se vuelve a abrir sola, con el usuario de Windows (no como administrador).
+Filename: "{app}\App\{#AppExeName}"; Flags: nowait runasoriginaluser skipifnotsilent; Check: ShouldRelaunch
 
 [UninstallRun]
 Filename: "{cmd}"; Parameters: "/c taskkill /F /IM mangopos-agent.exe /T >nul 2>&1"; Flags: runhidden waituntilterminated; RunOnceId: "KillMangoPOSAgentProcess"
@@ -162,6 +166,19 @@ begin
   // del [Run] section lo detienen (taskkill + WinSW stop+uninstall) y
   // los archivos se sobreescriben gracias al flag `ignoreversion`.
   Result := True;
+end;
+
+function ShouldRelaunch: Boolean;
+begin
+  Result := ExpandConstant('{param:relaunch|0}') = '1';
+end;
+
+function ShouldPurgeLocalState: Boolean;
+begin
+  // La purga de shared_preferences cierra la sesion y borra la config del
+  // Hub LAN y el diario del cobro dividido. La actualizacion automatica
+  // (silenciosa) no la corre; una instalacion a mano, si (decision 25-nov).
+  Result := not WizardSilent;
 end;
 
 function ShouldStopExistingAgentService: Boolean;

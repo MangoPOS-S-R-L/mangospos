@@ -6,6 +6,7 @@ import 'package:intl/intl.dart';
 import '../../../../../../../app/router/routes.dart';
 import '../../../../../../../app/theme/mango_tokens.dart';
 import '../../../../../../../core/inventory/unit_conversion.dart';
+import '../../../../../../../core/realtime/live_refresh.dart';
 import '../../recipes/view/widgets/searchable_select_field.dart';
 import '../state/modifier_ingredient_drafts.dart';
 import '../state/modifiers_state.dart';
@@ -18,12 +19,29 @@ class ModifiersView extends ConsumerStatefulWidget {
   ConsumerState<ModifiersView> createState() => _ModifiersViewState();
 }
 
-class _ModifiersViewState extends ConsumerState<ModifiersView> {
+class _ModifiersViewState extends ConsumerState<ModifiersView>
+    with LiveRefreshMixin {
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      ref.read(modifiersViewModelProvider).init();
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      final vm = ref.read(modifiersViewModelProvider);
+      await vm.init();
+      if (!mounted) return;
+      // menu_item_groups y modifier_ingredients no tienen business_id: esos
+      // cambios los cubre la recarga al volver a la sección o al frente.
+      final bid = vm.state.businessId;
+      startLiveRefresh(
+        name: 'settings_modifiers',
+        tables: [
+          if (bid != null && bid.isNotEmpty) ...[
+            LiveTable('modifier_groups', businessId: bid),
+            LiveTable('modifiers', businessId: bid),
+            LiveTable('menu_items', businessId: bid),
+          ],
+        ],
+        onRefresh: vm.refreshSilently,
+      );
     });
   }
 

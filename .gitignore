@@ -46,6 +46,7 @@ app.*.map.json
 
 # Sparkle / WinSparkle Keys
 winsparkle_keys/
+release_keys/
 sparkle_keys/
 *.pem
 

@@ -10,6 +10,8 @@ import '../../../app/router/routes.dart';
 import '../../../app/theme/mango_styles.dart';
 import '../../../core/business/business_features_provider.dart';
 import '../../../core/inventory/pack_conversion.dart';
+import '../../../core/inventory/purchase_cost_guard.dart';
+import '../../../core/inventory/unit_catalog.dart' show unitShortLabel;
 import '../../../data/repositories/credits_repository.dart';
 import '../../../data/repositories/purchases_repository.dart'
     show CreatedPurchaseOrder;
@@ -36,6 +38,10 @@ import 'package:mangopos/core/utils/friendly_error.dart';
 ///   cantidad).
 /// - [exempt]: la línea no lleva ITBIS.
 enum _TaxMode { included, separate, exempt }
+
+/// Respuesta al aviso de costos: volver a la pantalla, pasar a unidad base
+/// las líneas escritas por unidad, o guardar tal cual.
+enum _CostChoice { review, fix, save }
 
 extension _TaxModeLabel on _TaxMode {
   String get short {
@@ -1479,9 +1485,12 @@ class _PurchasesRegisterViewState extends ConsumerState<PurchasesRegisterView> {
               ),
               const Spacer(),
               if (_entryHasPack && selected != null)
-                Builder(
-                  builder: (_) {
-                    final qty = double.tryParse(_entryQtyCtrl.text.trim()) ?? 0;
+                // Se redibuja con cada tecla: es lo que deja ver, ANTES de
+                // agregar, que 210 cajas son 17,640 unidades.
+                ValueListenableBuilder<TextEditingValue>(
+                  valueListenable: _entryQtyCtrl,
+                  builder: (_, value, _) {
+                    final qty = double.tryParse(value.text.trim()) ?? 0;
                     final base = packToBase(qty, _entryPackSize);
                     return Text(
                       '= ${_trimNum(base)} $_entryBaseUnit '
@@ -2265,6 +2274,8 @@ class _PurchasesRegisterViewState extends ConsumerState<PurchasesRegisterView> {
     final orderDiscount =
         DiscountInput.parse(_orderDiscountCtrl.text).amountOn(grossTotal);
 
+    if (!await _confirmLineCosts()) return;
+    if (!mounted) return;
     if (_receivedUnits > 0 && !await _confirmStockEdit(before)) return;
     if (!mounted) return;
 
@@ -2328,6 +2339,143 @@ class _PurchasesRegisterViewState extends ConsumerState<PurchasesRegisterView> {
     return ok == true;
   }
 
+  /// Pregunta antes de guardar líneas cuyo costo por unidad base no se
+  /// parece al que tiene hoy el insumo; el caso típico es escribir unidades
+  /// sueltas en una línea que se cuenta en cajas (el total cuadra, pero entra
+  /// 84 veces la cantidad a 1/84 del costo). false = volver a la pantalla.
+  Future<bool> _confirmLineCosts() async {
+    final items = {
+      for (final it
+          in ref.read(purchasesViewModelProvider).state.inventoryItems)
+        it.id: it,
+    };
+    final saved = {
+      for (final l in _editing?.lines ?? const <PurchaseOrderLine>[]) l.id: l,
+    };
+    bool close(double a, double b) =>
+        (a - b).abs() <= 0.005 * (a.abs() > b.abs() ? a.abs() : b.abs()) + 1e-6;
+
+    final flagged = <(_DraftItemControllers, PurchaseCostWarning)>[];
+    for (final line in _lines) {
+      final item = items[line.inventoryItemId];
+      if (item == null) continue;
+      final draft = line.toDraftItem();
+      if (draft.quantity <= 0) continue;
+      // Línea ya guardada que no se tocó: se decidió al registrarla, y
+      // corregir un NCF no debería costar este diálogo.
+      final old = saved[line.lineId];
+      if (old != null &&
+          close(old.unitCost, draft.unitCost) &&
+          close(old.quantityOrdered, draft.quantity)) {
+        continue;
+      }
+      final warning = checkPurchaseLineCost(
+        baseUnitCost: draft.unitCost,
+        referenceCost: item.cost,
+        packSize: line.hasPack ? line.packSize : 1,
+      );
+      if (warning != null) flagged.add((line, warning));
+    }
+    if (flagged.isEmpty || !mounted) return true;
+
+    final currency = NumberFormat.currency(
+      locale: 'en_US',
+      symbol: 'RD\$',
+      decimalDigits: 2,
+    );
+    final fixable = [
+      for (final (line, w) in flagged)
+        if (w.issue == PurchaseCostIssue.unitsInPackField) line,
+    ];
+    final choice = await showDialog<_CostChoice>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Revisa estos costos'),
+        content: SizedBox(
+          width: 520,
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'El costo con el que entran no se parece al que tiene hoy el '
+                  'insumo. Cuando la mercancía entra, ese costo pasa al insumo '
+                  'y a las recetas que lo usan.',
+                ),
+                for (final (line, w) in flagged) ...[
+                  const SizedBox(height: 12),
+                  Text(
+                    line.description.text.trim(),
+                    style: const TextStyle(fontWeight: FontWeight.w700),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    w.describe(
+                      qty: line.enteredQty,
+                      packSize: line.packSize,
+                      purchaseUnit: line.purchaseUnit,
+                      baseUnit: line.baseUnit,
+                      money: currency.format,
+                    ),
+                  ),
+                  if (w.issue == PurchaseCostIssue.unitsInPackField)
+                    Text(
+                      'Con «Corregir» queda en ${unitShortLabel(line.baseUnit)}: '
+                      '${_trimNum(line.enteredQty)} a '
+                      '${currency.format(w.baseUnitCost * line.packSize)} c/u, '
+                      'el mismo total.',
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: Color(0xFF64748B),
+                      ),
+                    ),
+                ],
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(_CostChoice.review),
+            child: const Text('Revisar'),
+          ),
+          if (fixable.isNotEmpty)
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(_CostChoice.fix),
+              child: Text(
+                fixable.length == 1
+                    ? 'Corregir'
+                    : 'Corregir ${fixable.length} líneas',
+              ),
+            ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(_CostChoice.save),
+            child: const Text('Guardar así'),
+          ),
+        ],
+      ),
+    );
+    if (choice == _CostChoice.save) return true;
+    if (choice == _CostChoice.fix && mounted) {
+      // La línea pasa a unidad base con lo mismo que se escribió: la
+      // cantidad y el costo ya eran por unidad, y el total no cambia.
+      setState(() {
+        for (final line in fixable) {
+          line.purchaseUnit = '';
+          line.packSize = 1;
+        }
+      });
+      _snack(
+        fixable.length == 1
+            ? 'Línea corregida, mismo total. Revísala y guarda.'
+            : '${fixable.length} líneas corregidas, mismo total. Revísalas y '
+                'guarda.',
+      );
+    }
+    return false;
+  }
+
   Future<void> _registerPurchase() async {
     if (_supplierId == null || _warehouseId == null) {
       _snack('Selecciona proveedor y almacén.');
@@ -2381,6 +2529,9 @@ class _PurchasesRegisterViewState extends ConsumerState<PurchasesRegisterView> {
         DiscountInput.parse(_orderDiscountCtrl.text).amountOn(grossTotal);
 
     final notes = _notesCtrl.text.trim();
+
+    if (!await _confirmLineCosts()) return;
+    if (!mounted) return;
 
     _setSavingStep('Guardando compra…');
     final CreatedPurchaseOrder created;

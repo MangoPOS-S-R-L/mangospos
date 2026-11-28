@@ -22,12 +22,22 @@ class CustomersViewModel extends ChangeNotifier {
   List<Map<String, dynamic>> _customers = [];
   String? _businessId;
 
+  /// Búsqueda en pantalla: la recarga silenciosa la respeta.
+  String _query = '';
+
+  /// Sube con cada carga; una recarga silenciosa que termina después de otra
+  /// carga más nueva (init/búsqueda) no pisa ese resultado.
+  int _loadGeneration = 0;
+
   CustomersViewModel(this._repository);
 
   bool get isLoading => _isLoading;
   List<Map<String, dynamic>> get customers => _customers;
+  String? get businessId => _businessId;
 
   Future<void> init() async {
+    _loadGeneration++;
+    _query = '';
     _isLoading = true;
     notifyListeners();
     try {
@@ -82,8 +92,26 @@ class CustomersViewModel extends ChangeNotifier {
     }
   }
 
+  /// Recarga sin spinner (cambio desde otro equipo): conserva la búsqueda y,
+  /// si falla, la lista que ya se ve.
+  Future<void> refreshSilently() async {
+    final businessId = _businessId;
+    if (businessId == null || _isLoading) return;
+    final generation = ++_loadGeneration;
+    try {
+      final rows = await _repository.getCustomers(businessId, query: _query);
+      if (generation != _loadGeneration || businessId != _businessId) return;
+      _customers = rows;
+      notifyListeners();
+    } catch (e) {
+      debugPrint('Recarga silenciosa de clientes falló: $e');
+    }
+  }
+
   Future<void> search(String query) async {
     if (_businessId == null) return;
+    _loadGeneration++;
+    _query = query;
     _isLoading = true;
     notifyListeners();
     try {

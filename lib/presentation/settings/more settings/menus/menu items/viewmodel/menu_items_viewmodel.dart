@@ -2,6 +2,7 @@
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:mangopos/core/business/business_resolver.dart';
 import 'package:mangopos/core/storage/image_upload_helper.dart';
@@ -12,6 +13,9 @@ import '../state/menu_items_state.dart';
 import '../../../../../../data/repositories/menu_item_repository.dart';
 import '../../../../../../data/repositories/category_repository.dart';
 import '../../../../../../data/repositories/menu_repository.dart';
+import '../../../../../../data/models/menu_item.dart';
+import '../../../../../../data/models/category.dart' as model;
+import '../../../../../../data/models/menu.dart';
 
 final menuItemsVmProvider = NotifierProvider<MenuItemsVm, MenuItemsState>(
   MenuItemsVm.new,
@@ -24,11 +28,15 @@ class MenuItemsVm extends Notifier<MenuItemsState> {
 
   late String _businessId;
 
+  /// True después de la primera [load]: antes no hay negocio que recargar.
+  bool _hasBusiness = false;
+
   @override
   MenuItemsState build() => const MenuItemsState();
 
   Future<void> load({required String businessId}) async {
     _businessId = businessId;
+    _hasBusiness = true;
 
     state = state.copyWith(
       data: const AsyncLoading(),
@@ -37,21 +45,11 @@ class MenuItemsVm extends Notifier<MenuItemsState> {
     );
 
     try {
-      final itemsF = _repo.list(_businessId);
-      final catsF = _cats.list(_businessId);
-      final menusF = _menus.list(_businessId);
-
-      final items = await itemsF;
-      final cats = await catsF;
-      final menus = await menusF;
-
-      final uniqCats = {for (final c in cats) c.id: c}.values.toList();
-      final uniqMenus = {for (final m in menus) m.id: m}.values.toList();
-
+      final fresh = await _fetchAll();
       state = state.copyWith(
-        data: AsyncData(items),
-        categories: AsyncData(uniqCats),
-        menus: AsyncData(uniqMenus),
+        data: AsyncData(fresh.items),
+        categories: AsyncData(fresh.categories),
+        menus: AsyncData(fresh.menus),
       );
     } catch (e, st) {
       state = state.copyWith(
@@ -60,6 +58,42 @@ class MenuItemsVm extends Notifier<MenuItemsState> {
         menus: const AsyncData([]),
       );
     }
+  }
+
+  /// Recarga por detrás (cambios hechos en otro equipo, LiveRefresh): sin
+  /// AsyncLoading, así la lista, los filtros y el producto abierto se
+  /// quedan; si falla, queda lo que había.
+  Future<void> refreshSilently() async {
+    if (!_hasBusiness) return;
+    try {
+      final fresh = await _fetchAll();
+      state = state.copyWith(
+        data: AsyncData(fresh.items),
+        categories: AsyncData(fresh.categories),
+        menus: AsyncData(fresh.menus),
+      );
+    } catch (e) {
+      debugPrint('MenuItemsVm: recarga en segundo plano falló: $e');
+    }
+  }
+
+  Future<
+    ({List<MenuItem> items, List<model.Category> categories, List<Menu> menus})
+  >
+  _fetchAll() async {
+    final itemsF = _repo.list(_businessId);
+    final catsF = _cats.list(_businessId);
+    final menusF = _menus.list(_businessId);
+
+    final items = await itemsF;
+    final cats = await catsF;
+    final menus = await menusF;
+
+    return (
+      items: items,
+      categories: {for (final c in cats) c.id: c}.values.toList(),
+      menus: {for (final m in menus) m.id: m}.values.toList(),
+    );
   }
 
   Future<void> refresh() => load(businessId: _businessId);

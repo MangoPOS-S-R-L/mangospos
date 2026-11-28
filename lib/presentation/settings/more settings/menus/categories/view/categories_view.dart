@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:mangopos/app/router/routes.dart';
 import 'package:mangopos/app/theme/mango_colors.dart';
+import 'package:mangopos/core/realtime/live_refresh.dart';
 import 'package:mangopos/core/utils/app_toast.dart';
 import 'package:mangopos/services/session/session_controller.dart';
 import 'package:mangopos/presentation/settings/more%20settings/menus/categories/viewmodel/category_viewmodel.dart';
@@ -17,15 +18,25 @@ class CategoriesView extends ConsumerStatefulWidget {
   ConsumerState<CategoriesView> createState() => _CategoriesViewState();
 }
 
-class _CategoriesViewState extends ConsumerState<CategoriesView> {
+class _CategoriesViewState extends ConsumerState<CategoriesView>
+    with LiveRefreshMixin {
   @override
   void initState() {
     super.initState();
-    // Cargar una vez al montar
-    Future.microtask(() {
-      ref
-          .read(categoriesVmProvider.notifier)
-          .load(businessId: widget.businessId);
+    // Cargar una vez al montar; después, lo que cambie otro equipo llega solo.
+    Future.microtask(() async {
+      final vm = ref.read(categoriesVmProvider.notifier);
+      await vm.load(businessId: widget.businessId);
+      if (!mounted) return;
+      final bid = vm.resolvedBusinessId;
+      startLiveRefresh(
+        name: 'settings_categories',
+        tables: [
+          if (bid != null && bid != 'auto')
+            LiveTable('categories', businessId: bid),
+        ],
+        onRefresh: vm.refreshSilently,
+      );
     });
   }
 

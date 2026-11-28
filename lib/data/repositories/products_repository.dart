@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import '../../core/utils/logger.dart';
 import '../datasources/queries/products_queries.dart';
 import '../utils/business_id_resolver.dart';
 
@@ -20,6 +21,11 @@ class ProductsRepository {
   /// Retorna `(products, categories, menus)` en el mismo shape que las
   /// 3 funciones individuales — products tiene `categories`, `menu_item_links`,
   /// `menu_item_taxes` y `stock` ya embebidos por el RPC.
+  ///
+  /// Si la base corta la RPC por lenta (57014, statement_timeout), arma lo
+  /// mismo con las consultas sueltas que ya usa la pantalla después de
+  /// guardar. Sin esto la pantalla quedaba vacía con «El servidor tardó
+  /// demasiado» cada vez que la base estaba cargada.
   Future<
     ({
       List<Map<String, dynamic>> products,
@@ -27,10 +33,30 @@ class ProductsRepository {
       List<Map<String, dynamic>> menus,
     })
   > getProductsCatalog(String businessId) async {
-    final response = await _client.rpc(
-      'get_products_catalog',
-      params: {'_business_id': businessId},
-    );
+    final dynamic response;
+    try {
+      response = await _client.rpc(
+        'get_products_catalog',
+        params: {'_business_id': businessId},
+      );
+    } on PostgrestException catch (e) {
+      if (e.code != '57014') rethrow;
+      AppLogger.w(
+        'get_products_catalog cortada por statement_timeout; '
+        'se arma con consultas sueltas',
+        error: e,
+      );
+      final results = await Future.wait([
+        getProducts(businessId),
+        getCategories(businessId),
+        getMenus(businessId),
+      ]);
+      return (
+        products: results[0],
+        categories: results[1],
+        menus: results[2],
+      );
+    }
 
     if (response == null) {
       return (
@@ -359,10 +385,34 @@ class ProductsRepository {
     if (packSize != null) payload['pack_size'] = packSize <= 0 ? 1 : packSize;
     if (payload.isEmpty) return;
 
-    await _client
-        .from('inventory_items')
-        .update(payload)
-        .eq('id', invId);
+    try {
+      await _client
+          .from('inventory_items')
+          .update(payload)
+          .eq('id', invId);
+    } catch (e) {
+      // Con stock inicial el insumo ya tiene existencia, y el candado de
+      // 20261123_0001 no deja cambiar la unidad con un UPDATE suelto. Ese
+      // stock se tecleó YA en la unidad elegida en el formulario: es corregir
+      // el nombre de la unidad (factor 1), no convertir.
+      if (!hasBase ||
+          !'$e'.contains('INVENTORY_UNIT_CHANGE_NEEDS_CONVERSION')) {
+        rethrow;
+      }
+      await _client.rpc(
+        'fn_inventory_item_change_unit',
+        params: {
+          'p_item_id': invId,
+          'p_new_unit': baseUnit.trim(),
+          'p_factor': 1,
+          'p_reason': 'Unidad elegida al crear el producto',
+        },
+      );
+      payload.remove('unit');
+      if (payload.isNotEmpty) {
+        await _client.from('inventory_items').update(payload).eq('id', invId);
+      }
+    }
   }
 
   /// Activa el tracking de un producto y registra el stock inicial,

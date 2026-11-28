@@ -15,6 +15,12 @@ class AppRelease {
   final String? notes;
   final DateTime? publishedAt;
 
+  /// Hash, tamaño y firma del instalador (20261125_0001). Con los tres, la
+  /// app lo baja y lo instala sola; sin ellos solo avisa.
+  final String? sha256;
+  final int? sizeBytes;
+  final String? signature;
+
   const AppRelease({
     required this.platform,
     required this.version,
@@ -22,7 +28,17 @@ class AppRelease {
     this.downloadUrl,
     this.notes,
     this.publishedAt,
+    this.sha256,
+    this.sizeBytes,
+    this.signature,
   });
+
+  /// Trae lo necesario para instalarse sola (la firma se revisa aparte).
+  bool get isSigned =>
+      downloadUrl != null &&
+      sha256 != null &&
+      (sizeBytes ?? 0) > 0 &&
+      signature != null;
 
   factory AppRelease.fromRow(Map<String, dynamic> row) => AppRelease(
     platform: row['platform'].toString(),
@@ -31,6 +47,9 @@ class AppRelease {
     downloadUrl: _text(row['download_url']),
     notes: _text(row['notes']),
     publishedAt: DateTime.tryParse('${row['published_at'] ?? ''}')?.toLocal(),
+    sha256: _text(row['sha256'])?.toLowerCase(),
+    sizeBytes: (row['size_bytes'] as num?)?.toInt(),
+    signature: _text(row['signature']),
   );
 
   static String? _text(Object? v) {

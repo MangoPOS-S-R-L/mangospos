@@ -21,7 +21,7 @@ publish_to: 'none' # Remove this line if you wish to publish to pub.dev
 # Flutter lo deja en 1 en todos los builds, y Android no distingue una version de
 # otra: no reconoce las actualizaciones y Play Store las rechaza.
 # Convencion: MAJOR*10000 + MINOR*100 + PATCH  ->  1.8.1 = 10801 (siempre creciente).
-version: 2.0.30+20300
+version: 2.0.33+20330
 
 environment:
   sdk: ^3.8.1
@@ -102,7 +102,6 @@ dependencies:
   window_manager: ^0.5.1
   web: ^1.1.1
   flutter_usb_printer: ^0.3.1
-  auto_updater: ^1.0.0
   shelf: ^1.4.2
   shelf_router: ^1.1.4
   # Servidor WebSocket del Hub Local (F3c): feed en vivo de ops a los

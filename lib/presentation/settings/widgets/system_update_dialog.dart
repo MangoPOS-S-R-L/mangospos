@@ -1,4 +1,3 @@
-import 'package:auto_updater/auto_updater.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
@@ -7,6 +6,7 @@ import 'package:mangopos/core/utils/friendly_error.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import 'app_update_provider.dart';
+import 'app_updater.dart';
 
 /// «Actualizaciones»: la versión instalada frente a la última publicada para
 /// esta plataforma (`app_releases`), y cómo actualizar. Lo abren el menú de
@@ -192,14 +192,21 @@ class _Message extends StatelessWidget {
   }
 }
 
-class _UpdateCard extends StatelessWidget {
+class _UpdateCard extends ConsumerWidget {
   final AppUpdateStatus status;
 
   const _UpdateCard({required this.status});
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final latest = status.latest!;
+    // Windows/Android con versión firmada: la app la baja e instala sola
+    // (app_updater.dart). Si no, el enlace de siempre.
+    final self = ref.watch(appUpdaterProvider);
+    final selfUpdating =
+        appSelfUpdateSupported &&
+        self.release?.build == latest.build &&
+        self.phase != AppUpdatePhase.idle;
     final published = latest.publishedAt == null
         ? null
         : DateFormat('dd/MM/yyyy').format(latest.publishedAt!);
@@ -233,36 +240,113 @@ class _UpdateCard extends StatelessWidget {
             const SizedBox(height: 10),
             Text(latest.notes!, style: const TextStyle(fontSize: 13)),
           ],
-          const SizedBox(height: 10),
-          Text(
-            'Antes de actualizar, espera a que no queden ventas pendientes de '
-            'subir (la nube sin pendientes).',
-            style: TextStyle(fontSize: 12, color: Colors.grey[700]),
-          ),
-          const SizedBox(height: 14),
-          SizedBox(
-            width: double.infinity,
-            child: FilledButton.icon(
-              onPressed: () => _update(context),
-              icon: const Icon(Icons.download_rounded),
-              label: Text(_actionLabel()),
-              style: FilledButton.styleFrom(
-                backgroundColor: SystemUpdateDialog._orange,
-                padding: const EdgeInsets.symmetric(vertical: 14),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(14),
-                ),
-              ),
+          if (selfUpdating)
+            ..._selfUpdate(context, ref, self)
+          else ...[
+            const SizedBox(height: 10),
+            Text(
+              'Antes de actualizar, espera a que no queden ventas pendientes '
+              'de subir (la nube sin pendientes).',
+              style: TextStyle(fontSize: 12, color: Colors.grey[700]),
             ),
-          ),
+            const SizedBox(height: 14),
+            _button(
+              label: _actionLabel(),
+              icon: Icons.download_rounded,
+              onPressed: () => _update(context),
+            ),
+          ],
         ],
       ),
     );
   }
 
+  List<Widget> _selfUpdate(
+    BuildContext context,
+    WidgetRef ref,
+    AppUpdaterState self,
+  ) {
+    final updater = ref.read(appUpdaterProvider.notifier);
+    final pct = (self.progress * 100).floor();
+    return [
+      const SizedBox(height: 12),
+      switch (self.phase) {
+        AppUpdatePhase.downloading => Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            LinearProgressIndicator(
+              value: self.progress,
+              color: SystemUpdateDialog._orange,
+            ),
+            const SizedBox(height: 6),
+            Text(
+              'Bajando la versión nueva… $pct%. Puedes seguir vendiendo.',
+              style: TextStyle(fontSize: 12, color: Colors.grey[700]),
+            ),
+          ],
+        ),
+        AppUpdatePhase.installing => Text(
+          'Instalando…',
+          style: TextStyle(fontSize: 12, color: Colors.grey[700]),
+        ),
+        _ => _button(
+          label: self.phase == AppUpdatePhase.failed
+              ? 'Reintentar'
+              : 'Instalar ahora',
+          icon: self.phase == AppUpdatePhase.failed
+              ? Icons.refresh_rounded
+              : Icons.system_update_alt_rounded,
+          onPressed: self.phase == AppUpdatePhase.failed
+              ? updater.retry
+              : () => confirmAndInstallAppUpdate(context, ref),
+        ),
+      },
+      if (self.needsPermission || self.message != null) ...[
+        const SizedBox(height: 8),
+        Text(
+          self.needsPermission
+              ? 'Permite «Instalar apps desconocidas» para MangoPOS y toca '
+                    'Instalar otra vez.'
+              : self.message!,
+          style: TextStyle(fontSize: 12, color: Colors.grey[700]),
+        ),
+      ],
+      // Salida de emergencia: si la instalación sola fallara, el instalador
+      // de siempre.
+      if (status.latest?.downloadUrl != null)
+        Align(
+          alignment: Alignment.centerRight,
+          child: TextButton(
+            onPressed: () => _update(context),
+            child: const Text('Descargar el instalador a mano'),
+          ),
+        ),
+    ];
+  }
+
+  Widget _button({
+    required String label,
+    required IconData icon,
+    required VoidCallback onPressed,
+  }) => SizedBox(
+    width: double.infinity,
+    child: FilledButton.icon(
+      onPressed: onPressed,
+      icon: Icon(icon),
+      label: Text(label),
+      style: FilledButton.styleFrom(
+        backgroundColor: SystemUpdateDialog._orange,
+        padding: const EdgeInsets.symmetric(vertical: 14),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+        ),
+      ),
+    ),
+  );
+
   String _actionLabel() => switch (status.platform) {
-    'windows' => 'Actualizar ahora',
-    'android' || 'ios' => 'Abrir la tienda',
+    'windows' => 'Descargar el instalador',
+    'ios' => 'Abrir la tienda',
     'web' => 'Recargar la página',
     _ => 'Descargar la versión nueva',
   };
@@ -270,11 +354,6 @@ class _UpdateCard extends StatelessWidget {
   Future<void> _update(BuildContext context) async {
     final url = status.latest?.downloadUrl;
     try {
-      if (status.platform == 'windows') {
-        // Windows se actualiza con su propio instalador (appcast.xml).
-        await autoUpdater.checkForUpdates();
-        return;
-      }
       if (status.platform == 'web') {
         await launchUrl(Uri.base, webOnlyWindowName: '_self');
         return;

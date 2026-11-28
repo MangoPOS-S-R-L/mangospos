@@ -4,6 +4,7 @@ import 'package:go_router/go_router.dart';
 import 'package:intl/intl.dart';
 
 import '../../../app/router/routes.dart';
+import '../../../core/realtime/live_refresh.dart';
 import '../../../services/session/session_controller.dart';
 import '../state/goods_receipt.dart';
 import '../state/purchases_state.dart';
@@ -21,13 +22,34 @@ class PurchasesListView extends ConsumerStatefulWidget {
   ConsumerState<PurchasesListView> createState() => _PurchasesListViewState();
 }
 
-class _PurchasesListViewState extends ConsumerState<PurchasesListView> {
+class _PurchasesListViewState extends ConsumerState<PurchasesListView>
+    with LiveRefreshMixin {
+  String? _liveBusinessId;
+
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      ref.read(purchasesViewModelProvider).init();
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      await ref.read(purchasesViewModelProvider).init();
+      if (mounted) _startLive();
     });
+  }
+
+  /// Órdenes y proveedores cambiados en otro equipo llegan solos. Arranca
+  /// cuando ya se sabe el negocio: sin él no hay filtro en el servidor.
+  void _startLive() {
+    final vm = ref.read(purchasesViewModelProvider);
+    final businessId = vm.state.businessId;
+    if (businessId == null || businessId == _liveBusinessId) return;
+    _liveBusinessId = businessId;
+    startLiveRefresh(
+      name: 'compras',
+      tables: [
+        LiveTable('purchase_orders', businessId: businessId),
+        LiveTable('suppliers', businessId: businessId),
+      ],
+      onRefresh: vm.refreshSilently,
+    );
   }
 
   @override

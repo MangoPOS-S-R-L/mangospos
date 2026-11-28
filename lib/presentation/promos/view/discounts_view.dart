@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
 import 'package:mangopos/app/theme/mango_colors.dart';
+import 'package:mangopos/core/realtime/live_refresh.dart';
 import 'package:mangopos/core/utils/app_toast.dart';
 
 import '../state/promos_state.dart';
@@ -21,7 +22,8 @@ class DiscountsView extends ConsumerStatefulWidget {
   ConsumerState<DiscountsView> createState() => _DiscountsViewState();
 }
 
-class _DiscountsViewState extends ConsumerState<DiscountsView> {
+class _DiscountsViewState extends ConsumerState<DiscountsView>
+    with LiveRefreshMixin {
   static const _weekdayLabels = <int, String>{
     0: 'Dom',
     1: 'Lun',
@@ -35,9 +37,26 @@ class _DiscountsViewState extends ConsumerState<DiscountsView> {
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      ref.read(promosViewModelProvider).init();
-    });
+    WidgetsBinding.instance.addPostFrameCallback((_) => _load());
+  }
+
+  /// Carga y deja escuchando promociones, cupones y tarjetas de regalo del
+  /// negocio: lo creado o editado en otro equipo aparece solo.
+  Future<void> _load() async {
+    final vm = ref.read(promosViewModelProvider);
+    await vm.init();
+    if (!mounted) return;
+    final businessId = vm.state.businessId;
+    if (businessId == null) return;
+    startLiveRefresh(
+      name: 'promos',
+      tables: [
+        LiveTable('promotions', businessId: businessId),
+        LiveTable('coupons', businessId: businessId),
+        LiveTable('gift_cards', businessId: businessId),
+      ],
+      onRefresh: vm.refreshSilently,
+    );
   }
 
   @override

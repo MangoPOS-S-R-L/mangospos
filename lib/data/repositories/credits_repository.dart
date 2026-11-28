@@ -104,6 +104,179 @@ class CreditsRepository {
     }
   }
 
+  /// Abono al total de lo que debe un cliente (`fn_register_customer_abono`,
+  /// mig 20261123_0005). Devuelve el recibo con las facturas que cubrió
+  /// (`lines`). Sin la migración, PostgREST responde PGRST202 y la vista lo
+  /// explica; NO se cae al abono por factura: repartirlo a mano desde aquí no
+  /// sería atómico.
+  Future<Map<String, dynamic>> registerCustomerAbono({
+    required String customerId,
+    required double amount,
+    String paymentMethodCode = 'cash',
+    String? reference,
+    String? sessionId,
+  }) async {
+    final response = await _client.rpc(
+      CreditsQueries.rpcRegisterCustomerAbono,
+      params: {
+        'p_customer_id': customerId,
+        'p_amount': amount,
+        'p_payment_method_code': paymentMethodCode,
+        'p_reference': reference,
+        'p_session_id': sessionId,
+      },
+    );
+    return Map<String, dynamic>.from(response as Map);
+  }
+
+  /// Cambia el comprobante de una venta a crédito
+  /// (`fn_credit_change_ncf_type`, mig 20261123_0006).
+  Future<Map<String, dynamic>> changeCreditNcfType({
+    required String creditId,
+    required String newType,
+    String? customerRnc,
+    String? customerName,
+    String? reason,
+  }) async {
+    String? opt(String? v) => (v ?? '').trim().isEmpty ? null : v!.trim();
+    final response = await _client.rpc(
+      CreditsQueries.rpcCreditChangeNcfType,
+      params: {
+        'p_credit_id': creditId,
+        'p_new_type': newType,
+        'p_customer_rnc': opt(customerRnc),
+        'p_customer_name': opt(customerName),
+        'p_reason': opt(reason),
+      },
+    );
+    return Map<String, dynamic>.from(response as Map);
+  }
+
+  /// RNC y razón social del cliente para el comprobante nuevo. `*` porque
+  /// `legal_name` no existe en todas las bases.
+  Future<Map<String, dynamic>?> getCustomerFiscalData(String customerId) async {
+    final row = await _client
+        .from('customers')
+        .select('*')
+        .eq('id', customerId)
+        .maybeSingle();
+    return row == null ? null : Map<String, dynamic>.from(row);
+  }
+
+  /// Manda un e-CF recién emitido a la DGII sin esperar al cron: POST a
+  /// `emit-document` con su id (NUNCA un GET: emite toda la cola). Si no
+  /// alcanza, el documento sigue en la cola y el cron lo termina.
+  Future<void> pushEcfNow(String fiscalDocumentId) async {
+    try {
+      await _client.functions
+          .invoke('emit-document', body: {'fiscal_document_id': fiscalDocumentId})
+          .timeout(const Duration(seconds: 10));
+    } catch (_) {
+      // Timeout o red: queda en la cola de emisión.
+    }
+  }
+
+  /// Tipos de comprobante de venta con números disponibles y si el negocio
+  /// factura electrónico, para ofrecer a qué se puede cambiar.
+  Future<({List<String> types, bool ecfEnabled})> getSaleNcfOptions(
+    String businessId,
+  ) async {
+    final results = await Future.wait<Object?>([
+      _client
+          .from('fiscal_settings')
+          .select('ecf_enabled')
+          .eq('business_id', businessId)
+          .maybeSingle(),
+      _client
+          .from('ncf_sequences')
+          .select('ncf_type, current_number, range_end')
+          .eq('business_id', businessId)
+          .eq('is_active', true),
+    ]);
+    final fs = results[0] as Map<String, dynamic>?;
+    final types = <String>{
+      for (final row in (results[1] as List).cast<Map<String, dynamic>>())
+        if (((row['current_number'] as num?) ?? 0) <
+            ((row['range_end'] as num?) ?? 0))
+          '${row['ncf_type']}'.toUpperCase(),
+    };
+    return (
+      types: types.toList(growable: false),
+      ecfEnabled: fs?['ecf_enabled'] == true,
+    );
+  }
+
+  /// El comprobante activo de cada venta a crédito, por id de crédito.
+  ///
+  /// La CxC casi nunca guarda `fiscal_document_id`: se busca por la orden.
+  /// Si la orden tiene varios comprobantes activos (cuenta dividida) y nada
+  /// dice cuál es el del crédito, ese crédito queda sin comprobante aquí; la
+  /// función del servidor lo resuelve por el pago.
+  Future<Map<String, Map<String, dynamic>>> getReceivableInvoices(
+    List<Map<String, dynamic>> credits,
+  ) async {
+    final orderIds = {
+      for (final c in credits)
+        if ((c['order_id'] as String? ?? '').isNotEmpty) c['order_id'] as String,
+    }.toList();
+    if (orderIds.isEmpty) return const {};
+
+    Future<List<Map<String, dynamic>>> fetch(String columns) async {
+      final rows = <Map<String, dynamic>>[];
+      // De a 60: la lista de ids va en la URL.
+      for (var i = 0; i < orderIds.length; i += 60) {
+        final chunk = orderIds.sublist(
+          i,
+          i + 60 > orderIds.length ? orderIds.length : i + 60,
+        );
+        final res = await _client
+            .from('fiscal_documents')
+            .select(columns)
+            .inFilter('order_id', chunk)
+            .eq('status', 'active')
+            .order('issued_at', ascending: false);
+        rows.addAll(List<Map<String, dynamic>>.from(res));
+      }
+      return rows;
+    }
+
+    List<Map<String, dynamic>> rows;
+    try {
+      rows = await fetch(CreditsQueries.selectReceivableInvoices);
+    } on PostgrestException catch (e) {
+      if (e.code != '42703') rethrow;
+      rows = await fetch(CreditsQueries.selectReceivableInvoicesLegacy);
+    }
+
+    final byOrder = <String, List<Map<String, dynamic>>>{};
+    for (final row in rows) {
+      final type = '${row['ncf_type'] ?? ''}'.toUpperCase();
+      // Solo la factura de la venta: las notas no son el comprobante.
+      if (const {'B03', 'B04', 'E33', 'E34'}.contains(type)) continue;
+      byOrder.putIfAbsent('${row['order_id']}', () => []).add(row);
+    }
+
+    final out = <String, Map<String, dynamic>>{};
+    for (final c in credits) {
+      final docs = byOrder[c['order_id']] ?? const [];
+      if (docs.isEmpty) continue;
+      final fdId = c['fiscal_document_id'] as String?;
+      final paymentId = c['payment_id'] as String?;
+      Map<String, dynamic>? match;
+      for (final d in docs) {
+        if (fdId != null && d['id'] == fdId) match = d;
+      }
+      if (match == null && paymentId != null) {
+        for (final d in docs) {
+          if (d['payment_id'] == paymentId) match = d;
+        }
+      }
+      match ??= docs.length == 1 ? docs.first : null;
+      if (match != null) out['${c['id']}'] = match;
+    }
+    return out;
+  }
+
   /// Datos del comprobante que originó una CxC, en el shape que espera
   /// `reprintInvoiceFromPayment`.
   ///

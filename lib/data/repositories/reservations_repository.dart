@@ -206,6 +206,7 @@ class ReservationsRepository implements IReservationsRepository {
     required void Function() onChange,
   }) {
     final channel = _client.channel('reservations:$businessId');
+    var joinedOnce = false;
     channel
         .onPostgresChanges(
           event: PostgresChangeEvent.all,
@@ -218,7 +219,12 @@ class ReservationsRepository implements IReservationsRepository {
           ),
           callback: (_) => onChange(),
         )
-        .subscribe();
+        .subscribe((status, _) {
+          if (status != RealtimeSubscribeStatus.subscribed) return;
+          // Re-unión tras una caída: lo de mientras tanto no llegó.
+          if (joinedOnce) onChange();
+          joinedOnce = true;
+        });
     return channel;
   }
 }

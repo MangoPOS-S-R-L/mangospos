@@ -49,6 +49,23 @@ class CreditsQueries {
   /// Abonos de un turno, por método y en detalle, para el cierre de caja.
   static const rpcCashSessionCreditPayments =
       'fn_cash_session_credit_payments';
+  /// Abono al total del cliente, repartido del crédito que vence primero al
+  /// último, con un solo recibo (mig 20261123_0005).
+  static const rpcRegisterCustomerAbono = 'fn_register_customer_abono';
+
+  /// Cambia el comprobante de una venta a crédito (mig 20261123_0006).
+  static const rpcCreditChangeNcfType = 'fn_credit_change_ncf_type';
+
+  /// El comprobante de cada venta a crédito, para mostrar el NCF y cambiarlo.
+  /// `alanube_document_id` dice si un e-CF ya salió hacia la DGII.
+  static const selectReceivableInvoices =
+      'id, order_id, payment_id, ncf_number, ncf_type, is_electronic, '
+      'ecf_status, alanube_document_id, customer_rnc, customer_name, total, '
+      'issued_at';
+  static const selectReceivableInvoicesLegacy =
+      'id, order_id, payment_id, ncf_number, ncf_type, is_electronic, '
+      'ecf_status, customer_rnc, customer_name, total, issued_at';
+
   static const rpcRegisterSupplierCreditPayment =
       'fn_register_supplier_credit_payment';
   static const rpcEnsureCreditPaymentMethod = 'fn_ensure_credit_payment_method';

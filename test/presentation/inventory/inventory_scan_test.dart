@@ -125,4 +125,94 @@ void main() {
       expect(resolveScannedItem(catalogo, '   ').outcome, ScanOutcome.notFound);
     });
   });
+
+  group('mismo GTIN escrito de otra forma', () {
+    final ron = _item(id: 'ron', name: 'Brugal', barcode: '7461323129336');
+
+    test('el lector manda el 0 de más (GTIN-14)', () {
+      final r = resolveScannedItem([ron], '07461323129336');
+      expect(r.item?.id, 'ron');
+    });
+
+    test('la planilla se comió el 0 inicial (UPC-A guardado como 11)', () {
+      final galleta = _item(id: 'g', name: 'Galleta', barcode: '22201735432');
+      final r = resolveScannedItem([galleta], '022201735432');
+      expect(r.item?.id, 'g');
+    });
+
+    test('guardado sin el dígito verificador', () {
+      final sinDigito = _item(id: 'ron', name: 'Brugal', barcode: '746132312933');
+      expect(resolveScannedItem([sinDigito], '7461323129336').item?.id, 'ron');
+    });
+
+    test('un dígito final que NO es el verificador no se acepta', () {
+      final sinDigito = _item(id: 'ron', name: 'Brugal', barcode: '746132312933');
+      expect(
+        resolveScannedItem([sinDigito], '7461323129335').outcome,
+        ScanOutcome.notFound,
+      );
+    });
+
+    test('dos insumos con el mismo GTIN: ambiguo, no se elige', () {
+      // Uno con el código completo y otro sin el dígito verificador.
+      final otro = _item(id: 'otro', name: 'Otro', barcode: '746132312933');
+      final r = resolveScannedItem([ron, otro], '07461323129336');
+      expect(r.outcome, ScanOutcome.ambiguous);
+    });
+
+    test('dígito verificador GTIN', () {
+      expect(gtinCheckDigit('746132312933'), 6);
+      expect(gtinCheckDigit('01234567890'), 5);
+      expect(gtinCheckDigit('1234567890'), 5);
+    });
+
+    test('códigos que no son GTIN no se comparan así', () {
+      expect(sameGtin('LIC-001', 'LIC-001'), isFalse);
+      expect(sameGtin('000123', '123'), isFalse);
+    });
+  });
+
+  group('código del producto ligado', () {
+    final coca = _item(id: 'coca', name: 'Coca-Cola 12 oz', sku: 'BEB-01');
+    const links = [(code: '7501055363063', itemId: 'coca')];
+
+    test('el código que solo tiene el producto encuentra al insumo', () {
+      final r = resolveScannedItem([coca], '7501055363063', linkedCodes: links);
+      expect(r.item?.id, 'coca');
+    });
+
+    test('también con el 0 de más del lector', () {
+      final r = resolveScannedItem([coca], '07501055363063', linkedCodes: links);
+      expect(r.item?.id, 'coca');
+    });
+
+    test('el insumo y su producto con el mismo código son UNO', () {
+      final conCodigo = _item(
+        id: 'coca',
+        name: 'Coca-Cola 12 oz',
+        barcode: '7501055363063',
+      );
+      final r =
+          resolveScannedItem([conCodigo], '7501055363063', linkedCodes: links);
+      expect(r.outcome, ScanOutcome.resolved);
+    });
+
+    test('el código exacto de un insumo gana al GTIN parecido de otro', () {
+      final otro = _item(id: 'otro', name: 'Otro', barcode: '07501055363063');
+      final r = resolveScannedItem(
+        [coca, otro],
+        '07501055363063',
+        linkedCodes: links,
+      );
+      expect(r.item?.id, 'otro');
+    });
+
+    test('producto ligado a un insumo inactivo no responde', () {
+      final baja = _item(id: 'coca', name: 'Coca', isActive: false);
+      expect(
+        resolveScannedItem([baja], '7501055363063', linkedCodes: links).outcome,
+        ScanOutcome.notFound,
+      );
+    });
+  });
 }

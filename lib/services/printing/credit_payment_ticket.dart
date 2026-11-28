@@ -118,6 +118,29 @@ class CreditPaymentTicket {
       gen.textRow('Referencia:', _fit(receipt.reference!, width - 14));
     }
 
+    // Abono al total del cliente: a qué facturas fue el dinero, en el orden
+    // en que se pagaron (vence primero → vence último). Es lo que el cliente
+    // compara con sus facturas cuando discute el saldo.
+    if (receipt.lines.isNotEmpty) {
+      gen.separator();
+      gen.setBold(true);
+      gen.text('Facturas abonadas:');
+      gen.setBold(false);
+      for (final line in receipt.lines) {
+        final sold = line.soldAt == null ? '' : ' ${_formatDate(line.soldAt!)}';
+        final doc = line.ncf ?? 'Venta';
+        // El NCF nunca se corta: si no cabe con la fecha (e-NCF en 58mm),
+        // sale sin la fecha.
+        final label = '$doc$sold'.length <= width - 14 ? '$doc$sold' : doc;
+        gen.dotRow(label, money.formatAmount(line.amount));
+        gen.text(
+          line.isSettled
+              ? '  Saldada'
+              : '  Queda ${money.formatAmount(line.balanceAfter)}',
+        );
+      }
+    }
+
     gen.separator();
     gen.setBold(true);
     gen.setTextSize(width: 1, height: 2);
@@ -164,6 +187,12 @@ class CreditPaymentTicket {
   static String _fit(String value, int max) {
     if (max <= 1 || value.length <= max) return value;
     return '${value.substring(0, max - 1)}…';
+  }
+
+  static String _formatDate(DateTime dt) {
+    final ast = AppTime.astFromInstant(dt);
+    return '${ast.day.toString().padLeft(2, '0')}/'
+        '${ast.month.toString().padLeft(2, '0')}';
   }
 
   static String _formatDateTime(DateTime dt) {

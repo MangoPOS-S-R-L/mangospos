@@ -330,6 +330,28 @@ async function loadContext(
       }
       doc.order_id = ref.order_id; // solo en memoria: para las lineas y el desglose
       excessOfCheckId = ref.check_id;
+    } else if (lineScope === "all_of_related") {
+      // Nota de un CAMBIO DE COMPROBANTE (20261123_0006): anula el e-CF entero
+      // y declara sus mismas lineas. Tampoco guarda order_id/check_id (el
+      // lugar de la venta es del comprobante nuevo): se toman del original.
+      if (!doc.related_document_id) {
+        console.error(`change note ${doc.id}: sin related_document_id`);
+        return null;
+      }
+      const { data: refRow, error: refErr } = await supabase
+        .from("fiscal_documents")
+        .select("order_id, check_id")
+        .eq("id", doc.related_document_id)
+        .maybeSingle();
+      if (refErr) {
+        console.error("load annulled document scope failed:", refErr);
+        return null;
+      }
+      const ref = refRow as { order_id: string | null; check_id: string | null } | null;
+      if (ref?.order_id) {
+        doc.order_id = ref.order_id; // solo en memoria
+        doc.check_id = ref.check_id;
+      }
     }
   }
 

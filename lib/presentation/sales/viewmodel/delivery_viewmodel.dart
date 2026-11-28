@@ -121,6 +121,7 @@ class DeliveryViewModel extends Notifier<DeliveryState> {
   void _subscribeRealtime(String businessId) {
     if (_rt != null && _rtBusinessId == businessId) return;
     _rt?.unsubscribe();
+    var joinedOnce = false;
 
     // PRD 7 Fase 4.1 — `filter: business_id=eq.X` server-side donde la
     // columna existe (table_sessions). `orders` y `order_items` no
@@ -153,7 +154,12 @@ class DeliveryViewModel extends Notifier<DeliveryState> {
           // order_items.business_id no existe — scope vía order_id → RLS.
           callback: (_) => _queueRefresh(),
         )
-        .subscribe();
+        .subscribe((status, _) {
+          if (status != RealtimeSubscribeStatus.subscribed) return;
+          // Re-unión tras una caída: lo de mientras tanto no llegó.
+          if (joinedOnce) _queueRefresh();
+          joinedOnce = true;
+        });
 
     _rtBusinessId = businessId;
   }

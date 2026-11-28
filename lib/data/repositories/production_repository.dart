@@ -312,37 +312,41 @@ class ProductionRepository {
   Future<List<Map<String, dynamic>>> listProducibleItems({
     required String businessId,
   }) async {
-    final rows = await _client
-        .from('recipes')
-        .select(
-          'inventory_item_id, yield_quantity, '
-          'inventory_items!inner(id, name, unit, business_id, item_classification, cost)',
-        )
-        .not('inventory_item_id', 'is', null);
+    // Dos lecturas y no `recipes → inventory_items!inner(...)`: con
+    // `recipe_ingredients` uniendo las dos tablas, PostgREST ve dos caminos
+    // y rechaza el embed por ambiguo. Las recetas de producción se leen con
+    // la política de 20261123_0002.
+    final recipes = List<Map<String, dynamic>>.from(
+      await _client
+          .from('recipes')
+          .select('inventory_item_id, yield_quantity')
+          .not('inventory_item_id', 'is', null),
+    );
+    if (recipes.isEmpty) return const [];
 
-    final list = List<Map<String, dynamic>>.from(rows);
+    final items = List<Map<String, dynamic>>.from(
+      await _client
+          .from('inventory_items')
+          .select('id, name, unit, business_id, item_classification, cost')
+          .eq('business_id', businessId)
+          .inFilter('id', [
+            for (final r in recipes) r['inventory_item_id'].toString(),
+          ]),
+    );
+    final byId = {for (final i in items) i['id'].toString(): i};
 
-    // Filter local-side by business_id (recipes no tiene business_id directo;
-    // viene via inventory_items).
-    final filtered = list.where((row) {
-      final item = row['inventory_items'];
-      final map = item is Map<String, dynamic>
-          ? item
-          : (item is Map ? Map<String, dynamic>.from(item) : null);
-      return map?['business_id']?.toString() == businessId;
-    }).toList(growable: false);
-
-    return filtered.map((row) {
-      final item = row['inventory_items'] as Map;
-      return {
-        'item_id': item['id'],
-        'name': item['name'],
-        'unit': item['unit'],
-        'cost': item['cost'],
-        'classification': item['item_classification'],
-        'recipe_yield': row['yield_quantity'],
-      };
-    }).toList(growable: false);
+    return [
+      for (final r in recipes)
+        if (byId[r['inventory_item_id'].toString()] case final item?)
+          {
+            'item_id': item['id'],
+            'name': item['name'],
+            'unit': item['unit'],
+            'cost': item['cost'],
+            'classification': item['item_classification'],
+            'recipe_yield': r['yield_quantity'],
+          },
+    ];
   }
 }
 

@@ -73,6 +73,19 @@ class ModifiersViewModel extends ChangeNotifier {
     }
   }
 
+  /// Recarga por detrás (cambios hechos en otro equipo, LiveRefresh): sin
+  /// barra de carga ni error en pantalla; si falla, queda lo que había. No
+  /// se cruza con una carga o un guardado en curso: esos recargan al
+  /// terminar.
+  Future<void> refreshSilently() async {
+    if (_state.businessId == null || _state.loading || _state.saving) return;
+    try {
+      await _reload();
+    } catch (e) {
+      debugPrint('ModifiersViewModel: recarga en segundo plano falló: $e');
+    }
+  }
+
   void selectGroup(String groupId) {
     _state = _state.copyWith(selectedGroupId: groupId);
     notifyListeners();

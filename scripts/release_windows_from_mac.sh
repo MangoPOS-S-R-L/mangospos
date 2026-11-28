@@ -57,13 +57,13 @@ echo "Siguientes pasos:"
 echo "1. El archivo '$FINAL_EXE_NAME' y el nuevo 'appcast.xml' están listos en la carpeta /build y en la raíz."
 echo "2. Sube AMBOS archivos a tu servidor (https://mangopos.com/)."
 
-# Aviso en la app (app_releases, 20261010_0025): después de subir el archivo a
-# https://mangopos.com/, pegar esta fila en el SQL Editor para que los equipos
-# windows vean «Actualización disponible».
-BUILD=$(grep "^version:" pubspec.yaml | awk '{print $2}' | cut -d'+' -f2)
+# Aviso e instalación sola (app_releases, 20261010_0025 + 20261125_0001):
+# la fila va FIRMADA (release_keys/, fuera de git) y sale como PRUEBA
+# (20261128_0004): solo la ven los usuarios de app_release_testers hasta correr
+# el `update` que se imprime. Desde la 2.0.32 los equipos Windows la bajan y la
+# instalan solos; los de 2.0.31 o antes siguen usando appcast.xml (WinSparkle)
+# para llegar a la 2.0.32, por eso se sube igual. OJO: appcast.xml NO tiene
+# canal de prueba; subirlo le llega a esos equipos viejos enseguida.
 echo ""
-echo "📣 Para avisar en la app, después de subir el archivo, corre en el SQL Editor:"
-echo "insert into public.app_releases (platform, version, build, download_url, notes)"
-echo "values ('windows', '$VERSION', $BUILD, 'https://mangopos.com/MangoPOS-${VERSION}-windows.exe', null)"
-echo "on conflict (platform, build) do update set version = excluded.version,"
-echo "  download_url = excluded.download_url, notes = excluded.notes, published_at = now();"
+echo "📣 Después de subir el .exe Y el appcast.xml, corre en el SQL Editor:"
+dart run scripts/sign_release.dart "$FINAL_EXE_PATH" windows

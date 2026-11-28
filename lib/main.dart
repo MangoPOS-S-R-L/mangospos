@@ -25,7 +25,6 @@ import 'package:intl/date_symbol_data_local.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
-import 'package:auto_updater/auto_updater.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
 import 'package:window_manager/window_manager.dart';
@@ -633,25 +632,11 @@ Future<void> _bootstrapApp() async {
 /// Servicios que no necesitan bloquear el arranque de la UI.
 Future<void> _initializeBackgroundServices() async {
   try {
-    // Auto-updater (Sparkle/WinSparkle).
-    // Solo Windows: en macOS la distribución es vía Mac App Store, cuyo sandbox
-    // prohíbe el mecanismo de auto-update propio (Sparkle). En Mac las
-    // actualizaciones las maneja la App Store, así que NO invocamos autoUpdater.
-    if (!kIsWeb && Platform.isWindows) {
-      try {
-        const feedURL = 'https://mangopos.com/appcast.xml';
-        await autoUpdater.setFeedURL(feedURL);
-        await autoUpdater.setScheduledCheckInterval(3600);
-        unawaited(
-          autoUpdater.checkForUpdates(inBackground: true).catchError((e) {
-            AppLogger.w('Auto-update check falló', error: e);
-          }),
-        );
-        AppLogger.d('AutoUpdater inicializado con feed: $feedURL');
-      } catch (e) {
-        AppLogger.w('AutoUpdater no soportado en esta compilación', error: e);
-      }
-    }
+    // Actualizaciones: desde la 2.0.32 Windows y Android se actualizan solos
+    // con la versión firmada de `app_releases`
+    // (lib/presentation/settings/widgets/app_updater.dart). WinSparkle
+    // (appcast.xml) ya no corre aquí; lo siguen usando los equipos con 2.0.31
+    // o anterior para llegar a esta versión.
 
     // Printer agent
     if (!kIsWeb && (Platform.isAndroid || Platform.isIOS || Platform.isMacOS)) {

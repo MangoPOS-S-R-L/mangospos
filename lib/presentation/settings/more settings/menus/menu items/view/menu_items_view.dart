@@ -7,6 +7,8 @@ import 'package:go_router/go_router.dart';
 import 'package:mangopos/app/router/routes.dart';
 import 'package:mangopos/app/theme/mango_colors.dart';
 import 'package:mangopos/core/utils/app_toast.dart';
+import 'package:mangopos/core/business/business_resolver.dart';
+import 'package:mangopos/core/realtime/live_refresh.dart';
 import 'package:mangopos/core/business/business_features_provider.dart';
 import 'package:mangopos/presentation/settings/more%20settings/system%20settings/tax/state/taxes_state.dart';
 import 'package:mangopos/presentation/settings/more%20settings/system%20settings/tax/viewmodel/taxes_viewmodel.dart';
@@ -25,19 +27,41 @@ class MenuItemsView extends ConsumerStatefulWidget {
   ConsumerState<MenuItemsView> createState() => _MenuItemsViewState();
 }
 
-class _MenuItemsViewState extends ConsumerState<MenuItemsView> {
+class _MenuItemsViewState extends ConsumerState<MenuItemsView>
+    with LiveRefreshMixin {
   final _search = TextEditingController();
 
   @override
   void initState() {
     super.initState();
     Future.microtask(() async {
-      await ref
-          .read(menuItemsVmProvider.notifier)
-          .load(businessId: widget.businessId);
+      final vm = ref.read(menuItemsVmProvider.notifier);
+      await vm.load(businessId: widget.businessId);
+      if (!mounted) return;
       await ref
           .read(taxesVmProvider.notifier)
           .load(businessId: widget.businessId);
+      if (!mounted) return;
+      // menu_item_links y menu_item_taxes no tienen business_id: esos
+      // cambios los cubre la recarga al volver a la sección o al frente.
+      String? bid;
+      try {
+        bid = await BusinessResolver.ensure(widget.businessId);
+      } catch (_) {
+        bid = null;
+      }
+      if (!mounted) return;
+      startLiveRefresh(
+        name: 'settings_menu_items',
+        tables: [
+          if (bid != null && bid.isNotEmpty && bid != 'auto') ...[
+            LiveTable('menu_items', businessId: bid),
+            LiveTable('categories', businessId: bid),
+            LiveTable('menus', businessId: bid),
+          ],
+        ],
+        onRefresh: vm.refreshSilently,
+      );
     });
   }
 

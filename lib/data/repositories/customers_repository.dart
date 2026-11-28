@@ -47,20 +47,33 @@ class CustomersRepository {
     String businessId,
     String normalized,
   ) async {
-    var dbQuery = _client
-        .from(CustomersQueries.tableCustomers)
-        .select(CustomersQueries.selectBase)
-        .eq('business_id', businessId);
+    Future<List<Map<String, dynamic>>> run({required bool hideDeleted}) async {
+      var dbQuery = _client
+          .from(CustomersQueries.tableCustomers)
+          .select(CustomersQueries.selectBase)
+          .eq('business_id', businessId);
+      // Los eliminados (mig 20261123_0004) se quedan en la base por su
+      // historial, pero no se listan en ninguna pantalla ni en el cobro.
+      if (hideDeleted) dbQuery = dbQuery.isFilter('deleted_at', null);
 
-    if (normalized.isNotEmpty) {
-      final escaped = normalized.replaceAll(',', '');
-      dbQuery = dbQuery.or(
-        CustomersQueries.searchFields.replaceAll('{q}', escaped),
-      );
+      if (normalized.isNotEmpty) {
+        final escaped = normalized.replaceAll(',', '');
+        dbQuery = dbQuery.or(
+          CustomersQueries.searchFields.replaceAll('{q}', escaped),
+        );
+      }
+
+      final response = await dbQuery.order('name');
+      return List<Map<String, dynamic>>.from(response);
     }
 
-    final response = await dbQuery.order('name');
-    return List<Map<String, dynamic>>.from(response);
+    try {
+      return await run(hideDeleted: true);
+    } on PostgrestException catch (e) {
+      // Servidor sin la columna todavía: lista como antes.
+      if (e.code != '42703') rethrow;
+      return run(hideDeleted: false);
+    }
   }
 
   Future<Map<String, dynamic>> createCustomer(Map<String, dynamic> data) async {
@@ -85,7 +98,30 @@ class CustomersRepository {
     return Map<String, dynamic>.from(response);
   }
 
+  /// Elimina el cliente de la lista sin borrar su historial: sus ventas,
+  /// facturas y créditos siguen apuntando a él (mig 20261123_0004). El
+  /// servidor no deja eliminar a quien todavía debe un crédito.
   Future<void> deleteCustomer(String id) async {
-    await _client.from(CustomersQueries.tableCustomers).delete().eq('id', id);
+    await _client.rpc('fn_customer_archive', params: {'p_customer_id': id});
   }
+}
+
+/// Mensaje para el usuario de un error al eliminar un cliente.
+String customerDeleteErrorMessage(Object e) {
+  final raw = '$e';
+  if (raw.contains('fn_customer_archive') &&
+      (raw.contains('PGRST202') || raw.contains('Could not find the function'))) {
+    return 'Este servidor todavía no permite eliminar clientes con ventas '
+        '(falta la actualización 20261123_0004).';
+  }
+  if (raw.contains('CUSTOMER_ARCHIVE_DENIED')) {
+    return 'No tienes permiso para eliminar clientes.';
+  }
+  if (raw.contains('CUSTOMER_NOT_FOUND')) {
+    return 'Ese cliente ya no existe.';
+  }
+  final m = RegExp(r'CUSTOMER_HAS_PENDING_CREDIT:\s*(.+?)(?=, code: |, details: |\n|$)')
+      .firstMatch(raw);
+  if (m != null) return m.group(1)!.trim();
+  return 'No se pudo eliminar el cliente: $raw';
 }

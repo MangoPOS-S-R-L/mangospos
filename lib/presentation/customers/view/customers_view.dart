@@ -1,9 +1,12 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:mangopos/core/realtime/live_refresh.dart';
 import 'package:mangopos/core/theme/app_colors.dart';
 import 'package:mangopos/core/theme/app_radius.dart';
 import 'package:mangopos/core/theme/app_spacing.dart';
 import 'package:mangopos/core/utils/app_toast.dart';
+import 'package:mangopos/data/repositories/customers_repository.dart'
+    show customerDeleteErrorMessage;
 import 'package:mangopos/presentation/customers/viewmodel/customers_viewmodel.dart';
 import 'package:mangopos/presentation/loyalty/widgets/customer_loyalty_dialog.dart';
 import 'package:mangopos/services/dgii_lookup_service.dart';
@@ -16,16 +19,33 @@ class CustomersView extends ConsumerStatefulWidget {
   ConsumerState<CustomersView> createState() => _CustomersViewState();
 }
 
-class _CustomersViewState extends ConsumerState<CustomersView> {
+class _CustomersViewState extends ConsumerState<CustomersView>
+    with LiveRefreshMixin {
   final TextEditingController _searchController = TextEditingController();
   String? _lastBusinessId;
 
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      ref.read(customersViewModelProvider).init();
-    });
+    // Se anota ya el negocio: si no, el primer build lo ve "cambiado" y
+    // pide una segunda carga encima de esta.
+    _lastBusinessId = ref.read(sessionProvider).activeBusinessId;
+    WidgetsBinding.instance.addPostFrameCallback((_) => _load());
+  }
+
+  /// Carga la lista y deja escuchando los cambios de clientes del negocio
+  /// (otro equipo crea o edita uno): llegan solos, sin salir de la pantalla.
+  Future<void> _load() async {
+    final vm = ref.read(customersViewModelProvider);
+    await vm.init();
+    if (!mounted) return;
+    final businessId = vm.businessId;
+    if (businessId == null) return;
+    startLiveRefresh(
+      name: 'customers',
+      tables: [LiveTable('customers', businessId: businessId)],
+      onRefresh: vm.refreshSilently,
+    );
   }
 
   @override
@@ -56,7 +76,7 @@ class _CustomersViewState extends ConsumerState<CustomersView> {
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) {
           _searchController.clear();
-          ref.read(customersViewModelProvider).init();
+          _load();
         }
       });
     }
@@ -408,7 +428,10 @@ class _CustomersViewState extends ConsumerState<CustomersView> {
                                           );
                                         } catch (e) {
                                           if (!context.mounted) return;
-                                          AppToast.error(context, 'Error: $e');
+                                          AppToast.error(
+                                            context,
+                                            customerDeleteErrorMessage(e),
+                                          );
                                         }
                                       },
                                       child: Container(
@@ -457,7 +480,8 @@ Future<bool?> _confirmDelete(BuildContext context, String name) {
       ),
       title: const Text('Eliminar cliente'),
       content: Text(
-        '¿Seguro que quieres eliminar a "$name"? Esta acción no se puede deshacer.',
+        '"$name" deja de salir en la lista y en el cobro. Sus ventas, '
+        'facturas y créditos se conservan.',
       ),
       actions: [
         TextButton(

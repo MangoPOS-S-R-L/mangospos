@@ -20,9 +20,10 @@ import 'package:mangopos/services/session/session_controller.dart';
 /// poder revisarlo, sin tocar Supabase.
 class _FakePurchasesViewModel extends ChangeNotifier
     implements PurchasesViewModel {
-  _FakePurchasesViewModel(this._detail);
+  _FakePurchasesViewModel(this._detail, {this.items = const []});
 
   final PurchaseOrderDetail _detail;
+  final List<PurchaseInventoryItem> items;
 
   List<PurchaseDraftItem>? sentItems;
   String? sentSupplierId;
@@ -48,7 +49,7 @@ class _FakePurchasesViewModel extends ChangeNotifier
       }),
       PurchaseWarehouse.fromMap({'id': 'wh-2', 'name': 'Bodega 2'}),
     ],
-    inventoryItems: const [],
+    inventoryItems: items,
     orders: const [],
   );
 
@@ -165,6 +166,7 @@ PurchaseOrderDetail _detail({String status = 'received'}) {
 Future<_FakePurchasesViewModel> _pump(
   WidgetTester tester, {
   PurchaseOrderDetail? detail,
+  List<PurchaseInventoryItem> items = const [],
   Set<String> permissions = const {
     'compras.acceso',
     'compras.ordenes.editar',
@@ -175,7 +177,7 @@ Future<_FakePurchasesViewModel> _pump(
   addTearDown(tester.view.resetPhysicalSize);
   addTearDown(tester.view.resetDevicePixelRatio);
 
-  final vm = _FakePurchasesViewModel(detail ?? _detail());
+  final vm = _FakePurchasesViewModel(detail ?? _detail(), items: items);
   await tester.pumpWidget(
     ProviderScope(
       overrides: [
@@ -430,5 +432,80 @@ void main() {
       find.textContaining('número de factura'),
       findsWidgets,
     );
+  });
+
+  testWidgets(
+      'unidades escritas en la línea de cajas: pregunta, corrige y guarda en '
+      'unidad base', (tester) async {
+    final vm = await _pump(
+      tester,
+      items: const [
+        PurchaseInventoryItem(
+          id: 'item-1',
+          name: 'Coca-Cola 12 oz',
+          sku: 'COCA-12',
+          unit: 'unidad',
+          cost: 45,
+          isActive: true,
+          purchaseUnit: 'caja',
+          packSize: 24,
+        ),
+      ],
+    );
+
+    // La línea reabre como 10 cajas a 1080. Se escriben las 240 unidades y el
+    // costo de UNA en los campos de caja: el total no cambia, pero entrarían
+    // 5,760 unidades a 1.88 cada una.
+    await tester.enterText(find.widgetWithText(TextField, '10').first, '240');
+    await tester.enterText(find.widgetWithText(TextField, '1080').first, '45');
+    await tester.tap(find.text('Guardar y ajustar inventario'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Revisa estos costos'), findsOneWidget);
+    expect(find.textContaining('240 caja × 24 = 5,760 ea'), findsOneWidget);
+    await tester.tap(find.text('Corregir'));
+    await tester.pumpAndSettle();
+    expect(vm.updateCalls, 0);
+
+    // Ya en unidad base: el costo cuadra y no vuelve a preguntar.
+    await tester.tap(find.text('Guardar y ajustar inventario'));
+    await tester.pumpAndSettle();
+    expect(find.text('Revisa estos costos'), findsNothing);
+    await tester.tap(find.text('Corregir'));
+    await tester.pumpAndSettle();
+
+    final line = vm.sentItems!.first;
+    expect(line.quantity, closeTo(240, 0.0001));
+    expect(line.unitCost, closeTo(45, 0.0001));
+    expect(line.total, closeTo(10800, 0.01));
+    expect(line.purchaseUnit, '');
+    expect(line.packSize, 1);
+  });
+
+  testWidgets('«Revisar» vuelve a la pantalla sin guardar', (tester) async {
+    final vm = await _pump(
+      tester,
+      items: const [
+        PurchaseInventoryItem(
+          id: 'item-1',
+          name: 'Coca-Cola 12 oz',
+          sku: 'COCA-12',
+          unit: 'unidad',
+          cost: 45,
+          isActive: true,
+          purchaseUnit: 'caja',
+          packSize: 24,
+        ),
+      ],
+    );
+
+    await tester.enterText(find.widgetWithText(TextField, '1080').first, '45');
+    await tester.tap(find.text('Guardar y ajustar inventario'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Revisar'));
+    await tester.pumpAndSettle();
+
+    expect(vm.updateCalls, 0);
+    expect(find.text('Esta corrección mueve inventario'), findsNothing);
   });
 }

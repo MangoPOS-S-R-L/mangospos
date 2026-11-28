@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:mangopos/app/theme/breakpoints.dart';
+import 'package:mangopos/core/realtime/live_refresh.dart';
 import 'package:mangopos/core/theme/app_breakpoints.dart' as mango_bp;
 import 'package:mangopos/core/theme/app_colors.dart';
 import 'package:mangopos/core/theme/app_radius.dart';
@@ -22,7 +23,8 @@ class ProductsView extends ConsumerStatefulWidget {
   ConsumerState<ProductsView> createState() => _ProductsViewState();
 }
 
-class _ProductsViewState extends ConsumerState<ProductsView> {
+class _ProductsViewState extends ConsumerState<ProductsView>
+    with LiveRefreshMixin {
   String? _lastBusinessId;
   // Controller del campo de búsqueda. Lo manejamos manualmente para poder
   // limpiarlo con el botón X (sin recrear el widget) y para sincronizar
@@ -32,18 +34,39 @@ class _ProductsViewState extends ConsumerState<ProductsView> {
   @override
   void initState() {
     super.initState();
-    // Initialize data
+    // Se marca ya: si no, el primer build lo ve «cambiado» y dispara una
+    // segunda carga completa en paralelo (dos RPC pesadas por entrada).
+    _lastBusinessId = ref.read(sessionProvider).activeBusinessId;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      final businessId = ref.read(sessionProvider).activeBusinessId;
-      final vm = ref.read(productsViewModelProvider);
+      if (!mounted) return;
       // Reset filtros al ENTRAR a la pantalla. Sin esto, el viewmodel
       // (singleton via riverpod) conserva searchQuery/category/menu de
       // la sesion anterior — el cajero salia con "a" en el buscador,
       // volvia, y veia solo productos con "a" sin entender por que.
-      vm.clearAllFilters();
-      vm.init(businessId: businessId);
-      ref.read(taxesVmProvider.notifier).load(businessId: 'auto');
+      ref.read(productsViewModelProvider).clearAllFilters();
+      _load(_lastBusinessId);
     });
+  }
+
+  /// Carga y deja la pantalla escuchando: lo que otro equipo cambie en
+  /// productos, categorías o menús aparece solo, sin salir de la sección.
+  Future<void> _load(String? businessId) async {
+    final vm = ref.read(productsViewModelProvider);
+    ref.read(taxesVmProvider.notifier).load(businessId: 'auto');
+    await vm.init(businessId: businessId);
+    if (!mounted) return;
+    final scope = vm.businessId ?? businessId;
+    startLiveRefresh(
+      name: 'products',
+      tables: [
+        if (scope != null) ...[
+          LiveTable('menu_items', businessId: scope),
+          LiveTable('categories', businessId: scope),
+          LiveTable('menus', businessId: scope),
+        ],
+      ],
+      onRefresh: () => vm.init(businessId: scope, silent: true),
+    );
   }
 
   @override
@@ -67,12 +90,7 @@ class _ProductsViewState extends ConsumerState<ProductsView> {
         session.activeBusinessId != _lastBusinessId) {
       _lastBusinessId = session.activeBusinessId;
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) {
-          ref
-              .read(productsViewModelProvider)
-              .init(businessId: session.activeBusinessId);
-          ref.read(taxesVmProvider.notifier).load(businessId: 'auto');
-        }
+        if (mounted) _load(session.activeBusinessId);
       });
     }
 

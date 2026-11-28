@@ -15,6 +15,8 @@ import 'package:mangopos/data/models/sales_models.dart';
 import 'package:mangopos/app/router/routes.dart';
 import 'package:mangopos/presentation/cashier/viewmodel/cashier_viewmodel.dart';
 import 'package:mangopos/services/session/session_controller.dart';
+import '../../core/realtime/live_refresh.dart';
+import 'providers/dashboard_providers.dart';
 import 'widgets/hoverable_card.dart';
 import 'widgets/inventory_alert_card.dart';
 import 'widgets/order_summary_strip.dart';
@@ -28,7 +30,14 @@ class DashboardView extends ConsumerStatefulWidget {
   ConsumerState<DashboardView> createState() => _DashboardViewState();
 }
 
-class _DashboardViewState extends ConsumerState<DashboardView> {
+/// Cuántas filas pide cada tarjeta de la Fase A. Las mismas para pintarlas y
+/// para recargarlas en vivo: otro número sería otro provider de la family.
+const int _recentOrdersLimit = 10;
+const int _topProductsLimit = 3;
+const int _inventoryAlertsLimit = 4;
+
+class _DashboardViewState extends ConsumerState<DashboardView>
+    with LiveRefreshMixin<DashboardView> {
   String? _lastBusinessId;
 
   bool _redirected = false;
@@ -40,6 +49,38 @@ class _DashboardViewState extends ConsumerState<DashboardView> {
       _guardDashboardAccess();
       ref.read(cashierViewModelProvider).init();
     });
+  }
+
+  /// El dashboard es una sección del shell (IndexedStack): queda montado y
+  /// sus tarjetas no se volvían a leer al regresar. Cobros y mesas de otros
+  /// equipos lo mueven; se recarga en silencio (los providers muestran el
+  /// dato anterior mientras tanto) con 5 s de agrupación porque `payments`
+  /// se escribe mucho en hora pico.
+  void _startLiveDashboard(String businessId) {
+    startLiveRefresh(
+      name: 'dashboard',
+      tables: [
+        LiveTable('payments', businessId: businessId),
+        LiveTable('table_sessions', businessId: businessId),
+      ],
+      debounce: const Duration(seconds: 5),
+      onRefresh: _refreshDashboard,
+    );
+  }
+
+  Future<void> _refreshDashboard() async {
+    if (!mounted) return;
+    await Future.wait<Object?>([
+      ref.refresh(dashboardKpisProvider.future),
+      ref.refresh(dashboardRecentOrdersProvider(_recentOrdersLimit).future),
+      ref.refresh(dashboardTopProductsProvider(_topProductsLimit).future),
+      ref.refresh(
+        dashboardInventoryAlertsProvider(_inventoryAlertsLimit).future,
+      ),
+      // Bienvenida, gráfica y mesas activas: ya se refresca cada 30 s; esto
+      // solo adelanta la vuelta cuando hubo un cobro.
+      ref.read(cashierViewModelProvider).refreshSilently(),
+    ]);
   }
 
   void _guardDashboardAccess() {
@@ -72,9 +113,11 @@ class _DashboardViewState extends ConsumerState<DashboardView> {
 
     if (session.activeBusinessId != null &&
         session.activeBusinessId != _lastBusinessId) {
-      _lastBusinessId = session.activeBusinessId;
+      final businessId = session.activeBusinessId!;
+      _lastBusinessId = businessId;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         ref.read(cashierViewModelProvider).init();
+        if (mounted) _startLiveDashboard(businessId);
       });
     }
 
@@ -166,21 +209,27 @@ class _DashboardViewState extends ConsumerState<DashboardView> {
                 //     desktop, stacked en mobile.
                 // ───────────────────────────────────────────────────────────
                 SizedBox(height: gap),
-                const RecentOrdersCard(),
+                const RecentOrdersCard(limit: _recentOrdersLimit),
                 SizedBox(height: gap),
                 if (isSplitView)
                   Row(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      const Expanded(child: TopSellingItemsCard()),
+                      const Expanded(
+                        child: TopSellingItemsCard(limit: _topProductsLimit),
+                      ),
                       SizedBox(width: gap),
-                      const Expanded(child: InventoryAlertCard()),
+                      const Expanded(
+                        child: InventoryAlertCard(
+                          limit: _inventoryAlertsLimit,
+                        ),
+                      ),
                     ],
                   )
                 else ...[
-                  const TopSellingItemsCard(),
+                  const TopSellingItemsCard(limit: _topProductsLimit),
                   SizedBox(height: gap),
-                  const InventoryAlertCard(),
+                  const InventoryAlertCard(limit: _inventoryAlertsLimit),
                 ],
               ],
             ),

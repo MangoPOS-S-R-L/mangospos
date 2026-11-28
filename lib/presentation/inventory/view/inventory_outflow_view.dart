@@ -19,6 +19,8 @@ import '../../../core/utils/app_time.dart';
 import 'widgets/inventory_back_button.dart';
 import 'widgets/item_outflows_dialog.dart';
 import 'widgets/unit_dropdown.dart';
+import 'widgets/change_unit_dialog.dart';
+import '../../../core/inventory/unit_change.dart';
 import 'package:mangopos/core/utils/app_snackbar.dart';
 import '../../../core/currency/business_currency_provider.dart';
 import '../../../services/printing/waste_exit_pdf.dart';
@@ -753,6 +755,23 @@ class _InventoryOutflowViewState extends ConsumerState<InventoryOutflowView> {
       builder: (context) => _InventoryItemDialog(
         title: 'Editar insumo',
         initialItem: item,
+        // La unidad se cambia aparte: convierte existencia, costo y recetas
+        // en el servidor (20261123_0001) y la lista se refresca al terminar.
+        onChangeUnit: (currentUnit, name, conversion) async {
+          final result = await showChangeUnitDialog(
+            context,
+            repo: ref.read(inventoryRepositoryProvider),
+            itemId: item.id,
+            itemName: name,
+            currentUnit: currentUnit,
+            conversionUnit: conversion?.unit,
+            conversionFactor: conversion?.factor,
+          );
+          if (result != null) {
+            await ref.read(inventoryViewModelProvider).refresh();
+          }
+          return result;
+        },
         onSubmit: (payload) async {
           await ref
               .read(inventoryViewModelProvider)
@@ -995,10 +1014,19 @@ class _InventoryItemDialog extends StatefulWidget {
   final InventoryItemSummary? initialItem;
   final Future<void> Function(_ItemDialogPayload payload) onSubmit;
 
+  /// Solo al editar: abre «Cambiar unidad» con la unidad guardada, el nombre
+  /// y la equivalencia que muestra la ficha.
+  final Future<UnitChangeResult?> Function(
+    String currentUnit,
+    String name,
+    ({String unit, double factor})? conversion,
+  )? onChangeUnit;
+
   const _InventoryItemDialog({
     required this.title,
     required this.onSubmit,
     this.initialItem,
+    this.onChangeUnit,
   });
 
   @override
@@ -1023,8 +1051,13 @@ class _InventoryItemDialogState extends State<_InventoryItemDialog> {
   bool _saving = false;
   // Secciones del catálogo según lo GUARDADO: una unidad fuera del catálogo
   // queda en «Actual» para no perderla al editar.
-  late final List<UnitSection> _baseSections;
-  late final List<UnitSection> _purchaseSections;
+  late List<UnitSection> _baseSections;
+  late List<UnitSection> _purchaseSections;
+  // La unidad tal como está guardada («LIBRA»). En edición no se cambia en el
+  // selector sino con «Cambiar unidad» (convierte en el servidor).
+  late String _savedUnit;
+  int _unitRevision = 0;
+  String? _unitChangeNote;
   // Equivalencia propia: 1 [unidad base] = N [otra unidad] (1 ea = 200 g).
   late final TextEditingController _conversionFactorController;
   String _conversionUnit = '';
@@ -1045,6 +1078,7 @@ class _InventoryItemDialogState extends State<_InventoryItemDialog> {
     _unitController = TextEditingController(text: item?.unit ?? 'unidad');
     _baseSections = baseUnitSections(current: item?.unit);
     _purchaseSections = purchaseUnitSections(current: item?.purchaseUnit);
+    _savedUnit = item?.unit ?? '';
     // Antes la unidad se pasaba a minúsculas y un «L» se guardaba «l». Ahora
     // arranca como su código del catálogo («gr» → g) o, si no está en el
     // catálogo, tal cual.
@@ -1225,6 +1259,7 @@ class _InventoryItemDialogState extends State<_InventoryItemDialog> {
                 children: [
                   Expanded(
                     child: DropdownButtonFormField<String>(
+                      key: ValueKey('base|$_unitRevision'),
                       initialValue: _selectedPresentation,
                       dropdownColor: AppColors.card,
                       decoration: InputDecoration(
@@ -1245,11 +1280,14 @@ class _InventoryItemDialogState extends State<_InventoryItemDialog> {
                       items: unitDropdownItems(_baseSections),
                       selectedItemBuilder:
                           unitDropdownSelectedBuilder(_baseSections),
-                      onChanged: (val) {
-                        if (val != null) {
-                          setState(() => _selectedPresentation = val);
-                        }
-                      },
+                      // En edición se cambia con «Cambiar unidad».
+                      onChanged: widget.initialItem != null
+                          ? null
+                          : (val) {
+                              if (val != null) {
+                                setState(() => _selectedPresentation = val);
+                              }
+                            },
                     ),
                   ),
                   const SizedBox(width: 12),
@@ -1265,6 +1303,7 @@ class _InventoryItemDialogState extends State<_InventoryItemDialog> {
                   ),
                 ],
               ),
+              if (widget.onChangeUnit != null) _changeUnitRow(),
               const SizedBox(height: 12),
               // Conversión de empaque: comprar en botella/caja, consumir en la
               // unidad base. Ej: 1 botella = 700 ml. Vacío = sin conversión.
@@ -1272,6 +1311,7 @@ class _InventoryItemDialogState extends State<_InventoryItemDialog> {
                 children: [
                   Expanded(
                     child: DropdownButtonFormField<String>(
+                      key: ValueKey('purchase|$_unitRevision'),
                       initialValue: _purchaseUnitController.text,
                       isExpanded: true,
                       dropdownColor: AppColors.card,
@@ -1526,6 +1566,70 @@ class _InventoryItemDialogState extends State<_InventoryItemDialog> {
         ),
       ),
     );
+  }
+
+  Widget _changeUnitRow() {
+    return Padding(
+      padding: const EdgeInsets.only(top: 4),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          TextButton.icon(
+            onPressed: _saving ? null : _changeUnit,
+            icon: const Icon(Icons.swap_horiz, size: 18),
+            label: const Text('Cambiar unidad…'),
+          ),
+          if (_unitChangeNote != null)
+            Text(
+              _unitChangeNote!,
+              style: TextStyle(fontSize: 12, color: AppColors.mutedForeground),
+            ),
+        ],
+      ),
+    );
+  }
+
+  /// Cambia la unidad en el servidor y trae a la ficha los valores ya
+  /// convertidos; lo demás que se esté editando se conserva.
+  Future<void> _changeUnit() async {
+    final onChangeUnit = widget.onChangeUnit;
+    if (onChangeUnit == null) return;
+    final name = _nameController.text.trim();
+    final result = await onChangeUnit(
+      _savedUnit.trim().isEmpty ? _selectedPresentation : _savedUnit,
+      name.isEmpty ? (widget.initialItem?.name ?? '') : name,
+      _conversion,
+    );
+    if (result == null || !mounted) return;
+    String precise(double v) =>
+        v == v.roundToDouble() ? v.toInt().toString() : v.toString();
+    setState(() {
+      _savedUnit = result.unit;
+      _baseSections = baseUnitSections(current: result.unit);
+      _purchaseSections = purchaseUnitSections(current: result.purchaseUnit);
+      _selectedPresentation =
+          unitSelectionValue(_baseSections, result.unit, fallback: result.unit);
+      _unitController.text = result.unit;
+      _purchaseUnitController.text = unitSelectionValue(
+        _purchaseSections,
+        result.purchaseUnit,
+        fallback: '',
+      );
+      _packSizeController.text =
+          result.packSize > 1 ? precise(result.packSize) : '';
+      _costController.text = precise(result.cost);
+      _minStockController.text = precise(result.minStock);
+      _maxStockController.text =
+          result.maxStock == null ? '' : precise(result.maxStock!);
+      if (_conversionKnown) {
+        _conversionUnit = result.conversionUnit;
+        _conversionFactorController.text = result.conversionFactor > 0
+            ? precise(result.conversionFactor)
+            : '';
+      }
+      _unitRevision++;
+      _unitChangeNote = result.summary;
+    });
   }
 
   Future<void> _submit() async {

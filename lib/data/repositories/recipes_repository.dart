@@ -64,15 +64,40 @@ class RecipesRepository {
   }
 
   Future<List<RecipeMenuProduct>> getMenuProducts(String businessId) async {
-    final response = await _client
+    Future<List<dynamic>> fetch(String columns) => _client
         .from('menu_items')
-        .select('id, name, is_active')
+        .select(columns)
         .eq('business_id', businessId)
         .order('name');
+
+    List<dynamic> response;
+    try {
+      // Precio y marca de inventario: sin ellos no hay alertas (P7).
+      response = await fetch(
+        'id, name, is_active, price, is_inventory_tracked, '
+        'inventory_item_id, item_type',
+      );
+    } on PostgrestException catch (e) {
+      if (e.code != '42703' && e.code != 'PGRST204') rethrow;
+      response = await fetch('id, name, is_active');
+    }
 
     return List<Map<String, dynamic>>.from(
       response,
     ).map(RecipeMenuProduct.fromMap).toList(growable: false);
+  }
+
+  /// Marca el producto para que sus ventas descuenten la receta. Con receta,
+  /// la RPC solo prende `is_inventory_tracked`: no le crea insumo propio.
+  Future<void> enableInventoryDeduction(String menuItemId) async {
+    await _client.rpc(
+      'fn_menu_item_set_inventory_tracked',
+      params: {
+        'p_menu_item_id': menuItemId,
+        'p_tracked': true,
+        'p_initial_stock': 0,
+      },
+    );
   }
 
   Future<List<RecipeInventoryItem>> getInventoryItems(String businessId) async {
@@ -106,11 +131,37 @@ class RecipesRepository {
     final recipesRaw = List<Map<String, dynamic>>.from(recipesResponse);
     if (recipesRaw.isEmpty) return const [];
 
-    final recipeIds = recipesRaw
-        .map((row) => row['id']?.toString())
-        .whereType<String>()
-        .toList(growable: false);
+    final ingredientsByRecipe = await _ingredientsByRecipe([
+      for (final row in recipesRaw)
+        if (row['id'] != null) row['id'].toString(),
+    ]);
 
+    return recipesRaw.map((row) {
+      final menuItem = Map<String, dynamic>.from(
+        row['menu_items'] as Map<String, dynamic>,
+      );
+      final recipeId = row['id']?.toString() ?? '';
+      return RecipeSummary(
+        id: recipeId,
+        menuItemId: row['menu_item_id']?.toString() ?? '',
+        menuItemName: menuItem['name']?.toString() ?? 'Producto',
+        menuItemIsActive: menuItem['is_active'] != false,
+        yieldQuantity: _toDouble(row['yield_quantity']),
+        instructions: row['instructions']?.toString() ?? '',
+        createdAt:
+            DateTime.tryParse(row['created_at']?.toString() ?? '') ??
+            DateTime.now(),
+        ingredients: ingredientsByRecipe[recipeId] ?? const [],
+      );
+    }).toList(growable: false);
+  }
+
+  /// Ingredientes de cada receta con la ficha de su insumo (costo, unidad,
+  /// activo). Lo usan las recetas de platos y las de producción.
+  Future<Map<String, List<RecipeIngredientEntry>>> _ingredientsByRecipe(
+    List<String> recipeIds,
+  ) async {
+    if (recipeIds.isEmpty) return const {};
     final ingredientsRaw = await _selectInBatches(
       table: 'recipe_ingredients',
       select: 'id, recipe_id, inventory_item_id, quantity, unit',
@@ -158,28 +209,97 @@ class RecipesRepository {
           quantity: _toDouble(row['quantity']),
           unit: row['unit']?.toString() ?? inventoryItem?.unit ?? 'unidad',
           unitCost: inventoryItem?.cost ?? 0,
+          itemUnit: inventoryItem?.unit ?? '',
+          itemIsActive: inventoryItem?.isActive ?? false,
+          itemFound: inventoryItem != null,
         ),
       );
     }
+    return ingredientsByRecipe;
+  }
 
-    return recipesRaw.map((row) {
-      final menuItem = Map<String, dynamic>.from(
-        row['menu_items'] as Map<String, dynamic>,
-      );
-      final recipeId = row['id']?.toString() ?? '';
-      return RecipeSummary(
-        id: recipeId,
-        menuItemId: row['menu_item_id']?.toString() ?? '',
-        menuItemName: menuItem['name']?.toString() ?? 'Producto',
-        menuItemIsActive: menuItem['is_active'] != false,
-        yieldQuantity: _toDouble(row['yield_quantity']),
-        instructions: row['instructions']?.toString() ?? '',
-        createdAt:
-            DateTime.tryParse(row['created_at']?.toString() ?? '') ??
-            DateTime.now(),
-        ingredients: ingredientsByRecipe[recipeId] ?? const [],
-      );
-    }).toList(growable: false);
+  /// Recetas de PRODUCCIÓN del negocio (`recipes.inventory_item_id`). Sin
+  /// embeber `inventory_items` desde `recipes`: con `recipe_ingredients` en
+  /// medio, PostgREST ve dos caminos y la consulta puede fallar por ambigua.
+  Future<List<ProductionRecipe>> getProductionRecipes(String businessId) async {
+    final rows = List<Map<String, dynamic>>.from(
+      await _client
+          .from('recipes')
+          .select('id, inventory_item_id, yield_quantity, instructions')
+          .not('inventory_item_id', 'is', null),
+    );
+    if (rows.isEmpty) return const [];
+
+    final targetRows = await _selectInBatches(
+      table: 'inventory_items',
+      select: 'id, name, unit, cost, is_active, business_id',
+      column: 'id',
+      values: {
+        for (final row in rows) row['inventory_item_id'].toString(),
+      }.toList(growable: false),
+    );
+    // Quien entra a varios negocios ve las de todos: solo las de este.
+    final targets = {
+      for (final t in targetRows)
+        if (t['business_id']?.toString() == businessId) t['id'].toString(): t,
+    };
+    final mine = [
+      for (final row in rows)
+        if (targets.containsKey(row['inventory_item_id'].toString())) row,
+    ];
+    final ingredients = await _ingredientsByRecipe([
+      for (final row in mine) row['id'].toString(),
+    ]);
+
+    final out = [
+      for (final row in mine)
+        () {
+          final t = targets[row['inventory_item_id'].toString()]!;
+          final id = row['id'].toString();
+          return ProductionRecipe(
+            id: id,
+            itemId: t['id'].toString(),
+            itemName: t['name']?.toString() ?? 'Insumo',
+            itemUnit: t['unit']?.toString() ?? 'unidad',
+            itemCost: _toDouble(t['cost']),
+            itemIsActive: t['is_active'] != false,
+            yieldQuantity: _toDouble(row['yield_quantity']),
+            instructions: row['instructions']?.toString() ?? '',
+            ingredients: ingredients[id] ?? const [],
+          );
+        }(),
+    ]..sort((a, b) => a.itemName.toLowerCase().compareTo(b.itemName.toLowerCase()));
+    return out;
+  }
+
+  /// Crea o reemplaza la receta de producción de [itemId] en una sola
+  /// transacción (mig 20261123_0002). [yieldQuantity] va en la unidad del
+  /// insumo producido; cada ingrediente, en la unidad base del suyo.
+  Future<void> saveProductionRecipe({
+    required String itemId,
+    required double yieldQuantity,
+    String? instructions,
+    required List<RecipeDraftIngredient> ingredients,
+  }) async {
+    await _client.rpc(
+      'fn_production_recipe_save',
+      params: {
+        'p_item_id': itemId,
+        'p_yield': yieldQuantity,
+        'p_ingredients': [
+          for (final i in ingredients)
+            {'inventory_item_id': i.inventoryItemId, 'quantity': i.quantity},
+        ],
+        'p_instructions': instructions,
+      },
+    );
+  }
+
+  Future<void> deleteProductionRecipe(String itemId) async {
+    await _client.rpc(
+      'fn_production_recipe_delete',
+      params: {'p_item_id': itemId},
+    );
   }
 
   Future<void> saveRecipe({

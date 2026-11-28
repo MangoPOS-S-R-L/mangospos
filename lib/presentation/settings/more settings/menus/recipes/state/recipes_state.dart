@@ -3,17 +3,44 @@ class RecipeMenuProduct {
   final String name;
   final bool isActive;
 
+  /// Precio de venta (0 = sin precio o con variantes).
+  final double price;
+
+  /// `menu_items.is_inventory_tracked`. El motor de consumo SOLO descuenta la
+  /// receta de un producto marcado: sin la marca, se vende sin descontar
+  /// nada. null = no se pudo leer (servidor viejo): no se alerta.
+  final bool? isInventoryTracked;
+
+  /// Insumo ligado directo (producto que se vende tal cual).
+  final String? inventoryItemId;
+
+  /// Los combos descuentan por sus componentes, no por receta propia.
+  final bool isCombo;
+
   const RecipeMenuProduct({
     required this.id,
     required this.name,
     required this.isActive,
+    this.price = 0,
+    this.isInventoryTracked,
+    this.inventoryItemId,
+    this.isCombo = false,
   });
 
   factory RecipeMenuProduct.fromMap(Map<String, dynamic> map) {
+    final price = map['price'];
+    final link = map['inventory_item_id']?.toString().trim();
+    final tracked = map['is_inventory_tracked'];
     return RecipeMenuProduct(
       id: map['id']?.toString() ?? '',
       name: map['name']?.toString() ?? 'Producto',
       isActive: map['is_active'] != false,
+      price: price is num ? price.toDouble() : double.tryParse('$price') ?? 0,
+      isInventoryTracked: !map.containsKey('is_inventory_tracked')
+          ? null
+          : tracked == true,
+      inventoryItemId: (link == null || link.isEmpty) ? null : link,
+      isCombo: map['item_type']?.toString() == 'combo',
     );
   }
 }
@@ -84,6 +111,16 @@ class RecipeIngredientEntry {
   final String unit;
   final double unitCost;
 
+  /// Unidad base del insumo HOY. El editor guarda la línea en esa unidad; si
+  /// [unit] dice otra, la cantidad quedó escrita en otra unidad (carga por
+  /// SQL, o el insumo cambió de unidad sin convertir) y el motor la descuenta
+  /// como si estuviera en esta.
+  final String itemUnit;
+  final bool itemIsActive;
+
+  /// false = el insumo ya no existe o no se pudo leer.
+  final bool itemFound;
+
   const RecipeIngredientEntry({
     required this.id,
     required this.inventoryItemId,
@@ -92,6 +129,9 @@ class RecipeIngredientEntry {
     required this.quantity,
     required this.unit,
     required this.unitCost,
+    this.itemUnit = '',
+    this.itemIsActive = true,
+    this.itemFound = true,
   });
 
   double get totalCost => quantity * unitCost;
@@ -138,6 +178,45 @@ class RecipeSummary {
   double get costPerYield => yieldQuantity <= 0 ? totalCost : totalCost / yieldQuantity;
 }
 
+/// Receta de PRODUCCIÓN: convierte insumos en OTRO insumo (Inventario ›
+/// Producción). Ej.: 20 lb de pollo crudo → 40 fundas de 8 oz. Rinde
+/// [yieldQuantity] en la unidad del insumo que se produce; la orden de
+/// producción escala los ingredientes por planeado ÷ rendimiento.
+class ProductionRecipe {
+  final String id;
+  final String itemId;
+  final String itemName;
+  final String itemUnit;
+
+  /// Costo de hoy del insumo producido, para compararlo con el del lote.
+  final double itemCost;
+  final bool itemIsActive;
+  final double yieldQuantity;
+  final String instructions;
+  final List<RecipeIngredientEntry> ingredients;
+
+  const ProductionRecipe({
+    required this.id,
+    required this.itemId,
+    required this.itemName,
+    required this.itemUnit,
+    required this.itemCost,
+    required this.itemIsActive,
+    required this.yieldQuantity,
+    required this.instructions,
+    required this.ingredients,
+  });
+
+  double get batchCost => ingredients.fold<double>(
+    0,
+    (sum, ingredient) => sum + ingredient.totalCost,
+  );
+
+  /// Lo que cuesta producir 1 unidad del insumo con esta receta.
+  double get costPerUnit =>
+      yieldQuantity <= 0 ? batchCost : batchCost / yieldQuantity;
+}
+
 class RecipesState {
   final bool loading;
   final bool saving;
@@ -146,6 +225,11 @@ class RecipesState {
   final List<RecipeMenuProduct> menuProducts;
   final List<RecipeInventoryItem> inventoryItems;
   final List<RecipeSummary> recipes;
+  final List<ProductionRecipe> productionRecipes;
+
+  /// false = el servidor no tiene recetas de producción (falta
+  /// 20260516_0007): la pestaña lo dice en vez de quedar vacía.
+  final bool productionAvailable;
 
   const RecipesState({
     this.loading = false,
@@ -155,6 +239,8 @@ class RecipesState {
     this.menuProducts = const [],
     this.inventoryItems = const [],
     this.recipes = const [],
+    this.productionRecipes = const [],
+    this.productionAvailable = true,
   });
 
   RecipesState copyWith({
@@ -165,6 +251,8 @@ class RecipesState {
     List<RecipeMenuProduct>? menuProducts,
     List<RecipeInventoryItem>? inventoryItems,
     List<RecipeSummary>? recipes,
+    List<ProductionRecipe>? productionRecipes,
+    bool? productionAvailable,
     bool clearError = false,
   }) {
     return RecipesState(
@@ -175,6 +263,8 @@ class RecipesState {
       menuProducts: menuProducts ?? this.menuProducts,
       inventoryItems: inventoryItems ?? this.inventoryItems,
       recipes: recipes ?? this.recipes,
+      productionRecipes: productionRecipes ?? this.productionRecipes,
+      productionAvailable: productionAvailable ?? this.productionAvailable,
     );
   }
 }

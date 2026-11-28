@@ -20,6 +20,10 @@ class PromosViewModel extends ChangeNotifier {
 
   PromosState _state = const PromosState();
 
+  /// Sube con cada carga; una recarga silenciosa que termina después de otra
+  /// más nueva no pisa ese resultado.
+  int _loadGeneration = 0;
+
   PromosViewModel(this._repository);
 
   PromosState get state => _state;
@@ -27,6 +31,7 @@ class PromosViewModel extends ChangeNotifier {
   Future<void> init({bool force = false}) async {
     if (_state.loading && !force) return;
 
+    _loadGeneration++;
     _state = _state.copyWith(loading: true, clearError: true);
     notifyListeners();
 
@@ -51,6 +56,7 @@ class PromosViewModel extends ChangeNotifier {
   }
 
   Future<void> refresh() async {
+    _loadGeneration++;
     _state = _state.copyWith(loading: true, clearError: true);
     notifyListeners();
 
@@ -266,6 +272,37 @@ class PromosViewModel extends ChangeNotifier {
       );
       notifyListeners();
       rethrow;
+    }
+  }
+
+  /// Recarga sin spinner (promoción, cupón o tarjeta cambiada en otro
+  /// equipo). Si falla, queda lo que ya se ve. No corre mientras se guarda
+  /// o carga: eso ya trae los datos al día.
+  Future<void> refreshSilently() async {
+    final businessId = _state.businessId;
+    if (businessId == null || _state.loading || _state.saving) return;
+    final generation = ++_loadGeneration;
+    try {
+      final (promotions, products, coupons, giftCards) = await (
+        _repository.getPromotions(businessId),
+        _repository.getProducts(businessId),
+        _repository.getCoupons(businessId),
+        _repository.getGiftCards(businessId),
+      ).wait;
+      if (generation != _loadGeneration ||
+          businessId != _state.businessId) {
+        return;
+      }
+      _state = _state.copyWith(
+        promotions: promotions,
+        products: products,
+        coupons: coupons,
+        giftCards: giftCards,
+        clearError: true,
+      );
+      notifyListeners();
+    } catch (e) {
+      debugPrint('Recarga silenciosa de promociones falló: $e');
     }
   }
 

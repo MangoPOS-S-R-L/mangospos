@@ -33,6 +33,23 @@ class CategoriesVm extends Notifier<CategoriesState> {
     }
   }
 
+  /// Negocio ya resuelto por [load] (null hasta la primera carga).
+  String? get resolvedBusinessId => _businessId;
+
+  /// Recarga por detrás (cambios hechos en otro equipo, LiveRefresh): sin
+  /// pasar por loading, así la lista no parpadea ni pierde el scroll; si
+  /// falla, queda la que había.
+  Future<void> refreshSilently() async {
+    final bid = _businessId;
+    if (bid == null || bid.isEmpty || bid == 'auto') return;
+    try {
+      final res = await _repo.list(bid);
+      state = state.copyWith(data: AsyncValue.data(res));
+    } catch (e) {
+      debugPrint('CategoriesVm: recarga en segundo plano falló: $e');
+    }
+  }
+
   // ----------------- Acciones CRUD -----------------
   Future<void> create({required String name, int position = 0}) async {
     _ensureBusiness();

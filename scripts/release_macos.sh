@@ -215,11 +215,17 @@ fi
 
 # Aviso en la app (app_releases, 20261010_0025): después de subir el archivo a
 # https://mangopos.com/, pegar esta fila en el SQL Editor para que los equipos
-# macos vean «Actualización disponible».
+# macos vean «Actualización disponible». Sale como PRUEBA (20261128_0004):
+# solo la ven los usuarios de app_release_testers; el `update` la pasa a todos.
 BUILD=$(grep "^version:" pubspec.yaml | awk '{print $2}' | cut -d'+' -f2)
 echo ""
 echo "📣 Para avisar en la app, después de subir el archivo, corre en el SQL Editor:"
-echo "insert into public.app_releases (platform, version, build, download_url, notes)"
-echo "values ('macos', '$VERSION', $BUILD, 'https://mangopos.com/MangoPOS-${VERSION}-macOS.dmg', null)"
+echo "insert into public.app_releases (platform, version, build, download_url, notes, channel)"
+echo "values ('macos', '$VERSION', $BUILD, 'https://mangopos.com/MangoPOS-${VERSION}-macOS.dmg', null, 'test')"
 echo "on conflict (platform, build) do update set version = excluded.version,"
-echo "  download_url = excluded.download_url, notes = excluded.notes, published_at = now();"
+echo "  download_url = excluded.download_url, notes = excluded.notes,"
+echo "  channel = excluded.channel, published_at = now();"
+echo ""
+echo "✅ Probada en tus equipos, para que la vean todos:"
+echo "update public.app_releases set channel = 'stable', published_at = now()"
+echo " where platform = 'macos' and build = $BUILD;"
