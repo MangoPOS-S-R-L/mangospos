@@ -50,7 +50,7 @@ class _FiscalReportBody extends StatelessWidget {
           title: 'Ventas por recibo / comprobante',
           subtitle:
               'Diseño listo para operar por rango de fecha y tipo de comprobante como filtros de primer nivel.',
-          period: formatReportPeriod(state),
+          period: formatFiscalReportPeriod(state),
           accentColor: MangoColors.primaryOrange,
           trailing: [
             ReportHeroStat(

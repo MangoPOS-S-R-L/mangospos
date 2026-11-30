@@ -71,6 +71,11 @@ class _TaxReportBody extends StatelessWidget {
     // por viewModel.getTaxReportMetricCards). Sigue dentro del JSON de
     // fiscalSummary y el método compartido lo lee.
 
+    // Notas de venta: suman a los totales (son venta cobrada) pero no llevan
+    // NCF ni van al 607; el hero lo dice para que nadie las declare ahí.
+    final salesNoteCount = (fs['sales_note_count'] as num?)?.toInt() ?? 0;
+    final salesNoteAmount = (fs['sales_note_amount'] as num?)?.toDouble() ?? 0;
+
     final typeRows = viewModel.getFiscalTypeRows();
     // Label del impuesto principal — derivado de tax_breakdown si hay 1 sola
     // tasa configurada (caso típico DR: ITBIS 18%). Si el comercio agrega
@@ -102,6 +107,19 @@ class _TaxReportBody extends StatelessWidget {
     final primaryTaxRate =
         declaredTaxRows.isNotEmpty ? declaredTaxRows.first['rate'] : null;
     final primaryTaxRateNum = (primaryTaxRate as num?)?.toDouble() ?? 0;
+    // Base de cada impuesto: la de sus propias líneas (ya con descuento), así
+    // ITBIS y LEY se leen a su tasa; la base total incluye ventas sin LEY
+    // (venta rápida) o exentas. Con filtro por tipo no hay desglose por tasa.
+    double baseOf(Iterable<Map> rows) => rows.fold<double>(
+        0, (s, r) => s + ((r['base'] as num?)?.toDouble() ?? 0));
+    final serviceFeeRows = taxBreakdownRows.where(
+        (r) => (r['label']?.toString().trim() ?? '') == serviceFeeLabel);
+    final itbisBase = activeTypeBucket == null && declaredTaxRows.isNotEmpty
+        ? baseOf(declaredTaxRows)
+        : totalSubtotal;
+    final serviceFeeBase = activeTypeBucket == null && serviceFeeRows.isNotEmpty
+        ? baseOf(serviceFeeRows)
+        : totalSubtotal;
     final primaryTaxRowLabel = primaryTaxRateNum > 0
         ? '$primaryTaxLabel (${primaryTaxRateNum == primaryTaxRateNum.truncateToDouble() ? primaryTaxRateNum.toInt() : primaryTaxRateNum.toStringAsFixed(2)}%)'
         : primaryTaxLabel;
@@ -112,13 +130,19 @@ class _TaxReportBody extends StatelessWidget {
         // Hero card
         ReportHeroCard(
           title: 'Reporte de Impuestos',
-          subtitle:
-              'Basado en comprobantes fiscales emitidos. Fuente oficial para DGII.',
-          period: formatReportPeriod(state),
+          subtitle: salesNoteCount > 0
+              ? 'Comprobantes fiscales y notas de venta emitidos. Incluye '
+                  '$salesNoteCount notas de venta por '
+                  '${currency.format(salesNoteAmount)}: no llevan NCF y no van '
+                  'al 607.'
+              : 'Basado en comprobantes fiscales emitidos. Fuente oficial para DGII.',
+          period: formatFiscalReportPeriod(state),
           accentColor: MangoColors.primaryOrange,
           trailing: [
             ReportHeroStat(
-              label: 'Comprobantes activos',
+              label: salesNoteCount > 0
+                  ? 'Documentos activos'
+                  : 'Comprobantes activos',
               value: '$activeCount',
             ),
             ReportHeroStat(
@@ -393,7 +417,7 @@ class _TaxReportBody extends StatelessWidget {
                     leadingDot: taxBlue,
                     fields: [
                       ReportRecordField(
-                          'Base gravable', currency.format(totalSubtotal)),
+                          'Base gravable', currency.format(itbisBase)),
                       ReportRecordField(
                         'Monto',
                         currency.format(totalItbis),
@@ -408,7 +432,7 @@ class _TaxReportBody extends StatelessWidget {
                     leadingDot: const Color(0xFFF97316),
                     fields: [
                       ReportRecordField(
-                          'Base gravable', currency.format(totalSubtotal)),
+                          'Base gravable', currency.format(serviceFeeBase)),
                       ReportRecordField(
                         'Monto',
                         currency.format(totalServiceFee),
@@ -444,7 +468,7 @@ class _TaxReportBody extends StatelessWidget {
                 if (totalItbis > 0)
                   _TaxBreakdownRow(
                     label: primaryTaxRowLabel,
-                    base: totalSubtotal,
+                    base: itbisBase,
                     amount: totalItbis,
                     color: const Color(0xFF2563EB),
                     currency: currency,
@@ -452,7 +476,7 @@ class _TaxReportBody extends StatelessWidget {
                 if (totalServiceFee > 0)
                   _TaxBreakdownRow(
                     label: '$serviceFeeLabel$serviceFeeRateStr',
-                    base: totalSubtotal,
+                    base: serviceFeeBase,
                     amount: totalServiceFee,
                     color: const Color(0xFFF97316),
                     currency: currency,

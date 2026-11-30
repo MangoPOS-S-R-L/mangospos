@@ -106,11 +106,18 @@ class ReportsCsvExportService {
   ) {
     final rows = <List<String>>[];
     rows.add([viewModel.getCategoryTitle(category)]);
+    // Impuestos / Comprobantes: el rango con la hora de corte, con su hora
+    // (el "Hasta" es exclusivo: la hora de corte del día siguiente).
+    final cutoffRange = category == ReportCategory.taxes ||
+            category == ReportCategory.fiscal
+        ? ReportsViewModel.fiscalRangeOf(state)
+        : null;
     rows.add([
       'Desde',
-      state.salesFrom.toIso8601String(),
+      (cutoffRange?.from ?? state.salesFrom).toIso8601String(),
       'Hasta',
-      state.salesTo.subtract(const Duration(days: 1)).toIso8601String(),
+      (cutoffRange?.to ?? state.salesTo.subtract(const Duration(days: 1)))
+          .toIso8601String(),
     ]);
     rows.add([]);
 

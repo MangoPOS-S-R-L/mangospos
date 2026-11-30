@@ -54,6 +54,20 @@ String formatReportPeriod(ReportsState state) {
 bool _hasTimeOfDay(DateTime d) =>
     d.hour != 0 || d.minute != 0 || d.second != 0;
 
+/// Período de Impuestos / Comprobantes: el rango con la hora de corte
+/// aplicada ([ReportsViewModel.fiscalRangeOf]), con horas para que se vea
+/// exactamente qué se está sumando. Con corte 0 es [formatReportPeriod].
+String formatFiscalReportPeriod(ReportsState state) {
+  if (state.fiscalCutoffHour == 0) return formatReportPeriod(state);
+  final range = ReportsViewModel.fiscalRangeOf(state);
+  final withTime = DateFormat('dd MMM yyyy h:mm a');
+  return '${withTime.format(range.from)} – ${withTime.format(range.to)}';
+}
+
+/// "5:00 a. m." para la hora de corte [hour] (0–23).
+String formatCutoffHour(int hour) =>
+    DateFormat('h:mm a').format(DateTime(2000, 1, 1, hour));
+
 ButtonStyle reportOutlineButtonStyle() {
   return OutlinedButton.styleFrom(
     foregroundColor: MangoColors.primaryOrange,

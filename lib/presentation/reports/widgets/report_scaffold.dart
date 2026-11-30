@@ -324,10 +324,17 @@ class _ReportToolbar extends StatelessWidget {
   final bool showExportButtons;
   final bool showRangeSummary;
 
+  /// Impuestos y Comprobantes usan el día operativo (hora de corte).
+  bool get _usesCutoff =>
+      category == ReportCategory.taxes || category == ReportCategory.fiscal;
+
   @override
   Widget build(BuildContext context) {
     final dateFormat = DateFormat('dd MMM yyyy');
     final displayedTo = state.salesTo.subtract(const Duration(days: 1));
+    final rangeLabel = _usesCutoff
+        ? formatFiscalReportPeriod(state)
+        : '${dateFormat.format(state.salesFrom)} – ${dateFormat.format(displayedTo)}';
 
     return Wrap(
       spacing: AppSpacing.tightGap,
@@ -388,6 +395,11 @@ class _ReportToolbar extends StatelessWidget {
           icon: const Icon(Icons.date_range_outlined),
           label: const Text('Rango personalizado'),
         ),
+        if (_usesCutoff)
+          _CutoffHourButton(
+            hour: state.fiscalCutoffHour,
+            onSelected: viewModel.setFiscalCutoffHour,
+          ),
         if (showExportButtons) ...[
           _ExportButton(
             icon: Icons.picture_as_pdf_outlined,
@@ -434,7 +446,7 @@ class _ReportToolbar extends StatelessWidget {
                 ),
                 const SizedBox(width: AppSpacing.sm),
                 Text(
-                  '${dateFormat.format(state.salesFrom)} – ${dateFormat.format(displayedTo)}',
+                  rangeLabel,
                   style: const TextStyle(
                     fontWeight: FontWeight.w600,
                     fontSize: 13,
@@ -444,6 +456,42 @@ class _ReportToolbar extends StatelessWidget {
             ),
           ),
       ],
+    );
+  }
+}
+
+/// Hora de corte del día operativo (Impuestos / Comprobantes). Abre la lista
+/// de horas para validar contra qué ventana se está sumando; 12:00 a. m. es
+/// el día de calendario.
+class _CutoffHourButton extends StatelessWidget {
+  const _CutoffHourButton({required this.hour, required this.onSelected});
+
+  final int hour;
+  final ValueChanged<int> onSelected;
+
+  @override
+  Widget build(BuildContext context) {
+    return PopupMenuButton<int>(
+      tooltip: 'Hora de corte del día operativo',
+      initialValue: hour,
+      onSelected: onSelected,
+      itemBuilder: (_) => [
+        for (var h = 0; h < 24; h++)
+          PopupMenuItem<int>(
+            value: h,
+            child: Text(h == 0
+                ? '${formatCutoffHour(h)} (calendario)'
+                : formatCutoffHour(h)),
+          ),
+      ],
+      child: IgnorePointer(
+        child: OutlinedButton.icon(
+          style: reportOutlineButtonStyle(),
+          onPressed: () {},
+          icon: const Icon(Icons.schedule_outlined),
+          label: Text('Corte: ${formatCutoffHour(hour)}'),
+        ),
+      ),
     );
   }
 }

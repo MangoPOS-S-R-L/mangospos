@@ -1,5 +1,6 @@
 import 'package:supabase_flutter/supabase_flutter.dart';
 
+import '../../core/fiscal/fiscal_summary.dart';
 import '../../core/fiscal/ncf_types.dart';
 import '../../core/offline/reports_offline_cache.dart';
 import '../../core/utils/app_time.dart';
@@ -69,6 +70,128 @@ class ReportsRepository {
       rows.addAll(List<Map<String, dynamic>>.from(chunkRows));
     }
     return rows;
+  }
+
+  /// [_selectInBatches] que además recorre cada lote por páginas (ordenadas
+  /// por `id`), para que un lote con más de 1000 filas no salga cortado por el
+  /// tope de PostgREST.
+  Future<List<Map<String, dynamic>>> _selectAllPagesInBatches({
+    required String table,
+    required String select,
+    required String column,
+    required List<String> values,
+  }) async {
+    const pageSize = 1000;
+    final rows = <Map<String, dynamic>>[];
+    for (var start = 0; start < values.length; start += _inFilterBatchSize) {
+      final end = (start + _inFilterBatchSize > values.length)
+          ? values.length
+          : start + _inFilterBatchSize;
+      final chunk = values.sublist(start, end);
+      for (var from = 0;; from += pageSize) {
+        final page = List<Map<String, dynamic>>.from(await _client
+            .from(table)
+            .select(select)
+            .inFilter(column, chunk)
+            .order('id', ascending: true)
+            .range(from, from + pageSize - 1));
+        rows.addAll(page);
+        if (page.length < pageSize) break;
+      }
+    }
+    return rows;
+  }
+
+  /// [rows] con el `check_id` de cada comprobante (el bundle
+  /// get_fiscal_summary_bundle no lo trae). Solo se leen los que tienen
+  /// subcuenta, paginados por `id`. Un error sube: sin esto los impuestos de
+  /// la mesa entera caerían en el comprobante de una subcuenta.
+  Future<List<Map<String, dynamic>>> _withFiscalDocumentCheckIds(
+    List<Map<String, dynamic>> rows, {
+    required String businessId,
+    required String fromIso,
+    required String toIso,
+  }) async {
+    const pageSize = 1000;
+    final checkByDoc = <String, String>{};
+    for (var from = 0;; from += pageSize) {
+      final page = List<Map<String, dynamic>>.from(await _client
+          .from('fiscal_documents')
+          .select('id, check_id')
+          .eq('business_id', businessId)
+          .gte('issued_at', fromIso)
+          .lt('issued_at', toIso)
+          .not('check_id', 'is', null)
+          .order('id', ascending: true)
+          .range(from, from + pageSize - 1));
+      for (final r in page) {
+        checkByDoc[r['id'].toString()] = r['check_id'].toString();
+      }
+      if (page.length < pageSize) break;
+    }
+    if (checkByDoc.isEmpty) return rows;
+    return [
+      for (final r in rows)
+        r['doc_kind'] == 'sales_note' || r['check_id'] != null
+            ? r
+            : {...r, 'check_id': checkByDoc[r['id']?.toString()]},
+    ];
+  }
+
+  /// Notas de venta emitidas en [fromIso, toIso) con la forma de una fila de
+  /// `fiscal_documents` (tipo «NV», número NV-…), el mismo mapeo de la vista
+  /// `sales_documents`. Así el reporte fiscal las suma como un tipo más.
+  /// Servidor sin la tabla (sin 20260910_0001) → vacío: el reporte sale como
+  /// antes. Cualquier otro error sube: un reporte fiscal a medias no sirve.
+  Future<List<Map<String, dynamic>>> _salesNotesAsDocuments({
+    required String businessId,
+    required String fromIso,
+    required String toIso,
+  }) async {
+    const pageSize = 1000;
+    final notes = <Map<String, dynamic>>[];
+    try {
+      for (var from = 0;; from += pageSize) {
+        final page = List<Map<String, dynamic>>.from(await _client
+            .from('sales_notes')
+            .select(
+              'id, order_id, check_id, payment_id, customer_id, note_number, customer_rnc, customer_name, subtotal, tax, service_fee, total, status, issued_at',
+            )
+            .eq('business_id', businessId)
+            .gte('issued_at', fromIso)
+            .lt('issued_at', toIso)
+            .order('issued_at', ascending: true)
+            .order('id', ascending: true)
+            .range(from, from + pageSize - 1));
+        notes.addAll(page);
+        if (page.length < pageSize) break;
+      }
+    } on PostgrestException catch (e) {
+      if (e.code == '42P01' || e.code == 'PGRST205') return const [];
+      rethrow;
+    }
+    return [
+      for (final n in notes)
+        {
+          'id': n['id'],
+          'order_id': n['order_id'],
+          'check_id': n['check_id'],
+          'payment_id': n['payment_id'],
+          'customer_id': n['customer_id'],
+          'ncf_type': salesNoteDocType,
+          'ncf_number': n['note_number'],
+          'customer_rnc': n['customer_rnc'],
+          'customer_name': n['customer_name'],
+          'subtotal': n['subtotal'],
+          'taxable_amount': n['subtotal'],
+          'itbis_amount': n['tax'],
+          'service_fee': n['service_fee'],
+          'total': n['total'],
+          'status': n['status'],
+          'issued_at': n['issued_at'],
+          'doc_kind': 'sales_note',
+        },
+    ];
   }
 
   Future<List<Map<String, dynamic>>> _loadScopedPaymentsForRange({
@@ -1656,12 +1779,25 @@ class ReportsRepository {
             .eq('business_id', businessId),
       );
     }
-    // Compras y gastos menores (E41/B11, E43/B13 — 20261116_0006) los emite el
-    // negocio cuando COMPRA: no son ventas. Fuera del reporte entero (totales,
-    // tipos y detalle), vengan del RPC o del camino directo.
-    rows = rows
-        .where((d) => !isExpenseNcfType(d['ncf_type']?.toString()))
-        .toList(growable: false);
+    // Notas de venta (sales_notes, NV-000123): venta real cobrada sin NCF.
+    // Entran al reporte como un tipo más («NV») en totales, impuestos y
+    // detalle, para que lo vendido cuadre con la caja. No van al 607: ese sale
+    // de fiscal_documents, no de este resumen.
+    final salesNotes = await _salesNotesAsDocuments(
+        businessId: businessId, fromIso: fromIso, toIso: toIso);
+    if (salesNotes.isNotEmpty) {
+      rows = [...rows, ...salesNotes]
+        ..sort((a, b) => (a['issued_at']?.toString() ?? '')
+            .compareTo(b['issued_at']?.toString() ?? ''));
+    }
+    // El bundle no trae check_id: sin él, un comprobante de UNA subcuenta se
+    // llevaba el impuesto de la mesa entera.
+    rows = await _withFiscalDocumentCheckIds(
+      rows,
+      businessId: businessId,
+      fromIso: fromIso,
+      toIso: toIso,
+    );
     // Forma de pago de cada comprobante. Arranca ya (solo depende de `rows`)
     // y corre mientras se arma el resto; no lanza.
     final paymentMethodByDocFuture = _paymentMethodByDocument(rows);
@@ -1686,459 +1822,59 @@ class ReportsRepository {
         }
       }
     } catch (_) {
-      // Si la consulta falla, caemos al fallback de nombre de abajo.
+      // Si la consulta falla, el cálculo cae al fallback de nombre.
     }
-
-    final taxNameByRate = <String, String>{};
-    double configuredServiceFeeRate = 0;
-    double configuredTaxOnlyRate = 0;
-    String configuredServiceFeeName = 'Cargo de servicio';
-    for (final t in taxConfigs) {
-      final rate = _toDouble(t['rate']);
-      final name = t['name']?.toString().trim() ?? '';
-      if (name.isNotEmpty) {
-        taxNameByRate[rate.toStringAsFixed(4)] = name;
-      }
-      // Señal PRIMARIA (config-driven): el negocio marcó este impuesto como NO
-      // incluido en el e-CF → es la propina de ley / cargo de servicio.
-      final excludedFromEcf = excludedFromEcfIds.contains(t['id']?.toString());
-      // Fallback TRANSITORIO por nombre+tasa (10%): cubre negocios que todavía
-      // no apagaron "Incluir en e-CF DGII" en su propina. Se elimina una vez la
-      // config esté correcta. Ya NO se usa is_service_fee.
-      final nameLower = name.toLowerCase();
-      final isLeyByName = (rate - 10).abs() < 0.001 &&
-          (nameLower.contains('propina') ||
-              nameLower.contains('servicio') ||
-              nameLower == 'ley' ||
-              nameLower.contains(' ley') ||
-              nameLower.startsWith('ley '));
-      if (t['is_active'] == true) {
-        if (excludedFromEcf || isLeyByName) {
-          configuredServiceFeeRate = rate;
-          if (name.isNotEmpty) configuredServiceFeeName = name;
-        } else {
-          configuredTaxOnlyRate += rate;
-        }
-      }
-    }
-
-    // --- Collect order IDs from active fiscal docs ---
-    // Las notas de crédito/débito no son ventas: reversan un comprobante que
-    // ya está anulado (fn_issue_credit_note). Fuera de aquí y de los totales.
-    final activeRows = rows.where(
-      (d) =>
-          (d['status']?.toString() ?? 'active') == 'active' &&
-          !isNcfNote(d['ncf_type']?.toString()),
-    );
-    final orderIds = activeRows
-        .map((d) => d['order_id']?.toString())
-        .whereType<String>()
-        .where((id) => id.isNotEmpty)
-        .toSet()
-        .toList(growable: false);
 
     // --- Order items + orders: del bundle si vino del RPC; si no, fallback. ---
-    final orderItems = bundledItems ??
-        (orderIds.isEmpty
-            ? <Map<String, dynamic>>[]
-            : await _selectInBatches(
-                table: ReportsQueries.tableOrderItems,
-                select:
-                    'order_id, tax, tax_rate, subtotal, total, qty, quantity, status',
-                column: 'order_id',
-                values: orderIds,
-              ));
-
-    final orderRows = bundledOrders ??
-        (orderIds.isEmpty
-            ? <Map<String, dynamic>>[]
-            : await _selectInBatches(
-                table: ReportsQueries.tableOrders,
-                select: 'id, service_fee, status_ext',
-                column: 'id',
-                values: orderIds,
-              ));
-    final serviceFeeByOrder = <String, double>{};
-    for (final o in orderRows) {
-      final oid = o['id']?.toString() ?? '';
-      final status = o['status_ext']?.toString().trim().toLowerCase() ?? '';
-      if (status == 'void' || status == 'cancelled') continue;
-      final fee = _toDouble(o['service_fee']);
-      if (fee > 0 && oid.isNotEmpty) {
-        serviceFeeByOrder[oid] = fee;
-      }
+    // El bundle solo trae las órdenes con comprobante fiscal: las de notas de
+    // venta (y todas, si el RPC falló) se leen aparte, paginadas.
+    final orderItems = <Map<String, dynamic>>[...?bundledItems];
+    final orderRows = <Map<String, dynamic>>[...?bundledOrders];
+    final bundledOrderIds = {
+      for (final o in orderRows) o['id']?.toString() ?? '',
+    };
+    final missingOrderIds = fiscalSummarySaleOrderIds(rows)
+        .where((id) => !bundledOrderIds.contains(id))
+        .toList(growable: false);
+    if (missingOrderIds.isNotEmpty) {
+      orderItems.addAll(await _selectAllPagesInBatches(
+        table: ReportsQueries.tableOrderItems,
+        select:
+            'order_id, tax, tax_rate, subtotal, total, qty, quantity, status',
+        column: 'order_id',
+        values: missingOrderIds,
+      ));
+      orderRows.addAll(await _selectAllPagesInBatches(
+        table: ReportsQueries.tableOrders,
+        select: 'id, service_fee, status_ext',
+        column: 'id',
+        values: missingOrderIds,
+      ));
     }
 
-    // --- Build per-order tax breakdown ---
-    // key: order_id -> list of { label, rate, taxAmount, base }
-    final taxBreakdownByOrder = <String, List<Map<String, dynamic>>>{};
-    // Derivado: porción de propina cuando los items vienen con
-    // tax_rate combinado (28% = ITBIS+Ley). Los pagos viejos / flujos
-    // que no separan la propina al guardarla la dejan baked dentro
-    // del item.tax, así que la rescatamos para que la columna
-    // "Propina de ley" no salga en cero cuando sí se cobró.
-    final derivedServiceFeeByOrder = <String, double>{};
-    for (final item in orderItems) {
-      final status = item['status']?.toString();
-      if (status == 'void') continue;
-      final oid = item['order_id']?.toString() ?? '';
-      if (oid.isEmpty) continue;
-
-      var taxAmount = _toDouble(item['tax']);
-      var taxRate = _toDouble(item['tax_rate']);
-      final subtotal = _toDouble(item['subtotal']);
-
-      if (taxRate <= 0 && taxAmount <= 0) continue;
-
-      // Items con tax_rate ≈ configured service fee son propina baked
-      // adentro de items.tax (caso legacy donde el motor viejo trataba
-      // la propina como un impuesto más). La rescatamos al
-      // derivedServiceFeeByOrder y NO la metemos al breakdown — si no,
-      // sale como columna "LEY (10%)" duplicando "Propina de ley".
-      if (configuredServiceFeeRate > 0 &&
-          (taxRate - configuredServiceFeeRate).abs() < 0.01) {
-        derivedServiceFeeByOrder[oid] =
-            (derivedServiceFeeByOrder[oid] ?? 0) + taxAmount;
-        continue;
-      }
-
-      // Detect combined rate (e.g. 28 = 18% ITBIS + 10% Ley) y partir
-      // el tax_amount proporcionalmente. Antes solo cambiábamos el rate
-      // a 18 pero seguíamos sumando los 28 puntos al bucket ITBIS — eso
-      // inflaba ITBIS y hacía desaparecer la propina del breakdown.
-      if (configuredServiceFeeRate > 0 &&
-          configuredTaxOnlyRate > 0 &&
-          (taxRate - configuredTaxOnlyRate - configuredServiceFeeRate).abs() <
-              0.01) {
-        final combined = configuredTaxOnlyRate + configuredServiceFeeRate;
-        final propinaPortion =
-            taxAmount * (configuredServiceFeeRate / combined);
-        final itbisPortion = taxAmount - propinaPortion;
-        derivedServiceFeeByOrder[oid] =
-            (derivedServiceFeeByOrder[oid] ?? 0) + propinaPortion;
-        taxRate = configuredTaxOnlyRate;
-        taxAmount = itbisPortion;
-      }
-
-      final rateKey = taxRate.toStringAsFixed(4);
-      final label =
-          taxNameByRate[rateKey] ?? 'Impuesto ${taxRate.toStringAsFixed(2)}%';
-
-      final list = taxBreakdownByOrder.putIfAbsent(oid, () => []);
-      // Merge into existing bucket for same rate in same order
-      final existing = list
-          .where((b) => b['rate_key'] == rateKey)
-          .toList(growable: false);
-      if (existing.isNotEmpty) {
-        existing.first['tax_amount'] =
-            _toDouble(existing.first['tax_amount']) + taxAmount;
-        existing.first['base'] = _toDouble(existing.first['base']) + subtotal;
-      } else {
-        list.add({
-          'rate_key': rateKey,
-          'label': label,
-          'rate': taxRate,
-          'tax_amount': taxAmount,
-          'base': subtotal,
-        });
-      }
-    }
-
-    // --- Global tax type aggregation ---
-    final globalTaxBreakdown = <String, Map<String, dynamic>>{};
-    // ITBIS (y todo impuesto NO marcado como servicio/propina) derivado de
-    // los items REALES, por orden. Sale de taxBreakdownByOrder, que ya
-    // excluye la porción de servicio/LEY. Es la base config-driven del ITBIS
-    // del reporte: refleja lo que de verdad se cobró por línea, así que un
-    // producto exento o una venta sin impuesto simplemente no suma nada y
-    // sale sin impuesto. Nunca se imputa con base × tasa.
-    final derivedItbisByOrder = <String, double>{};
-
-    for (final oid in orderIds) {
-      final items = taxBreakdownByOrder[oid] ?? const [];
-      var orderItbis = 0.0;
-      for (final item in items) {
-        final rateKey = item['rate_key'] as String;
-        final bucket = globalTaxBreakdown.putIfAbsent(
-          rateKey,
-          () => {
-            'label': item['label'],
-            'rate': item['rate'],
-            'tax_amount': 0.0,
-            'base': 0.0,
-            'count': 0,
-          },
-        );
-        bucket['tax_amount'] =
-            _toDouble(bucket['tax_amount']) + _toDouble(item['tax_amount']);
-        bucket['base'] = _toDouble(bucket['base']) + _toDouble(item['base']);
-        bucket['count'] = (bucket['count'] as int) + 1;
-        orderItbis += _toDouble(item['tax_amount']);
-      }
-      if (orderItbis != 0) derivedItbisByOrder[oid] = orderItbis;
-    }
-
-    // taxBreakdownRows is built after standard aggregations so it can use
-    // totalServiceFee read directly from fiscal_documents.service_fee.
-
-    // --- Standard aggregations (all values read directly from fiscal_documents) ---
-    double totalSubtotal = 0;
-    double totalItbis = 0;
-    double totalServiceFee = 0;
-    double totalAmount = 0;
-    int activeCount = 0;
-    int voidCount = 0;
-    // Notas de crédito emitidas en el rango: se informan aparte.
-    int creditNoteCount = 0;
-    double creditNoteAmount = 0;
-    // Notas de débito (B03/E33, 20261116_0003): aparte de las de crédito.
-    int debitNoteCount = 0;
-    double debitNoteAmount = 0;
-    final byType = <String, Map<String, dynamic>>{};
-
-    // Cuántos comprobantes tiene cada orden. Si una orden tiene MÁS DE UNO es
-    // una cuenta dividida (split bill): cada NCF es una sub-cuenta. El ITBIS/LEY
-    // derivado de los ítems (derivedItbisByOrder/derivedServiceFeeByOrder) está
-    // agregado por ORDEN completa, así que atribuirlo a cada sub-cuenta DUPLICA
-    // el impuesto de la orden en cada NCF (bug: las 2 sub-cuentas mostraban el
-    // ITBIS/LEY de toda la orden). Para esos docs usamos el ITBIS/LEY YA
-    // guardado por sub-cuenta en fiscal_documents, correcto desde el recálculo
-    // por check de fn_recompute_fd_for_scope v5 (mig 20260610_0001).
-    final docCountByOrder = <String, int>{};
-    for (final doc in rows) {
-      final oid = doc['order_id']?.toString() ?? '';
-      if (oid.isEmpty) continue;
-      docCountByOrder[oid] = (docCountByOrder[oid] ?? 0) + 1;
-    }
-
+    // El cálculo es el mismo que corre la app del dueño (mango_dashboard): ver
+    // core/fiscal/fiscal_summary.dart.
+    final summary = summarizeFiscalDocuments(
+      documents: rows,
+      taxConfigs: taxConfigs,
+      excludedFromEcfTaxIds: excludedFromEcfIds,
+      orderItems: orderItems,
+      orders: orderRows,
+    );
     final paymentMethodByDoc = await paymentMethodByDocFuture;
-    final enrichedDocs = <Map<String, dynamic>>[];
-    for (final doc in rows) {
-      final status = doc['status']?.toString() ?? 'active';
-      final subtotal = _toDouble(doc['subtotal']);
-      final itbis = _toDouble(doc['itbis_amount']);
-      final docServiceFee = _toDouble(doc['service_fee']);
-      final total = _toDouble(doc['total']);
-      final ncfType = doc['ncf_type']?.toString() ?? 'B02';
-      final oid = doc['order_id']?.toString() ?? '';
-
-      // --- Desglose config-driven (ITBIS vs LEY/servicio) ---
-      // El split sale de lo que REALMENTE se cobró por línea (order_items.tax)
-      // cruzado con la config de `taxes`, NO de fiscal_documents.itbis_amount
-      // —que en muchos negocios trae el combinado (18+10) junto, o 0 cuando el
-      // precio es inclusive—. Así aplica igual a negocios 18+10, solo-10 o
-      // solo-18, y un producto/venta sin impuesto sale sin impuesto.
-      final orderLevelServiceFee = docServiceFee > 0
-          ? docServiceFee
-          : (serviceFeeByOrder[oid] ?? 0);
-      final derivedSvc = derivedServiceFeeByOrder[oid] ?? 0;
-      final derivedItbis = derivedItbisByOrder[oid] ?? 0;
-      final itemTaxTotal = derivedItbis + derivedSvc;
-
-      double pureItbis;
-      double serviceFee;
-      final isSplitOrder = (docCountByOrder[oid] ?? 0) > 1;
-      if (isSplitOrder) {
-        // Cuenta dividida: cada comprobante trae SU ITBIS/LEY correctos por
-        // sub-cuenta en fiscal_documents (fn_recompute_fd_for_scope scopea los
-        // totales por check). Usar el derivado por orden completa duplicaría el
-        // impuesto de la orden en cada NCF. La LEY vive en service_fee.
-        pureItbis = itbis;
-        serviceFee = docServiceFee;
-        // Docs de split legacy (pre-v5) pueden traer el combinado (28% = 18+10)
-        // metido junto en itbis_amount y sin LEY separada → partirlo por las
-        // tasas configuradas para no inflar el ITBIS con la porción de LEY.
-        if (configuredServiceFeeRate > 0 &&
-            configuredTaxOnlyRate > 0 &&
-            subtotal > 0 &&
-            serviceFee.abs() < 0.005 &&
-            (((itbis / subtotal) * 100) -
-                        (configuredTaxOnlyRate + configuredServiceFeeRate))
-                    .abs() <
-                0.5) {
-          final combined = configuredTaxOnlyRate + configuredServiceFeeRate;
-          final svcPortion = itbis * (configuredServiceFeeRate / combined);
-          pureItbis = itbis - svcPortion;
-          serviceFee = svcPortion;
-        }
-      } else if (itemTaxTotal > 0.005) {
-        // Los items cargan el impuesto: usar el split derivado de la config.
-        // Refleja exactamente lo cobrado; nada se imputa.
-        pureItbis = derivedItbis;
-        // La LEY ya viene en los ítems (derivedSvc). NO sumar TAMBIÉN la
-        // guardada en fiscal_documents.service_fee: desde el backfill v5
-        // (fn_recompute_fd_for_scope, mig 20260610_0001) esa columna trae la
-        // MISMA LEY derivada de los mismos ítems → sumarlas contaba la LEY dos
-        // veces y el reporte la mostraba al doble (~21% en vez de 10%). Cuando
-        // los ítems traen solo ITBIS (derivedSvc = 0), caemos al service fee a
-        // nivel orden/documento como fallback legacy.
-        serviceFee = derivedSvc > 0 ? derivedSvc : orderLevelServiceFee;
-      } else if (configuredServiceFeeRate > 0 &&
-          configuredTaxOnlyRate > 0 &&
-          subtotal > 0 &&
-          (((itbis / subtotal) * 100) -
-                      (configuredTaxOnlyRate + configuredServiceFeeRate))
-                  .abs() <
-              0.5) {
-        // Sin impuesto en items, pero itbis_amount trae el combinado (28%)
-        // metido junto (docs manuales/quick legacy). Lo partimos por las
-        // tasas configuradas para no inflar el ITBIS con la porción de LEY.
-        final combined = configuredTaxOnlyRate + configuredServiceFeeRate;
-        final svcPortion = itbis * (configuredServiceFeeRate / combined);
-        pureItbis = itbis - svcPortion;
-        serviceFee = orderLevelServiceFee + svcPortion;
-      } else {
-        // Camino legacy: confiar en las columnas del documento tal cual.
-        pureItbis = (itbis - derivedSvc).clamp(0.0, double.infinity);
-        serviceFee = orderLevelServiceFee + derivedSvc;
-      }
-
-      // Fallback CONFIG: si el comprobante quedó SIN impuesto (itbis_amount
-      // guardado en 0 y sin tax lines en los ítems — caso split-bill donde el
-      // trigger 0007 dejó order.tax=0 al emitir) PERO el total trae impuesto
-      // embebido (total > subtotal), derivamos ITBIS/LEY repartiendo ese gap
-      // por las tasas CONFIGURADAS del negocio (lo que tiene en Configuración y
-      // lo que ya imprime la factura). Reparto exacto → subtotal+itbis+ley=total.
-      // Solo display: NO toca fiscal_documents.
-      if (pureItbis.abs() < 0.005 &&
-          serviceFee.abs() < 0.005 &&
-          total > subtotal + 0.005 &&
-          (configuredTaxOnlyRate + configuredServiceFeeRate) > 0) {
-        final gap = ((total - subtotal) * 100).roundToDouble() / 100;
-        final itbisShare =
-            configuredTaxOnlyRate / (configuredTaxOnlyRate + configuredServiceFeeRate);
-        pureItbis = (gap * itbisShare * 100).roundToDouble() / 100;
-        serviceFee = gap - pureItbis;
-      }
-
-      // Comprobante de cortesía/comp o anulado de facto (total <= 0): no se
-      // cobró nada, así que no aporta impuesto ni base. Sin esto, una orden
-      // con descuento 100% (subtotales y tax negativos en los items) hace
-      // que el fallback `(itbis - derivedSvc)` con derivedSvc negativo
-      // fabrique ITBIS/LEY fantasma.
-      if (total <= 0.005) {
-        pureItbis = 0;
-        serviceFee = 0;
-      }
-
-      // Base gravable consistente: total menos los impuestos resueltos.
-      // Evita el sobreconteo en documentos con precio inclusive donde
-      // fiscal_documents.subtotal == total. Garantiza base + itbis + ley = total.
-      final taxableBase =
-          (total - pureItbis - serviceFee).clamp(0.0, double.infinity);
-
-      // La nota de crédito sale ACTIVA y con el total POSITIVO del original,
-      // que ya quedó anulado (no suma). Sumarla como venta hacía reaparecer la
-      // venta anulada en el reporte.
-      final isNote = isNcfNote(ncfType);
-      final countsAsSale = status == 'active' && !isNote;
-      if (countsAsSale) {
-        activeCount += 1;
-        totalSubtotal += taxableBase;
-        totalItbis += pureItbis;
-        totalServiceFee += serviceFee;
-        totalAmount += total;
-      } else if (isNote) {
-        if (status == 'active') {
-          final suffix = fullNcfCode(ncfType)?.substring(1);
-          if (suffix == '03' || suffix == '33') {
-            debitNoteCount += 1;
-            debitNoteAmount += total;
-          } else {
-            creditNoteCount += 1;
-            creditNoteAmount += total;
-          }
-        }
-      } else {
-        voidCount += 1;
-      }
-
-      final bucket = byType.putIfAbsent(
-        ncfType,
-        () => {
-          'label': _ncfTypeLabel(ncfType),
-          'amount': 0.0,
-          'subtotal': 0.0,
-          'itbis': 0.0,
-          'service_fee': 0.0,
-          'count': 0,
-        },
-      );
-      if (countsAsSale) {
-        bucket['amount'] = _toDouble(bucket['amount']) + total;
-        bucket['subtotal'] = _toDouble(bucket['subtotal']) + taxableBase;
-        bucket['itbis'] = _toDouble(bucket['itbis']) + pureItbis;
-        bucket['service_fee'] = _toDouble(bucket['service_fee']) + serviceFee;
-        bucket['count'] = (bucket['count'] as int) + 1;
-      }
-
-      // El DETALLE por comprobante muestra el MISMO ITBIS y LEY que el resumen
-      // (pureItbis / serviceFee, derivados de los ítems o de la config arriba),
-      // NO el itbis_amount GUARDADO: en split-bill ese guardado quedó en 0 y el
-      // detalle salía sin impuestos por venta. La LEY va en `service_fee` (su
-      // columna). Base = taxableBase para que subtotal+itbis+ley=total exacto.
-      // Solo display.
-      final detailRate = configuredTaxOnlyRate > 0 ? configuredTaxOnlyRate : 18.0;
-      enrichedDocs.add({
-        ...doc,
-        'subtotal': taxableBase,
-        'itbis_amount': pureItbis,
-        'service_fee': serviceFee,
-        'payment_method': paymentMethodByDoc[doc['id']?.toString()],
-        'tax_breakdown': pureItbis.abs() > 0.005
-            ? <Map<String, dynamic>>[
-                {
-                  'rate_key': detailRate.toStringAsFixed(4),
-                  'label': taxNameByRate[detailRate.toStringAsFixed(4)] ?? 'ITBIS',
-                  'rate': detailRate,
-                  'tax_amount': pureItbis,
-                  'base': taxableBase,
-                }
-              ]
-            : const <Map<String, dynamic>>[],
-      });
-    }
-
-    final typeRows = byType.values.toList(
-      growable: false,
-    )..sort((a, b) => _toDouble(b['amount']).compareTo(_toDouble(a['amount'])));
-
-    // Add service fee bucket using the fiscal_documents.service_fee total
-    if (totalServiceFee > 0) {
-      globalTaxBreakdown['__service_fee__'] = {
-        'label': configuredServiceFeeName,
-        'rate': configuredServiceFeeRate,
-        'tax_amount': totalServiceFee,
-        'base': configuredServiceFeeRate > 0
-            ? totalServiceFee / (configuredServiceFeeRate / 100.0)
-            : totalSubtotal,
-        'count': activeCount,
-      };
-    }
-
-    final taxBreakdownRows = globalTaxBreakdown.values.toList(growable: false)
-      ..sort((a, b) =>
-          _toDouble(b['tax_amount']).compareTo(_toDouble(a['tax_amount'])));
-
     return {
       'from': fromIso,
       'to': toIso,
-      'documents_count': rows.length,
-      'active_count': activeCount,
-      'void_count': voidCount,
-      'credit_note_count': creditNoteCount,
-      'credit_note_amount': creditNoteAmount,
-      'debit_note_count': debitNoteCount,
-      'debit_note_amount': debitNoteAmount,
-      'total_subtotal': totalSubtotal,
-      'total_itbis': totalItbis,
-      'total_amount': totalAmount,
-      'total_service_fee': totalServiceFee,
-      'service_fee_label': configuredServiceFeeName,
-      'service_fee_rate': configuredServiceFeeRate,
-      'by_type': typeRows,
-      'tax_breakdown': taxBreakdownRows,
-      'documents': enrichedDocs,
+      ...summary,
+      'by_type': [
+        for (final t in (summary['by_type'] as List).cast<Map<String, dynamic>>())
+          {...t, 'label': _ncfTypeLabel(t['ncf_type'].toString())},
+      ],
+      'documents': [
+        for (final d
+            in (summary['documents'] as List).cast<Map<String, dynamic>>())
+          {...d, 'payment_method': paymentMethodByDoc[d['id']?.toString()]},
+      ],
     };
   }
 

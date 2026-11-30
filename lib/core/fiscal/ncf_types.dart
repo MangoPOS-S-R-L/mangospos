@@ -47,8 +47,12 @@ const Map<String, String> _ncfTypeNames = {
   // documento de venta no fiscal del POS. Vive aquí porque este catálogo es el
   // único traductor código→nombre de la app, y tenerlo fuera devolvería "NV"
   // pelado en cualquier pantalla que muestre el tipo de documento.
-  'NV': 'Nota de Venta',
+  salesNoteDocType: 'Nota de Venta',
 };
+
+/// Tipo interno de la NOTA DE VENTA en los listados de documentos (vista
+/// `sales_documents`, reporte fiscal). No es un código DGII.
+const String salesNoteDocType = 'NV';
 
 /// Nombre legible del tipo de NCF dado el código DGII.
 ///

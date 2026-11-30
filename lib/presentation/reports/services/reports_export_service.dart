@@ -572,10 +572,19 @@ class ReportsExportService {
   }) async {
     final pdf = pw.Document();
     final dateFormat = DateFormat('dd/MM/yyyy');
-    final from = dateFormat.format(state.salesFrom);
-    final to = dateFormat.format(
+    var from = dateFormat.format(state.salesFrom);
+    var to = dateFormat.format(
       state.salesTo.subtract(const Duration(days: 1)),
     );
+    // Impuestos / Comprobantes: el rango con la hora de corte, con su hora.
+    if ((category == ReportCategory.taxes ||
+            category == ReportCategory.fiscal) &&
+        state.fiscalCutoffHour != 0) {
+      final range = ReportsViewModel.fiscalRangeOf(state);
+      final withTime = DateFormat('dd/MM/yyyy h:mm a');
+      from = withTime.format(range.from);
+      to = withTime.format(range.to);
+    }
 
     final title =
         category == ReportCategory.sales &&

@@ -506,8 +506,9 @@ Future<void> _bootstrapApp() async {
     if (!kIsWeb) {
       _logStep('TLS: instalando politica de certificados...');
       try {
-        await MangoHttpOverrides.install(backendOrigin: Env.supabaseUrl)
-            .timeout(const Duration(seconds: 5));
+        await MangoHttpOverrides.install(
+          backendOrigin: Env.supabaseUrl,
+        ).timeout(const Duration(seconds: 5));
         // Sondeo en claro (puerto 80): no usa TLS, asi que funciona justo
         // cuando TLS esta fallando. Normalmente responde en ~150 ms.
         final synced = await NetworkTime.sync(

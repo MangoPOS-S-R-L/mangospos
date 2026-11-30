@@ -87,6 +87,12 @@ class AgentDiscovery {
     Duration timeout = const Duration(seconds: 4),
     String? businessIdFilter,
   }) async {
+    // En el navegador no hay sockets UDP: `MDnsClient.start` lanza
+    // UnsupportedError (InternetAddress.anyIPv4) en cada escaneo. Se captura
+    // abajo, pero el depurador web se detiene en ella cada vez y congela la
+    // sesión de debug. Sin mDNS posible, el caller cae directo a IP manual.
+    if (kIsWeb) return const <DiscoveredAgent>[];
+
     final results = <String, DiscoveredAgent>{};
 
     final client = MDnsClient(

@@ -252,6 +252,12 @@ class ReportsState {
   final SalesSubReport salesSubReport;
   final DateTime salesFrom;
   final DateTime salesTo;
+
+  /// Hora de corte del día operativo (0–23) de los reportes de Impuestos y
+  /// Comprobantes: un rango por días va de esta hora del primer día a esta
+  /// hora del día siguiente al último (igual que la app dashboard). 0 =
+  /// calendario. Ver [ReportsViewModel.fiscalRangeOf].
+  final int fiscalCutoffHour;
   final String? fiscalTypeFilter;
 
   /// Si es false (default) el detalle de comprobantes NO lista los anulados.
@@ -299,6 +305,7 @@ class ReportsState {
     this.salesSubReport = SalesSubReport.overview,
     required this.salesFrom,
     required this.salesTo,
+    this.fiscalCutoffHour = ReportsViewModel.defaultFiscalCutoffHour,
     this.fiscalTypeFilter,
     this.showVoidedFiscalDocuments = false,
     this.productSalesQuery = '',
@@ -351,6 +358,7 @@ class ReportsState {
     SalesSubReport? salesSubReport,
     DateTime? salesFrom,
     DateTime? salesTo,
+    int? fiscalCutoffHour,
     String? fiscalTypeFilter,
     bool? showVoidedFiscalDocuments,
     String? productSalesQuery,
@@ -403,6 +411,7 @@ class ReportsState {
       salesSubReport: salesSubReport ?? this.salesSubReport,
       salesFrom: salesFrom ?? this.salesFrom,
       salesTo: salesTo ?? this.salesTo,
+      fiscalCutoffHour: fiscalCutoffHour ?? this.fiscalCutoffHour,
       fiscalTypeFilter: clearFiscalTypeFilter
           ? null
           : (fiscalTypeFilter ?? this.fiscalTypeFilter),
@@ -467,9 +476,10 @@ class ReportsViewModel extends StateNotifier<ReportsState> {
   }
 
   static ({DateTime from, DateTime to}) resolveRange(
-    SalesReportRangePreset preset,
-  ) {
-    final now = AppTime.nowAst();
+    SalesReportRangePreset preset, {
+    DateTime? now,
+  }) {
+    now ??= AppTime.nowAst();
     final todayStart = DateTime(now.year, now.month, now.day);
 
     switch (preset) {
@@ -492,6 +502,37 @@ class ReportsViewModel extends StateNotifier<ReportsState> {
       case SalesReportRangePreset.custom:
         return (from: todayStart, to: todayStart.add(const Duration(days: 1)));
     }
+  }
+
+  /// Corte por defecto del día operativo: 5 a. m., el mismo de la app
+  /// dashboard (`BusinessDayService.defaultCutoffHour`).
+  static const int defaultFiscalCutoffHour = 5;
+
+  /// Rango de Impuestos / Comprobantes con la hora de corte aplicada: de
+  /// `cutoff` del primer día a `cutoff` del día siguiente al último, así la
+  /// madrugada cuenta en el día operativo anterior (igual que la app
+  /// dashboard). Con un preset relativo y antes del corte, "Hoy" sigue siendo
+  /// el día operativo de ayer. Un rango que ya trae horas
+  /// ([setSalesRangeWithHours]) o un corte 0 se usa tal cual.
+  static ({DateTime from, DateTime to}) fiscalRangeOf(
+    ReportsState state, {
+    DateTime? now,
+  }) {
+    final cutoff = state.fiscalCutoffHour;
+    bool hasTime(DateTime d) => d.hour != 0 || d.minute != 0 || d.second != 0;
+    if (cutoff == 0 || hasTime(state.salesFrom) || hasTime(state.salesTo)) {
+      return (from: state.salesFrom, to: state.salesTo);
+    }
+    var days = (from: state.salesFrom, to: state.salesTo);
+    if (state.salesRangePreset != SalesReportRangePreset.custom) {
+      final operativeNow =
+          (now ?? AppTime.nowAst()).subtract(Duration(hours: cutoff));
+      days = resolveRange(state.salesRangePreset, now: operativeNow);
+    }
+    // Se arma con DateTime(...) y no con .add(hours): sumar duración a una
+    // fecha local corre la hora en un cambio de horario del navegador.
+    DateTime at(DateTime d) => DateTime(d.year, d.month, d.day, cutoff);
+    return (from: at(days.from), to: at(days.to));
   }
 
   // Re-resolvemos el rango si el preset es relativo (today, yesterday,
@@ -680,13 +721,19 @@ class ReportsViewModel extends StateNotifier<ReportsState> {
           // duplicaba el wall-clock con el método más pesado del repo
           // (payments + items + modifiers + orders + summarizeItemPricing por
           // ítem) sin que el view lo use.
+          final fiscalRange = fiscalRangeOf(state);
           final fiscal = await _repository.getFiscalDocumentsSummary(
-              businessId: businessId, from: from, to: to);
+              businessId: businessId,
+              from: fiscalRange.from,
+              to: fiscalRange.to);
           if (myToken != _loadToken) return;
           state = state.copyWith(fiscalSummary: fiscal);
         case ReportCategory.fiscal:
+          final fiscalRange = fiscalRangeOf(state);
           final summary = await _repository.getFiscalDocumentsSummary(
-            businessId: businessId, from: from, to: to);
+            businessId: businessId,
+            from: fiscalRange.from,
+            to: fiscalRange.to);
           if (myToken != _loadToken) return;
           state = state.copyWith(fiscalSummary: summary);
       }
@@ -741,8 +788,11 @@ class ReportsViewModel extends StateNotifier<ReportsState> {
       if (myToken != _loadToken) return;
       state = state.copyWith(taxSummary: tax);
 
+      final fiscalRange = fiscalRangeOf(state);
       final fiscal = await _repository.getFiscalDocumentsSummary(
-        businessId: businessId, from: from, to: to);
+        businessId: businessId,
+        from: fiscalRange.from,
+        to: fiscalRange.to);
       if (myToken != _loadToken) return;
       state = state.copyWith(fiscalSummary: fiscal);
 
@@ -780,6 +830,14 @@ class ReportsViewModel extends StateNotifier<ReportsState> {
       salesFrom: range.from,
       salesTo: range.to,
     );
+    await load();
+  }
+
+  /// Cambia la hora de corte de Impuestos / Comprobantes y recarga.
+  Future<void> setFiscalCutoffHour(int hour) async {
+    final clamped = hour.clamp(0, 23);
+    if (clamped == state.fiscalCutoffHour) return;
+    state = state.copyWith(fiscalCutoffHour: clamped);
     await load();
   }
 
@@ -2014,6 +2072,11 @@ class ReportsViewModel extends StateNotifier<ReportsState> {
     final totalAmount = activeBucket != null
         ? (activeBucket['amount'] as num?)?.toDouble() ?? 0
         : (summary['total_amount'] as num?)?.toDouble() ?? 0;
+    // Lo rebajado en los tickets (precio lleno con impuestos − cobrado). Solo
+    // informativo: base, ITBIS y LEY ya son de lo cobrado (fiscal_summary.dart).
+    final totalDiscounts = activeBucket != null
+        ? (activeBucket['discounts'] as num?)?.toDouble() ?? 0
+        : (summary['total_discounts'] as num?)?.toDouble() ?? 0;
     // Con filtro activo no contamos anulados por tipo (el bucket es solo
     // activos). Sin filtro mostramos el contador global de anulados.
     final voidCount = activeBucket != null
@@ -2121,10 +2184,18 @@ class ReportsViewModel extends StateNotifier<ReportsState> {
       SalesMetricCardData(
         title: 'Base gravable',
         value: state.currency.formatAmount(totalSubtotal),
-        subtitle: 'Subtotal antes de impuestos',
+        subtitle: 'Cobrado sin impuestos, con descuentos',
         icon: Icons.sell_outlined,
         color: const Color(0xFF7C3AED),
       ),
+      if (totalDiscounts > 0.01)
+        SalesMetricCardData(
+          title: 'Descuentos',
+          value: state.currency.formatAmount(totalDiscounts),
+          subtitle: 'Rebajado de los tickets (ya restado)',
+          icon: Icons.local_offer_outlined,
+          color: const Color(0xFFDB2777),
+        ),
       if (hayExcedente)
         SalesMetricCardData(
           title: 'Excedente no gravable',
