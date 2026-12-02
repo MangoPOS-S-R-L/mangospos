@@ -54,6 +54,10 @@ class UnitChangePreview {
   final int openPurchaseLines;
   final int openCountLines;
 
+  /// Capas de costo del insumo (promedio/PEPS/UEPS). Se convierten con sus
+  /// consumos; el valor no cambia (mig 20261201_0001).
+  final int costLayers;
+
   /// Productos de venta ligados directo: cada venta descuenta «1 unidad
   /// base», así que solo admiten corregir el nombre (factor 1).
   final int directProducts;
@@ -73,6 +77,7 @@ class UnitChangePreview {
     this.supplierItems = 0,
     this.openPurchaseLines = 0,
     this.openCountLines = 0,
+    this.costLayers = 0,
     this.directProducts = 0,
     this.blockers = const [],
   });
@@ -98,6 +103,7 @@ class UnitChangePreview {
       supplierItems: _int(map['supplier_items']),
       openPurchaseLines: _int(map['open_purchase_lines']),
       openCountLines: _int(map['open_count_lines']),
+      costLayers: _int(map['cost_layers']),
       directProducts: _int(map['direct_products']),
       blockers: [
         for (final b in (map['blockers'] as List? ?? const [])) '$b',

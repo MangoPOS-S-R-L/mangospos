@@ -572,10 +572,22 @@ class ProductsRepository {
       updates['presentation'] = pres;
     }
 
-    await _client
+    // Un UPDATE que el RLS no deja pasar NO lanza error: responde 204 con 0
+    // filas. `menu_items_write` solo deja a owner/admin; a cualquier otro rol
+    // la edición entera «se guardaba» sin tocar nada (y los impuestos marcados
+    // desaparecían al volver a abrir). Se pide la fila de vuelta y, si no
+    // vuelve, se avisa como lo que es: falta de permiso.
+    final updated = await _client
         .from(ProductsQueries.tableMenuItems)
         .update(updates)
-        .eq('id', id);
+        .eq('id', id)
+        .select('id');
+    if (updated.isEmpty) {
+      throw const PostgrestException(
+        message: 'menu_items: el servidor no actualizó el producto (0 filas)',
+        code: '42501',
+      );
+    }
 
     await _client
         .from(ProductsQueries.tableMenuItemLinks)
@@ -590,17 +602,7 @@ class ProductsRepository {
       });
     }
 
-    await _client
-        .from(ProductsQueries.tableMenuItemTaxes)
-        .delete()
-        .eq('item_id', id);
-
-    if (taxIds.isNotEmpty) {
-      final taxLinks = taxIds
-          .map((taxId) => {'item_id': id, 'tax_id': taxId})
-          .toList();
-      await _client.from(ProductsQueries.tableMenuItemTaxes).insert(taxLinks);
-    }
+    await replaceTaxLinks(id, taxIds);
 
     // Sincronizar flag de inventario si el caller lo proveyó. Si se activa,
     // la RPC crea receta/inventory_item y opcionalmente registra stock
@@ -616,6 +618,38 @@ class ProductsRepository {
         await setInventoryTracked(menuItemId: id, tracked: false);
       }
     }
+  }
+
+  /// Deja en `menu_item_taxes` exactamente [taxIds] para el producto.
+  ///
+  /// Primero agrega los que faltan y después quita los que sobran. Antes era
+  /// al revés (borrar todo e insertar): si el insert fallaba (permiso, red),
+  /// el producto se quedaba sin ningún impuesto y vendía con ITBIS 0. Así, un
+  /// fallo deja los impuestos como estaban. Los que ya estaban no se tocan, y
+  /// el historial de cambios muestra solo lo que cambió.
+  @visibleForTesting
+  Future<void> replaceTaxLinks(String itemId, List<String> taxIds) async {
+    final ids = taxIds.toSet().toList(growable: false);
+    if (ids.isNotEmpty) {
+      await _client
+          .from(ProductsQueries.tableMenuItemTaxes)
+          .upsert(
+            [
+              for (final taxId in ids) {'item_id': itemId, 'tax_id': taxId},
+            ],
+            onConflict: 'item_id,tax_id',
+            ignoreDuplicates: true,
+          );
+    }
+
+    var sobran = _client
+        .from(ProductsQueries.tableMenuItemTaxes)
+        .delete()
+        .eq('item_id', itemId);
+    if (ids.isNotEmpty) {
+      sobran = sobran.not('tax_id', 'in', '(${ids.join(',')})');
+    }
+    await sobran;
   }
 
   Future<void> toggleAvailability({

@@ -84,6 +84,13 @@ void main() {
       expect(p.blockerFor(16), contains('traslado'));
     });
 
+    test('capas de costo: se cuentan y no bloquean (20261201_0001)', () {
+      final p = UnitChangePreview.fromMap({...map, 'cost_layers': 4});
+      expect(p.costLayers, 4);
+      expect(p.blockerFor(16), isNull);
+      expect(UnitChangePreview.fromMap(map).costLayers, 0);
+    });
+
     test('producto ligado directo: solo factor 1', () {
       final p = UnitChangePreview.fromMap({...map, 'direct_products': 1});
       expect(p.blockerFor(16), isNotNull);

@@ -321,6 +321,8 @@ class _ChangeUnitDialogState extends State<ChangeUnitDialog> {
         '${p.openPurchaseLines} compra(s) pendiente(s) de recibir (el total no cambia)',
       if (p.openCountLines > 0)
         '${p.openCountLines} conteo(s) abierto(s): lo contado también se convierte',
+      if (p.costLayers > 0)
+        '${p.costLayers} capa(s) de costo y su costo de venta (el valor no cambia)',
     ];
     return [
       Text(

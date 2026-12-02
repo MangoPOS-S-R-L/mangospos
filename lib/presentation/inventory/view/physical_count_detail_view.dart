@@ -1236,46 +1236,48 @@ class _PhysicalCountDetailViewState
           baseUnit,
           purchaseUnit,
           packSize,
-        }) async {
-          // El diálogo NO espera esta llamada: se cierra apenas la dispara.
-          // El alta y el alta-en-la-sesión siguen acá, con la pantalla del
-          // conteo ya de vuelta al frente.
-          try {
-            final creado = await productsVm.addProduct(
-              name: name,
-              price: price,
-              categoryId: categoryId,
-              taxMode: taxMode,
-              sku: sku,
-              description: description,
-              menuId: menuId,
-              cost: cost,
-              barcode: barcode,
-              hasVariants: hasVariants,
-              isActive: isActive,
-              itemType: itemType,
-              printAreaCode: printAreaCode,
-              presentation: presentation,
-              printAreaIds: printAreaIds,
-              imageFile: imageFile,
-              imageBytes: imageBytes,
-              taxIds: taxIds,
-              isInventoryTracked: isInventoryTracked,
-              initialStock: initialStock,
-              initialStockByWarehouse: initialStockByWarehouse,
-              allowNegativeSale: allowNegativeSale,
-              baseUnit: baseUnit,
-              purchaseUnit: purchaseUnit,
-              packSize: packSize,
-            );
-            await _sumarProductoAlConteo(creado, name);
-            // El código quedó en el producto: que la pistola ya lo conozca.
-            unawaited(_cargarCodigosDeProductos());
-          } catch (e) {
-            if (mounted) {
-              AppToast.error(context, 'No se pudo crear "$name": $e');
+        }) {
+          // El diálogo NO espera esta llamada (devuelve void): se cierra
+          // apenas la dispara. El alta y el alta-en-la-sesión siguen acá, con
+          // la pantalla del conteo ya de vuelta al frente.
+          unawaited(() async {
+            try {
+              final creado = await productsVm.addProduct(
+                name: name,
+                price: price,
+                categoryId: categoryId,
+                taxMode: taxMode,
+                sku: sku,
+                description: description,
+                menuId: menuId,
+                cost: cost,
+                barcode: barcode,
+                hasVariants: hasVariants,
+                isActive: isActive,
+                itemType: itemType,
+                printAreaCode: printAreaCode,
+                presentation: presentation,
+                printAreaIds: printAreaIds,
+                imageFile: imageFile,
+                imageBytes: imageBytes,
+                taxIds: taxIds,
+                isInventoryTracked: isInventoryTracked,
+                initialStock: initialStock,
+                initialStockByWarehouse: initialStockByWarehouse,
+                allowNegativeSale: allowNegativeSale,
+                baseUnit: baseUnit,
+                purchaseUnit: purchaseUnit,
+                packSize: packSize,
+              );
+              await _sumarProductoAlConteo(creado, name);
+              // El código quedó en el producto: que la pistola ya lo conozca.
+              unawaited(_cargarCodigosDeProductos());
+            } catch (e) {
+              if (mounted) {
+                AppToast.error(context, 'No se pudo crear "$name": $e');
+              }
             }
-          }
+          }());
         },
         // Nunca se llama: acá siempre se CREA (product == null).
         onUpdate:

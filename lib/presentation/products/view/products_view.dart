@@ -373,8 +373,9 @@ class _ProductsViewState extends ConsumerState<ProductsView>
               baseUnit,
               purchaseUnit,
               packSize,
-            }) {
-              viewModel.addProduct(
+            }) async {
+              // El diálogo espera este Future y muestra el error si falla.
+              await viewModel.addProduct(
                 name: name,
                 price: price,
                 categoryId: categoryId,
@@ -428,7 +429,8 @@ class _ProductsViewState extends ConsumerState<ProductsView>
               initialStockByWarehouse,
               allowNegativeSale,
             }) {
-              viewModel.updateProduct(
+              // El diálogo espera este Future y muestra el error si falla.
+              return viewModel.updateProduct(
                 id: id,
                 name: name,
                 price: price,

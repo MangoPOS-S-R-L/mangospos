@@ -9,6 +9,7 @@ import 'package:mangopos/core/inventory/unit_conversion.dart';
 import 'package:mangopos/core/theme/app_colors.dart';
 import 'package:mangopos/core/theme/app_radius.dart';
 import 'package:mangopos/core/utils/app_toast.dart';
+import 'package:mangopos/core/utils/friendly_error.dart';
 import 'package:mangopos/core/theme/app_shadows.dart';
 import 'package:mangopos/core/theme/app_spacing.dart';
 import 'package:mangopos/data/models/printing_models.dart';
@@ -38,7 +39,10 @@ class AddEditProductDialog extends ConsumerStatefulWidget {
   /// para sugerirlas como chips y mantenerlas consistentes.
   final List<String> existingPresentations;
   final Future<Map<String, dynamic>> Function(String name)? onCreateCategory;
-  final Function({
+  /// El diálogo ESPERA lo que devuelvan `onAdd`/`onUpdate` antes de cerrarse
+  /// y muestra el error si fallan. Quien no quiera bloquear el diálogo (el
+  /// conteo físico) devuelve void.
+  final FutureOr<void> Function({
     required String name,
     required double price,
     required String? categoryId,
@@ -72,7 +76,7 @@ class AddEditProductDialog extends ConsumerStatefulWidget {
   })
   onAdd;
 
-  final Function({
+  final FutureOr<void> Function({
     required String id,
     required String name,
     required double price,
@@ -230,6 +234,14 @@ class _AddEditProductDialogState extends ConsumerState<AddEditProductDialog> {
   List<Map<String, dynamic>> _orderedGroups = const [];
   bool _loadingGroups = false;
   bool _savingGroupsOrder = false;
+
+  /// Guardando el producto: el diálogo espera al servidor antes de cerrarse.
+  bool _saving = false;
+
+  /// Por qué no se guardó la edición. Antes el diálogo se cerraba sin esperar
+  /// y el error se perdía: el producto volvía sin los impuestos marcados y
+  /// nadie veía el motivo (p. ej. un rol sin permiso de escritura).
+  String? _saveError;
 
   @override
   void initState() {
@@ -539,6 +551,24 @@ class _AddEditProductDialogState extends ConsumerState<AddEditProductDialog> {
                 ),
               ),
               Divider(height: 1, color: AppColors.border),
+              if (_saveError != null)
+                Container(
+                  width: double.infinity,
+                  margin: const EdgeInsets.fromLTRB(
+                      AppSpacing.xxl, AppSpacing.md, AppSpacing.xxl, 0),
+                  padding: const EdgeInsets.all(AppSpacing.md),
+                  decoration: BoxDecoration(
+                    color: AppColors.destructive.withValues(alpha: 0.08),
+                    borderRadius: BorderRadius.circular(AppRadius.lg),
+                    border: Border.all(
+                      color: AppColors.destructive.withValues(alpha: 0.3),
+                    ),
+                  ),
+                  child: Text(
+                    'No se guardó: $_saveError',
+                    style: TextStyle(color: AppColors.foreground, fontSize: 13),
+                  ),
+                ),
               Padding(
                 padding: const EdgeInsets.fromLTRB(
                     AppSpacing.xxl, AppSpacing.md, AppSpacing.xxl, AppSpacing.lg),
@@ -546,7 +576,7 @@ class _AddEditProductDialogState extends ConsumerState<AddEditProductDialog> {
                   mainAxisAlignment: MainAxisAlignment.end,
                   children: [
                     OutlinedButton(
-                      onPressed: () => Navigator.pop(context),
+                      onPressed: _saving ? null : () => Navigator.pop(context),
                       style: OutlinedButton.styleFrom(
                         side: BorderSide(color: AppColors.border),
                         foregroundColor: AppColors.foreground,
@@ -566,7 +596,7 @@ class _AddEditProductDialogState extends ConsumerState<AddEditProductDialog> {
                     ),
                     const SizedBox(width: AppSpacing.md),
                     ElevatedButton(
-                      onPressed: _submit,
+                      onPressed: _saving ? null : _submit,
                       style: ElevatedButton.styleFrom(
                         backgroundColor: AppColors.primary,
                         foregroundColor: AppColors.card,
@@ -582,9 +612,15 @@ class _AddEditProductDialogState extends ConsumerState<AddEditProductDialog> {
                           fontWeight: FontWeight.w700,
                         ),
                       ),
-                      child: Text(
-                        isEdit ? 'Actualizar Producto' : 'Agregar Producto',
-                      ),
+                      child: _saving
+                          ? const SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : Text(
+                              isEdit ? 'Actualizar Producto' : 'Agregar Producto',
+                            ),
                     ),
                   ],
                 ),
@@ -1998,7 +2034,7 @@ class _AddEditProductDialogState extends ConsumerState<AddEditProductDialog> {
     AppToast.info(context, message);
   }
 
-  void _submit() {
+  Future<void> _submit() async {
     // Insumo: no hay producto de menú que crear. El botón principal hace lo
     // mismo que el del panel, para que dé igual por dónde se toque.
     if (_isInsumo) {
@@ -2062,70 +2098,98 @@ class _AddEditProductDialogState extends ConsumerState<AddEditProductDialog> {
     // Printing v2 (Slice 4.B): pasar la lista N:M completa.
     final printAreaIds = _selectedPrintAreaIds.toList(growable: false);
 
-    if (widget.product != null) {
-      widget.onUpdate(
-        id: widget.product!['id'],
-        name: name,
-        price: price,
-        categoryId: _selectedCategoryId,
-        taxMode: _taxMode,
-        sku: sku,
-        isActive: _isActive,
-        description: desc,
-        menuId: _selectedMenuId,
-        cost: cost,
-        barcode: barcode,
-        hasVariants: _hasVariants,
-        itemType: _itemType,
-        printAreaCode: _printAreaCode,
-        presentation: presentation,
-        printAreaIds: printAreaIds,
-        imageFile: _pickedImageFile,
-        imageBytes: _pickedImageBytes,
-        taxIds: _selectedTaxIds.toList(),
-        isInventoryTracked: inventoryFlagChanged ? _isInventoryTracked : null,
-        initialStock: initialStock,
-        initialStockByWarehouse: initialStockByWarehouse,
-        allowNegativeSale: allowNegativeChanged ? _allowNegativeSale : null,
+    final isEdit = widget.product != null;
+    setState(() {
+      _saving = true;
+      _saveError = null;
+    });
+    try {
+      if (isEdit) {
+        await widget.onUpdate(
+          id: widget.product!['id'],
+          name: name,
+          price: price,
+          categoryId: _selectedCategoryId,
+          taxMode: _taxMode,
+          sku: sku,
+          isActive: _isActive,
+          description: desc,
+          menuId: _selectedMenuId,
+          cost: cost,
+          barcode: barcode,
+          hasVariants: _hasVariants,
+          itemType: _itemType,
+          printAreaCode: _printAreaCode,
+          presentation: presentation,
+          printAreaIds: printAreaIds,
+          imageFile: _pickedImageFile,
+          imageBytes: _pickedImageBytes,
+          taxIds: _selectedTaxIds.toList(),
+          isInventoryTracked: inventoryFlagChanged ? _isInventoryTracked : null,
+          initialStock: initialStock,
+          initialStockByWarehouse: initialStockByWarehouse,
+          allowNegativeSale: allowNegativeChanged ? _allowNegativeSale : null,
+        );
+      } else {
+        await widget.onAdd(
+          name: name,
+          price: price,
+          categoryId: _selectedCategoryId,
+          taxMode: _taxMode,
+          sku: sku,
+          description: desc,
+          menuId: _selectedMenuId,
+          cost: cost,
+          barcode: barcode,
+          hasVariants: _hasVariants,
+          isActive: _isActive,
+          itemType: _itemType,
+          printAreaCode: _printAreaCode,
+          presentation: presentation,
+          printAreaIds: printAreaIds,
+          imageFile: _pickedImageFile,
+          imageBytes: _pickedImageBytes,
+          taxIds: _selectedTaxIds.toList(),
+          isInventoryTracked: _isInventoryTracked,
+          initialStock: initialStock,
+          initialStockByWarehouse: initialStockByWarehouse,
+          allowNegativeSale: _allowNegativeSale,
+          // Conversión del insumo ligado (solo si es inventariable).
+          baseUnit: _isInventoryTracked ? _invBaseUnit : null,
+          purchaseUnit: _isInventoryTracked
+              ? (_invPurchaseUnitController.text.trim().isEmpty
+                    ? null
+                    : _invPurchaseUnitController.text.trim())
+              : null,
+          packSize: _isInventoryTracked &&
+                  _invPurchaseUnitController.text.trim().isNotEmpty
+              ? _invPackSizeValue()
+              : null,
+        );
+      }
+    } catch (e) {
+      if (!mounted) return;
+      final motivo = FriendlyError.from(e);
+      if (isEdit) {
+        // Una edición se puede reintentar tal cual: el diálogo queda abierto
+        // con lo tecleado y dice por qué no se guardó.
+        setState(() {
+          _saving = false;
+          _saveError = motivo;
+        });
+        return;
+      }
+      // Un alta pudo quedar a medias (el producto se crea antes que sus
+      // impuestos y su menú): reintentar desde aquí lo duplicaría. Se cierra
+      // y se avisa para revisarlo en la lista.
+      AppToast.error(
+        context,
+        'El producto pudo quedar incompleto: $motivo. Revísalo en la lista.',
       );
-    } else {
-      widget.onAdd(
-        name: name,
-        price: price,
-        categoryId: _selectedCategoryId,
-        taxMode: _taxMode,
-        sku: sku,
-        description: desc,
-        menuId: _selectedMenuId,
-        cost: cost,
-        barcode: barcode,
-        hasVariants: _hasVariants,
-        isActive: _isActive,
-        itemType: _itemType,
-        printAreaCode: _printAreaCode,
-        presentation: presentation,
-        printAreaIds: printAreaIds,
-        imageFile: _pickedImageFile,
-        imageBytes: _pickedImageBytes,
-        taxIds: _selectedTaxIds.toList(),
-        isInventoryTracked: _isInventoryTracked,
-        initialStock: initialStock,
-        initialStockByWarehouse: initialStockByWarehouse,
-        allowNegativeSale: _allowNegativeSale,
-        // Conversión del insumo ligado (solo si es inventariable).
-        baseUnit: _isInventoryTracked ? _invBaseUnit : null,
-        purchaseUnit: _isInventoryTracked
-            ? (_invPurchaseUnitController.text.trim().isEmpty
-                  ? null
-                  : _invPurchaseUnitController.text.trim())
-            : null,
-        packSize: _isInventoryTracked &&
-                _invPurchaseUnitController.text.trim().isNotEmpty
-            ? _invPackSizeValue()
-            : null,
-      );
+      Navigator.pop(context);
+      return;
     }
-    Navigator.pop(context);
+    if (mounted) Navigator.pop(context);
   }
 
   Future<void> _createCategoryInline() async {
