@@ -65,7 +65,7 @@ Deno.serve(async (req) => {
   // 2. Resolver la membership anchor + estado.
   const { data: membership, error: mErr } = await service
     .from("memberships")
-    .select("id, billing_status, current_attempt_number, next_billing_date")
+    .select("id, billing_status, current_attempt_number, next_billing_date, auto_charge_paused_at")
     .eq("business_id", businessId)
     .eq("is_billing_anchor", true)
     .maybeSingle();
@@ -80,6 +80,15 @@ Deno.serve(async (req) => {
   }
   if (membership.billing_status === "suspended") {
     return errorResponse(409, "suspended", "La suscripción está suspendida. Elige un plan para reactivarla.");
+  }
+  // Pausado desde la consola (20261207_0001). azul-charge-subscription también
+  // lo frena; aquí solo para darle al dueño un mensaje claro.
+  if (membership.auto_charge_paused_at) {
+    return errorResponse(
+      409,
+      "auto_charge_paused",
+      "El cobro de la mensualidad está en pausa para este negocio. Comunícate con soporte.",
+    );
   }
 
   // Gate de 48h: el cobro MANUAL solo se habilita dentro de las 48h previas a la

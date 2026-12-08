@@ -156,7 +156,7 @@ Deno.serve(async (req) => {
   const { data: membership, error: mErr } = await service
     .from("memberships")
     .select(
-      "id, business_id, plan_id, is_billing_anchor, billing_status, current_period_start, current_period_end, next_billing_date, current_attempt_number",
+      "id, business_id, plan_id, is_billing_anchor, billing_status, current_period_start, current_period_end, next_billing_date, current_attempt_number, auto_charge_paused_at",
     )
     .eq("id", membershipId)
     .maybeSingle();
@@ -169,6 +169,11 @@ Deno.serve(async (req) => {
   }
   if (!membership.is_billing_anchor) {
     return errorResponse(422, "not_billing_anchor", "Membership is not the billing anchor");
+  }
+  // Pausado desde la consola (20261207_0001): el negocio paga en otro lado
+  // (migración). Nada de este sistema le cobra, ni el cron ni "Pagar sistema".
+  if (membership.auto_charge_paused_at) {
+    return errorResponse(422, "auto_charge_paused", "Auto charge is paused for this business");
   }
   if (!membership.plan_id) {
     return errorResponse(422, "no_plan", "Membership has no plan_id");
